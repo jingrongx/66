@@ -231,34 +231,38 @@ object SparkChatStore {
      *
      * 去重口径（同一个问题出现过两种下发，都会造成两张一样的卡）：
      * 1) 同一轮被整体重发（ASR 二次 final、TextDone 重发）→ 按 (识别|回答) 指纹幂等吞掉；
-     * 2) 本机能力（handleAssistantIntent）自己已 appendMessage 过确认话术 → 按文本去重；
-     * 3) 回答分段下发（两段各自 done）→ 补全上一张卡，而不是再叠一张。
+     * 2) 同一句话又来一条回答（20 秒内同一句识别，模型先垫一句再接正文、回答被拆成两段）
+     *    → 并进上一张卡，user 行也不重复落；
+     * 3) 除此之外都是新的一轮：user、assistant 成对落，缺一不可。
+     *
+     * [nowMs] 仅供单元测试注入时间；默认取当前时刻。
      */
     @Synchronized
-    fun appendDuplexTurn(asr: String, answer: String) {
+    fun appendDuplexTurn(asr: String, answer: String, nowMs: Long = System.currentTimeMillis()) {
         if (asr.isBlank() && answer.isBlank()) return
-        val now = System.currentTimeMillis()
+        val now = nowMs
         val sig = norm(asr) + "\u0001" + norm(answer)
         // 一次性下发会在一两秒内重复到达，6 秒足够覆盖，又不会误吞「真的又问了一遍」
         if (sig == lastTurnSig && now - lastTurnAt < 6_000L) return
         lastTurnSig = sig
         lastTurnAt = now
 
-        if (asr.isNotBlank()) {
-            val na = norm(asr)
-            val dup = messages.value.takeLast(3).any { it.role == "user" && norm(it.text) == na }
-            if (!dup) {
-                append(SparkMessage(role = "user", text = asr))
-                appendHistory(OutMessage(role = "user", text = asr))
-            }
+        // 同一次说话又下发了另一条回答：合成同一张卡，绝不并排出现两张。
+        val sameUtterance = asr.isNotBlank() &&
+            lastCommittedAsr.isNotEmpty() &&
+            lastCommittedAsr == norm(asr) &&
+            now - lastCommittedAt < 20_000L
+
+        // user 行只在「回答会并进上一张卡」时才省。以前按「界面最近 3 条里出现过同一句」去重，
+        // 可界面气泡不等于历史：本机秒回先落了一张 assistant 卡把窗口挤偏，用户隔一阵把同一句话
+        // 再问一遍（「现在几点了」连问三次），user 行被吞、回答照落，LLM 历史里就出现连续两条
+        // assistant——之后每次文本问答都被服务商整条拒掉
+        // （422 an assistant message should follow a user message），且这段坏历史一直留在会话里。
+        if (asr.isNotBlank() && !sameUtterance) {
+            append(SparkMessage(role = "user", text = asr))
+            appendHistory(OutMessage(role = "user", text = asr))
         }
         if (answer.isNotBlank()) {
-            // 同一次说话又下发了另一条回答（模型先垫一句再接正文、或回答被拆成两段）：
-            // 合成同一张卡，绝不并排出现两张。
-            val sameUtterance = asr.isNotBlank() &&
-                lastCommittedAsr.isNotEmpty() &&
-                lastCommittedAsr == norm(asr) &&
-                now - lastCommittedAt < 20_000L
             if (sameUtterance) {
                 val merged = mergeText(lastAnswerText, answer)
                 lastAnswerText = merged
@@ -335,5 +339,19 @@ object SparkChatStore {
             count++
         }
         return history.takeLast(count)
+    }
+
+    /** 单元测试专用：清空进程内状态（界面消息 / LLM 历史 / 去重标记），生产代码不要调 */
+    @Synchronized
+    internal fun resetForTest() {
+        messages.value = emptyList()
+        history.clear()
+        lastTurnSig = ""
+        lastTurnAt = 0L
+        lastAnswerText = ""
+        lastAnswerAt = 0L
+        lastCommittedAsr = ""
+        lastCommittedAt = 0L
+        assistantPersisted = false
     }
 }

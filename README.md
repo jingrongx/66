@@ -90,7 +90,7 @@ git clone https://github.com/jingrongx/66.git
 ```
 app/src/main/java/com/lvyoubao/app/
 ├── data/
-│   ├── AiClient.kt            # AI 接口：Function Calling 循环 + 搜索注入 + 视觉 + 纯文本对话
+│   ├── AiClient.kt            # AI 接口：Function Calling 循环 + 搜索注入 + 视觉 + 纯文本对话；出口统一规整历史（assistant 必须紧跟 user）
 │   ├── AppTools.kt            # 工具执行器：search_poi / get_weather / get_route
 │   ├── AmapClient.kt          # 高德：POI 检索 / 步行路线 / 地理编码（GCJ-02↔WGS-84 边界互转）
 │   ├── WeatherClient.kt       # Open-Meteo 实时天气
@@ -145,6 +145,8 @@ app/src/main/java/com/lvyoubao/app/
 - ⬜ 交通时刻表类硬信息的专项数据源接入
 
 ## 📜 更新日志
+
+**v0.9.80** · 修复灵动模式文本问答整段会话持续报「请求出错啦：请求参数被拒绝：an assistant message should follow a user message」——①**根因**：全双工通话里问「现在几点了」这类本机秒回的指令时，本机回答会先落一张回答卡，随后 `appendDuplexTurn` 落库却按"界面最近 3 条里出现过同一句"去吞掉 user 行；用户隔 20 秒以上把同一句话再问一遍，user 行被吞、回答照落，LLM 历史里就出现连续两条 assistant，严格校验的服务商把整条请求 422 拒掉。更糟的是这段坏历史留在会话里，之后**每一轮**提问都失败（真机 logcat：发出的 249 条历史中间夹着 `user(6字)｜assistant(10字)｜assistant(10字)`，接着「一只猫的力气有多大」被拒）。②**修正去重口径**：user 行只在"回答会并进上一张卡"（20 秒内同一句话又来一条回答）时才省，其余一律 user/assistant 成对落。③**发送前历史规整兜底**：新增 `normalizeConversation`，在 `AiClient` 出口把连续的 assistant 并成一条、丢掉开头落单的 assistant——「充好电啦」这类不跟在提问后面的主动播报、按预算截历史正好切在 assistant 上，都会拼出同样被拒的形状。已经被写坏的旧会话升级后直接自愈；普通/大字模式读的是同一份会话数据，一并覆盖。有改动时 logcat（tag `lvyoubao.ai`）记一行「历史规整：N → M 条」，接 adb 一眼可见。④新增 10 个单元测试（`SparkChatStoreDuplexTurnTest` / `ConversationNormalizeTest`），旧去重逻辑下关键用例正好失败在 `[user, assistant, assistant]`。
 
 **v0.9.79** · 引入**自研软件 AEC（回声消除）**，根治卓易通容器免提外放时"AI 播报被自己录回、识别成用户消息"的问题，同时不牺牲语音打断——①**为什么需要**：真机日志证实华为 BRA-AL00（鸿蒙 NEXT 卓易通容器）上 `AcousticEchoCanceler.isAvailable()=false`、免提走 `USAGE_MEDIA + MODE_NORMAL`，硬件 AEC 参考线缺席，系统层 AEC 彻底不可用；火山引擎官方文档明确 AEC 是客户端 SDK 职责、云端不处理，而项目自研协议没有 SDK 内置 AEC 这层。②**做法**：新增 `SoftwareAec`——下行播报 PCM 作参考，NLMS 自适应滤波从上行里抵消回声，互相关自动估计播报经扬声器/缓冲到麦克风的延迟（最大补偿 1.2s），双讲检测在用户插话时冻结滤波器更新保住人声，插话打断时复位；单测验证纯回声压制 >50%、双讲人声保留。③**诊断增强**：上行电平、削顶降级、ASR final、response.done 从 logcat 补写进应用内日志导出，便于定位"说话没响应"这类问题（此前这些关键事件只在 logcat，导出的日志里看不到）。
 

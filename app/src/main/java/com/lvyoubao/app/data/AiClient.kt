@@ -25,6 +25,40 @@ import java.util.concurrent.TimeUnit
 class ApiException(message: String, val code: Int = 0) : IOException(message)
 
 /**
+ * 把待发送的对话规整成服务商接受的形状：assistant 必须紧跟在 user 后面。
+ *
+ * 会话里会出现连续两条 assistant——本机秒回与落库的回答叠在一起、「充好电啦」这类不跟在提问
+ * 后面的主动播报、按预算截历史正好切在 assistant 上。宽松的服务商照单全收，严格校验的会整条请求
+ * 拒掉（422 an assistant message should follow a user message），而且这段历史一直留在会话里，
+ * 之后每一轮提问都失败。
+ *
+ * - system / latest_reminder 等非对话角色原样保留、位置不动；
+ * - 开头还没被 user 引出的 assistant 丢掉；
+ * - 连续的 assistant 并成一条（换行接起来，内容不丢）。
+ * 已经合规时原样返回同一个对象。
+ */
+fun normalizeConversation(messages: List<OutMessage>): List<OutMessage> {
+    val out = ArrayList<OutMessage>(messages.size)
+    for (m in messages) {
+        when (m.role) {
+            "user" -> out += m
+            "assistant" -> {
+                val prevIdx = out.indexOfLast { it.role == "user" || it.role == "assistant" }
+                val prev = out.getOrNull(prevIdx)
+                when {
+                    prev == null -> Unit // 开头落单的 assistant
+                    prev.role == "assistant" ->
+                        out[prevIdx] = prev.copy(text = prev.text.trimEnd() + "\n" + m.text.trimStart())
+                    else -> out += m
+                }
+            }
+            else -> out += m
+        }
+    }
+    return if (out == messages) messages else out
+}
+
+/**
  * 统一 AI 接口层（OpenAI 兼容，默认 DeepSeek）。
  * - 深度思考：thinking 参数（DeepSeek）
  * - 联网搜索：DeepSeek Search API（/v1/tools/search），结果注入上下文后再生成
@@ -95,7 +129,7 @@ class AiClient(private val settings: AiSettings) {
         withContext(Dispatchers.IO) {
             guard {
                 val turn = requestOnce(
-                    buildMessagesJson(messages),
+                    buildMessagesJson(sanitized(messages)),
                     thinking = thinking && isDeepSeek,
                     withJson = false,
                     withTools = false,
@@ -253,7 +287,8 @@ class AiClient(private val settings: AiSettings) {
         onRetry: (() -> Unit)? = null,
         onTitle: ((String) -> Unit)? = null,
     ): AssistantReply {
-        val first = generateOnce(messages, thinking, toolExecutor, onAnswer, onReasoning, onTitle)
+        val convo = sanitized(messages)
+        val first = generateOnce(convo, thinking, toolExecutor, onAnswer, onReasoning, onTitle)
         if (first.answer != DEGENERATE_ANSWER && first.answer.isNotBlank()) {
             return first
         }
@@ -261,10 +296,10 @@ class AiClient(private val settings: AiSettings) {
         // 第 1 级自愈：若深度思考或工具链偶发退化，关闭思考状态重试一次
         onRetry?.invoke()
         val second = if (thinking) {
-            generateOnce(messages, thinking = false, toolExecutor, onAnswer, onReasoning, onTitle)
+            generateOnce(convo, thinking = false, toolExecutor, onAnswer, onReasoning, onTitle)
         } else {
             // 原本未开思考若退化，尝试纯生成（去除工具调用声明）
-            generateOnce(messages, thinking = false, toolExecutor = null, onAnswer, onReasoning, onTitle)
+            generateOnce(convo, thinking = false, toolExecutor = null, onAnswer, onReasoning, onTitle)
         }
         if (second.answer != DEGENERATE_ANSWER && second.answer.isNotBlank()) {
             return second
@@ -273,7 +308,7 @@ class AiClient(private val settings: AiSettings) {
         // 第 2 级自愈：彻底降级为通用纯生成模式（无 tools、无 thinking、三级参数降级），保证绝不向用户返回空卡片
         onRetry?.invoke()
         return runCatching {
-            generateWithAttempts(messages, thinking = false, withTools = false, executor = null, onAnswer, onReasoning, onTitle)
+            generateWithAttempts(convo, thinking = false, withTools = false, executor = null, onAnswer, onReasoning, onTitle)
         }.getOrElse {
             if (second.answer.isNotBlank() && second.answer != DEGENERATE_ANSWER) second
             else if (first.answer.isNotBlank() && first.answer != DEGENERATE_ANSWER) first
@@ -345,6 +380,18 @@ class AiClient(private val settings: AiSettings) {
             "${m.role}(${m.text.length}字)$img"
         }
         android.util.Log.i("lvyoubao.ai", "发出 ${messages.size} 条消息：$summary")
+    }
+
+    /** 发送前的历史规整（见 [normalizeConversation]）：有改动时记一行，接上 adb 一眼能看出历史是否拼坏过 */
+    private fun sanitized(messages: List<OutMessage>): List<OutMessage> {
+        val out = normalizeConversation(messages)
+        if (out !== messages) {
+            android.util.Log.i(
+                "lvyoubao.ai",
+                "历史规整：${messages.size} → ${out.size} 条（丢开头落单的 assistant / 合并连续的 assistant）",
+            )
+        }
+        return out
     }
 
     private data class Attempt(val withJson: Boolean, val withThinking: Boolean, val withTools: Boolean)
