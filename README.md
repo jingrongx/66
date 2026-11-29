@@ -146,6 +146,8 @@ app/src/main/java/com/lvyoubao/app/
 
 ## 📜 更新日志
 
+**v0.9.90** · 鸿蒙（卓易通）实测 v0.9.89 横屏点击后弹窗"一闪即回会话页"的加固——hilog 无 FATAL（容器内 Android 运行时崩溃不进系统主日志，无法远程取证），按三个可疑点全部加固：①`rememberFullscreenDialogSize` 的 `currentWindowMetrics` 在容器上旋转瞬间可能抛异常导致组合崩溃应用重启——套 `runCatching` 兜底退回 displayMetrics，绝不让弹窗组合崩；②移除按朝向 `key()` 重建对话框（窗口级重建在容器上有风险，窗口错位由 定尺寸内容+`FullscreenDialogWindowFix` 在原位自愈）；③卡片与弹窗的 `fullscreen`/`landscape` 改 `rememberSaveable`——万一容器重建 Activity，弹窗自动恢复打开而不是悄悄关掉回会话页。窗口形态维持 0.9.88 实测可存活旋转的 MATCH_PARENT + decorFits=false + 内容定尺寸（92%×84%）居中。
+
 **v0.9.89** · 弹窗排版终版方案：**放弃全屏、改居中定尺寸窗口**——v0.9.88 的 `MATCH_PARENT + decorFits=false` 在鸿蒙（卓易通）真机上仍然右侧超出（窗口 inset/尺寸错位是容器层行为，应用内强改不可靠），且全屏形态下任何窗口级错位都会直接把内容推出屏幕。按用户建议改小范围：尺寸按**真实屏幕边界**（API 30+ `currentWindowMetrics`，旋转后即拿真实方向；旧系统退回 displayMetrics）取 **92% 宽 × 84% 高**、弹窗内容在窗口内居中——即使窗口级边距错位，92%×84% 的内容也完整落在屏幕内；`BoxWithConstraints`（拿到的是错位约束）整个移除，列宽填充、横竖屏头部单行/两行切换全部改用真实边界算出的弹窗宽度；`safeDrawingPadding` 移除（定尺寸窗口不贴边，安全区由居中留白承担）。竖屏 442dp 宽 → 两行头部；横屏 ~899dp → 单行头部 + 表格区最大化。底部最后一行：弹窗高度固定为可视区的 84%，滚动终点必然在屏幕内。
 
 **v0.9.88** · 补 v0.9.87 没修完的横屏窗口问题——`key(orientation)` 重建对话框窗口后，横屏仍右侧超出屏幕、底部最后一行滚动够不到：**根因不在布局在窗口本身**——Compose Dialog 默认 `decorFitsSystemWindows=true` + 高度 wrap-content，旋转后（configChanges 不重建 Activity）窗口沿用的还是旧方向的系统栏 inset：竖屏状态栏高度被当成了横屏的左右边距（左边多出 ~90px、右侧对称超出），窗口高度随内容超出物理屏幕（最后一行落在屏幕外，滚动永远够不到）。修复：新增 `FullscreenDialogWindowFix`——弹窗内容里经 `DialogWindowProvider` 拿到真实窗口，`WindowCompat.setDecorFitsSystemWindows(window, false)` 关闭系统栏适配、宽高强制 `MATCH_PARENT`，安全区由 Compose 的 `safeDrawingPadding` 按当前朝向现算；旋转时随朝向重跑（DisposableEffect(orientation)）。同时**横屏头部收回单行**（`availableWidth ≥ 560dp` 时标题+按钮一行排开，省下的高度全给表格区；竖屏窄宽维持两行），解决"表头太高、内容区太少"。表格与图表两个全屏弹窗同步应用。
