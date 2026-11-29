@@ -42,10 +42,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.key
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -235,33 +237,43 @@ private fun TableFullscreenDialog(table: RichBlocks.Block.Table, largeText: Bool
     val cellFont = if (largeText) 19.sp else 16.sp
     val hScroll = rememberScrollState()
 
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
-    ) {
-        Surface(
-            modifier = Modifier
-                .fillMaxSize()
-                .safeDrawingPadding(),
-            color = MaterialTheme.colorScheme.surface,
+    // 旋转重建对话框窗口：Activity 声明了 configChanges，旋转不重建，但 Compose Dialog 的
+    // 窗口尺寸停留在旧方向——横屏后窗口比屏幕宽（右侧按钮被切）、可滚动区域大半落在屏幕外
+    // （上下滑不动）。按朝向 key 重建，窗口尺寸随新方向重新测量；landscape/savedTip 等状态提升在外不受影响
+    val orientation = LocalConfiguration.current.orientation
+    key(orientation) {
+        Dialog(
+            onDismissRequest = onDismiss,
+            properties = DialogProperties(usePlatformDefaultWidth = false),
         ) {
-            // 列宽按可用宽度铺满（横屏/平板不再右边一大片空白），列内长文本自动换行
-            androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxSize()) {
-                val fillWidth = maxWidth - 24.dp
-                val colWidths = remember(table, cellFont, fillWidth) {
-                    tableColWidths(table, cellFont, maxChars = 26, fillWidth = fillWidth)
-                }
-                Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp)) {
-                Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                    Text(
-                        "📋 表格 · ${table.rows.size}行 × ${table.header.size}列",
-                        fontSize = if (largeText) 20.sp else 16.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.weight(1f),
-                    )
-                    TextButton(onClick = {
-                        landscape = !landscape
-                    }) { Text(if (landscape) "竖屏" else "横屏", fontSize = if (largeText) 18.sp else 15.sp) }
+            Surface(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .safeDrawingPadding(),
+                color = MaterialTheme.colorScheme.surface,
+            ) {
+                // 列宽按可用宽度铺满（横屏/平板不再右边一大片空白），列内长文本自动换行
+                androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxSize()) {
+                    val fillWidth = maxWidth - 24.dp
+                    val colWidths = remember(table, cellFont, fillWidth) {
+                        tableColWidths(table, cellFont, maxChars = 26, fillWidth = fillWidth)
+                    }
+                    Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp)) {
+                        // 头部两行：标题独占一行（竖屏窄宽不再被大字按钮挤成竖排乱字），操作按钮等距铺满一行
+                        Text(
+                            "📋 表格 · ${table.rows.size}行 × ${table.header.size}列",
+                            fontSize = if (largeText) 20.sp else 16.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.fillMaxWidth().padding(bottom = 2.dp),
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = androidx.compose.foundation.layout.Arrangement.SpaceBetween,
+                            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                        ) {
+                            TextButton(onClick = {
+                                landscape = !landscape
+                            }) { Text(if (landscape) "竖屏" else "横屏", fontSize = if (largeText) 18.sp else 15.sp) }
                     TextButton(onClick = {
                         scope.launch {
                             val tip = withContext(Dispatchers.IO) {
@@ -348,10 +360,11 @@ private fun TableFullscreenDialog(table: RichBlocks.Block.Table, largeText: Bool
                             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.15f))
                         }
                     }
-                }
+                    }
                 }
             }
         }
+    }
     }
 }
 
@@ -528,53 +541,62 @@ private fun DiagramFullscreenDialog(diagram: RichBlocks.Block.Diagram, largeText
     val holder = rememberMermaidHolder(interactive = true)
     var savedTip by remember { mutableStateOf<String?>(null) }
 
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
-    ) {
-        Surface(
-            modifier = Modifier
-                .fillMaxSize()
-                .safeDrawingPadding(),
-            color = MaterialTheme.colorScheme.surface,
+    // 旋转重建对话框窗口（同表格弹窗）：Activity configChanges 不重建，Dialog 窗口尺寸停留在旧方向
+    val orientation = LocalConfiguration.current.orientation
+    key(orientation) {
+        Dialog(
+            onDismissRequest = onDismiss,
+            properties = DialogProperties(usePlatformDefaultWidth = false),
         ) {
-            Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp)) {
-                Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .safeDrawingPadding(),
+                color = MaterialTheme.colorScheme.surface,
+            ) {
+                Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp)) {
+                    // 头部两行：标题独占一行，操作按钮等距铺满（竖屏窄宽不挤、横屏右侧不出界）
                     Text(
                         "📈 图表 · 双指缩放，可拖动",
                         fontSize = if (largeText) 20.sp else 16.sp,
                         fontWeight = FontWeight.Bold,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 2.dp),
                     )
-                    TextButton(onClick = {
-                        scope.launch {
-                            val tip = withContext(Dispatchers.IO) {
-                                runCatching {
-                                    val bmp = captureWebView(holder.webView)
-                                    shareBitmap(context, bmp, "图表", "保存图表图片")
-                                    "已生成图片，去分享里保存"
-                                }.getOrElse { "导出失败：${it.message ?: "未知"}" }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = androidx.compose.foundation.layout.Arrangement.SpaceBetween,
+                        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                    ) {
+                        TextButton(onClick = {
+                            scope.launch {
+                                val tip = withContext(Dispatchers.IO) {
+                                    runCatching {
+                                        val bmp = captureWebView(holder.webView)
+                                        shareBitmap(context, bmp, "图表", "保存图表图片")
+                                        "已生成图片，去分享里保存"
+                                    }.getOrElse { "导出失败：${it.message ?: "未知"}" }
+                                }
+                                savedTip = tip
                             }
-                            savedTip = tip
+                        }) { Text("存图片", fontSize = if (largeText) 18.sp else 15.sp) }
+                        TextButton(onClick = onDismiss) {
+                            Text("关闭", fontSize = if (largeText) 18.sp else 15.sp, color = MaterialTheme.colorScheme.error)
                         }
-                    }) { Text("存图片", fontSize = if (largeText) 18.sp else 15.sp) }
-                    TextButton(onClick = onDismiss) {
-                        Text("关闭", fontSize = if (largeText) 18.sp else 15.sp, color = MaterialTheme.colorScheme.error)
                     }
+                    savedTip?.let {
+                        Text(it, fontSize = 13.sp, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(bottom = 4.dp))
+                    }
+                    MermaidView(
+                        holder = holder,
+                        code = diagram.code,
+                        interactive = true,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color.White),
+                    )
                 }
-                savedTip?.let {
-                    Text(it, fontSize = 13.sp, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(bottom = 4.dp))
-                }
-                MermaidView(
-                    holder = holder,
-                    code = diagram.code,
-                    interactive = true,
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(Color.White),
-                )
             }
         }
     }
