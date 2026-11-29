@@ -110,6 +110,14 @@ class AiClient(private val settings: AiSettings) {
                     else -> "联网：客户端检索注入（免费通道）"
                 },
             )
+            // 官方文档（api-docs.deepseek.com/guides/web_tools）：联网工具由模型自主判断是否检索，
+            // 且"深度思考搜索"才真正多层调用工具（最多约 20 次 search/open_page/find_in_page）——
+            // 思考关着时模型往往只"宣布要查"不动手（v0.9.82 真机实测两轮均如此）。
+            // 用户点名时效信息时本条强制开思考，其余场景尊重设置里的思考开关。
+            val wantsFresh = searchEnabled && isDeepSeek && settings.apiKey.isNotBlank() &&
+                explicitSearchRegex.containsMatchIn(lastUser) && !weatherWordsRegex.containsMatchIn(lastUser)
+            val effectiveThinking = thinking || wantsFresh
+            if (wantsFresh && !thinking) LogStore.log("ai", "深度思考搜索：本条强制开启思考（点名时效信息）")
             val effective = if (searchEnabled) {
                 trySearchInject(lastUser, messages)
             } else {
@@ -118,13 +126,13 @@ class AiClient(private val settings: AiSettings) {
                 if (explicitUrl != null) tryUrlInject(explicitUrl, messages) else messages
             }
             try {
-                generate(effective, thinking, toolExecutor, onAnswer, onReasoning, onRetry, onTitle)
+                generate(effective, effectiveThinking, toolExecutor, onAnswer, onReasoning, onRetry, onTitle)
             } catch (e: ApiException) {
                 // DeepSeek 服务端会校验 latest_reminder 契约头（platform/language 枚举随版本收紧，
                 // v0.8.59 就因 platform=Android 整条请求 400）。头只是情境装饰，问答不依赖它——
                 // 被拒时剥掉重试一次，其余 400 原样抛出
                 if (e.code == 400 && effective.any { it.role == "latest_reminder" }) {
-                    generate(effective.filter { it.role != "latest_reminder" }, thinking, toolExecutor, onAnswer, onReasoning, onRetry, onTitle)
+                    generate(effective.filter { it.role != "latest_reminder" }, effectiveThinking, toolExecutor, onAnswer, onReasoning, onRetry, onTitle)
                 } else throw e
             }
         }
@@ -405,14 +413,15 @@ class AiClient(private val settings: AiSettings) {
         }
     }
 
-    /** DeepSeek 原生联网工具的调用名（模型发起、客户端执行；此前落到 AppTools 返回"未知工具"，模型便自称"无法联网"） */
+    /** DeepSeek 原生联网工具名。官方文档：两者均为服务端工具（调用记录在 message.server_tool_calls，
+     *  不会出现在 tool_calls），客户端无需实现；这里仍按名拦截一层，防个别网关把它们当普通工具下发 */
     private val toolWebSearch = "deepseek_web_search"
     private val toolReadUrl = "deepseek_read_url"
 
     /**
-     * 工具调用分发：DeepSeek 原生联网工具（deepseek_web_search / deepseek_read_url）在本层拦截执行
+     * 工具调用分发：DeepSeek 原生联网工具名（deepseek_web_search / deepseek_read_url）在本层拦截执行
      * （搜索走 [search]、读网页走 [fetchUrlWithDeepSeek]），其余转交外部 [toolExecutor]（POI/天气/路线）。
-     * 全部工具调用写 [ai] 日志——此前工具链零日志，模型调了搜索而客户端回"未知工具"这种事故无法回溯。
+     * 全部工具调用写 [ai] 日志——此前工具链零日志，出问题无从回溯。
      * generateOnce 跑在 IO 线程（chat 的 withContext 内），联网检索用 runBlocking 桥接，与工具接口的阻塞约定一致。
      */
     private fun executeToolCall(name: String, argumentsJson: String, toolExecutor: ToolExecutor): String {
@@ -673,12 +682,25 @@ class AiClient(private val settings: AiSettings) {
             class ToolAcc { var id = ""; var name = ""; var args = StringBuilder() }
             val toolAccs = linkedMapOf<Int, ToolAcc>()
             var isRefused = false
+            // 服务端联网工具用量（usage.server_tool_use，官方文档字段）：
+            // 模型"到底搜没搜"的权威计数——tool_calls 里不会出现这类工具，只能从这里观测
+            val serverSearches = intArrayOf(0, 0, 0)   // [检索, 抓取, 图片搜索]
             while (true) {
                 val line = source.readUtf8Line() ?: break
                 if (line.isBlank() || !line.startsWith("data:")) continue
                 val payload = line.removePrefix("data:").trim()
                 if (payload == "[DONE]") break
                 val obj = runCatching { json.parseToJsonElement(payload).jsonObject }.getOrNull() ?: continue
+                (obj["usage"] as? JsonObject)?.get("server_tool_use")?.let { stu ->
+                    if (stu is JsonObject) {
+                        val get = { key: String ->
+                            (stu[key] as? kotlinx.serialization.json.JsonPrimitive)?.content?.toIntOrNull() ?: 0
+                        }
+                        serverSearches[0] += get("tool_search")
+                        serverSearches[1] += get("tool_fetch")
+                        serverSearches[2] += get("tool_image_search")
+                    }
+                }
                 val choice = (obj["choices"] as? JsonArray)?.firstOrNull()?.jsonObject ?: continue
                 val delta = choice["delta"] as? JsonObject ?: continue
 
@@ -741,6 +763,11 @@ class AiClient(private val settings: AiSettings) {
                 if (reasoningBuf.isNotEmpty()) {
                     put("reasoning_content", reasoningBuf.toString())
                 }
+            }
+            if (serverSearches.any { it > 0 }) {
+                LogStore.log("ai", "服务端联网工具：检索${serverSearches[0]}次 抓取${serverSearches[1]}次 图片搜索${serverSearches[2]}次")
+            } else if (isDeepSeek && settings.searchEnabled) {
+                LogStore.log("ai", "服务端联网工具：本轮 0 次调用（模型自行判断未联网）")
             }
             return ChatTurn(
                 content = contentBuf.toString().ifEmpty { null },
