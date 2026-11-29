@@ -373,11 +373,11 @@ class AiClient(private val settings: AiSettings) {
         val useTools = toolExecutor != null && isDeepSeek
         if (!useTools) return generateWithAttempts(messages, thinking, withTools = false, executor = null, onAnswer, onReasoning, onTitle)
 
-        // 回答字段增量提取器：模型输出的是 JSON 信封，把 "answer" 的值剥出来流给界面
-        val streamer = AnswerFieldStreamer(onAnswer)
+        // 回答字段增量提取器：每轮独立——文本工具调用被抑制的轮次不把脏文本留给下一轮拼接
         var convo: JsonArray = buildMessagesJson(messages)
         var round = 0
         while (true) {
+            val streamer = AnswerFieldStreamer(onAnswer)
             val turn = try {
                 requestOnceStream(
                     convo,
@@ -391,6 +391,24 @@ class AiClient(private val settings: AiSettings) {
             } catch (e: ApiException) {
                 if (e.code == 400) return generateWithAttempts(messages, thinking, withTools = false, executor = null, onAnswer, onReasoning, onTitle)
                 throw e
+            }
+            // 文本形式工具调用救援：模型偶尔把联网工具当正文写出来（<tool_call>…</tool_call>{"query":…}），
+            // 协议上服务端工具不该出现在 content——识别出来照常执行、结果回灌再要一次正式回答
+            val inline = if (turn.toolCalls.isEmpty()) parseInlineToolCall(turn.content) else null
+            if (inline != null && round < 3) {
+                LogStore.log("ai", "文本形式工具调用：${inline.first}(${inline.second.take(60)})")
+                val output = executeToolCall(inline.first, inline.second, toolExecutor)
+                convo = JsonArray(
+                    convo + listOf(
+                        turn.rawAssistant,
+                        buildJsonObject {
+                            put("role", "user")
+                            put("content", "（系统已自动执行上面的工具调用）执行结果：\n$output\n请基于以上结果，用 JSON 信封正常回答用户，绝不要再输出工具调用文本。")
+                        },
+                    ),
+                )
+                round++
+                continue
             }
             if (turn.toolCalls.isEmpty() || round >= 3) {
                 // content 为空时优先提取 reasoningBuf 兜底（避免直接退化为没答上来）
@@ -466,6 +484,25 @@ class AiClient(private val settings: AiSettings) {
         val article = fetchUrlWithDeepSeek(url) ?: FreeWebSearch.fetchUrlContent(url)
         ?: return@runBlocking "网页读取失败：$url。请据实告诉用户打不开该链接。"
         "网页《${article.first}》（$url）正文：\n${article.second.take(8000)}"
+    }
+
+    /**
+     * 文本形式工具调用识别：模型偶尔把该由服务端执行的联网工具当正文写出来（两种形态）——
+     * `<tool_call>名</tool_call>{"参数":…}` 或 `<tool_call>{"name":"名","arguments":{…}}</tool_call>`。
+     * 识别到就照常执行（executeToolCall），结果回灌后重要一次正式回答；识别不到返回 null 按普通正文处理。
+     */
+    private fun parseInlineToolCall(content: String?): Pair<String, String>? {
+        if (content.isNullOrBlank()) return null
+        Regex("<tool_call>\\s*([\\w.]+)\\s*</tool_call>\\s*(\\{[\\s\\S]*?\\})").find(content)?.let {
+            return it.groupValues[1] to it.groupValues[2]
+        }
+        Regex("<tool_call>\\s*(\\{[\\s\\S]*?\\})\\s*</tool_call>").find(content)?.let { m ->
+            val o = runCatching { json.parseToJsonElement(m.groupValues[1]).jsonObject }.getOrNull() ?: return null
+            val name = o["name"]?.let { r -> runCatching { r.jsonPrimitive.content }.getOrNull() } ?: return null
+            val args = o["arguments"]?.toString() ?: "{}"
+            return name to args
+        }
+        return null
     }
 
     /**
@@ -784,7 +821,7 @@ class AiClient(private val settings: AiSettings) {
     private class AnswerFieldStreamer(val sink: ((String) -> Unit)?) {
         private val content = StringBuilder()
         private var emitted = 0
-        private var mode = 0   // 0=探测中 1=JSON answer 值流 2=纯文本流
+        private var mode = 0   // 0=探测中 1=JSON answer 值流 2=纯文本流 3=文本工具调用（整体抑制）
         private var garbageEnd = -1   // answer 值开头的退化垃圾长度（-1=未定形）
 
         fun feed(delta: String) {
@@ -793,8 +830,19 @@ class AiClient(private val settings: AiSettings) {
             val s = content.toString()
             if (mode == 0) {
                 val trimmed = s.trimStart()
-                if (trimmed.isNotEmpty() && !trimmed.startsWith("{")) mode = 2
+                if (trimmed.isEmpty()) return
+                // 前缀退化垃圾押住：模型可能先连吐 null 再写正文/信封（nullnull{"answer":…），
+                // 垃圾没定形前不决定模式也不上屏——定形后从垃圾之后开始算正文
+                val g = DEGENERATE_PREFIX.find(trimmed)
+                if (g != null && g.value.length == trimmed.length) return
+                // 文本形式工具调用（模型偶尔把联网工具当正文写出来）：本轮流式整体抑制，
+                // generateOnce 识别后会执行工具并重发，下一轮的流式才是真回答
+                if (trimmed.startsWith("<tool_call", ignoreCase = true)) { mode = 3; return }
+                val body = if (g != null) trimmed.substring(g.value.length) else trimmed
+                mode = if (body.startsWith("{")) 1 else 2
+                if (mode == 2 && g != null) emitted = s.length - body.length
             }
+            if (mode == 3) return
             if (mode == 2) {
                 // 流式阶段同步清 ** / 反引号（终稿 parseReply 还会全量清一遍），避免星号在生成中一闪而过
                 val clean = stripStreamMarkdown(s)
@@ -1148,7 +1196,7 @@ class AiClient(private val settings: AiSettings) {
          */
         fun webSearchRule(settings: AiSettings): String? {
             if (settings.presetId != "deepseek" || settings.apiKey.isBlank() || !settings.searchEnabled) return null
-            return "联网能力：本请求已挂载 deepseek_web_search / deepseek_read_url 服务端工具，你可以直接联网检索并阅读网页。涉及时效性信息（新产品/新版本/新闻/价格/型号/赛事等训练截止后可能变化的事实），或用户要求\"搜一下/查一下/查最新\"时，必须先联网检索再回答，绝不凭训练记忆断言\"没有/不存在\"，也绝不对用户说\"我无法联网/无法检索\"。确实检索后仍无可靠结果时，才明说不确定并建议查证渠道。"
+            return "联网能力：本请求已挂载 deepseek_web_search / deepseek_read_url 服务端工具，联网检索由服务端自动完成、结果自动进入你的上下文。涉及时效性信息（新产品/新版本/新闻/价格/型号/赛事等训练截止后可能变化的事实），或用户要求\"搜一下/查一下/查最新\"时，先联网检索再回答，绝不凭训练记忆断言\"没有/不存在\"，也绝不对用户说\"我无法联网/无法检索\"。注意：绝不要在回答正文里输出 <tool_call> 等工具调用标签或参数 JSON——那是给系统看的数据，用户会原样看到；你只管输出正常回答。确实检索后仍无可靠结果时，才明说不确定并建议查证渠道。"
         }
 
         /**
