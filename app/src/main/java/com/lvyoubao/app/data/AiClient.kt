@@ -785,6 +785,7 @@ class AiClient(private val settings: AiSettings) {
         private val content = StringBuilder()
         private var emitted = 0
         private var mode = 0   // 0=探测中 1=JSON answer 值流 2=纯文本流
+        private var garbageEnd = -1   // answer 值开头的退化垃圾长度（-1=未定形）
 
         fun feed(delta: String) {
             if (sink == null) return
@@ -807,6 +808,14 @@ class AiClient(private val settings: AiSettings) {
             val m = ANSWER_FIELD.find(s) ?: return
             val raw = unescapeJson(m.groupValues[1])
             val clean = stripStreamMarkdown(raw)
+            // 退化垃圾押后：模型偶发在 answer 值开头连吐 null（深度思考搜索下更常见），
+            // 恢复时还会把字段头尾巴粘回来（如 "nullnuller\":\""）。垃圾没定形前一个字都不发，
+            // 第一个正经字符出现后从垃圾末尾开始发——前缀稳定，已发文字不会被改写
+            if (garbageEnd < 0) {
+                if (DEGENERATE_PREFIX.matchEntire(clean) != null) return
+                garbageEnd = DEGENERATE_PREFIX.find(clean)?.value?.length ?: 0
+                if (garbageEnd > emitted) emitted = garbageEnd
+            }
             if (clean.length > emitted) {
                 sink.invoke(clean.substring(emitted))
                 emitted = clean.length
@@ -828,6 +837,8 @@ class AiClient(private val settings: AiSettings) {
         companion object {
             // "answer":"...（可未闭合）——值部分贪婪匹配到当前位置
             private val ANSWER_FIELD = Regex("\"answer\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)")
+            // answer 值开头的退化垃圾：连吐 null（2 连以上）+ 可能粘着的字段头尾巴（er":"），只锚定开头
+            private val DEGENERATE_PREFIX = Regex("(?i)^\\s*null{2,}[a-z]{0,6}[\"“”]{0,2}[:：]{0,2}[\"“”]{0,2}")
         }
     }
 
@@ -978,7 +989,9 @@ class AiClient(private val settings: AiSettings) {
 
     /** 连排 null 是模型的退化输出（深度思考下常见），从回答正文里整段清掉 */
     private fun stripDegenerateNulls(s: String): String {
-        var t = s.replace(Regex("(?i)(\\s*null\\s*){3,}"), "\n\n")
+        // 值开头的退化垃圾（如 "nullnuller\":\""：2 连 null + 粘回来的字段头尾巴）先剥掉
+        var t = s.replace(Regex("(?i)^[\\s]*null{2,}[a-z]{0,6}[\"“”]{0,2}[:：]{0,2}[\"“”]{0,2}\\s*"), "")
+        t = t.replace(Regex("(?i)(\\s*null\\s*){3,}"), "\n\n")
         // 整个 answer 只剩 null 堆叠（退化输出）→ 清成空，交给上层兜底
         if (t.matches(Regex("(?is)[\\s,，。]*(null[\\s,，。]*)+"))) t = ""
         return t.trim()
