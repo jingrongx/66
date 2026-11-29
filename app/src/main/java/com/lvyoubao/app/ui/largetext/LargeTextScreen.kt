@@ -119,6 +119,7 @@ import com.lvyoubao.app.ui.common.CardShareTipDialog
 import com.lvyoubao.app.ui.common.DoubaoCallOverlay
 import com.lvyoubao.app.ui.common.HoldTalkFullScreenOverlay
 import com.lvyoubao.app.ui.common.RichContent
+import com.lvyoubao.app.ui.common.RichFullscreenHost
 import com.lvyoubao.app.ui.common.SpeechInput
 import com.lvyoubao.app.ui.common.TtsPlayer
 import com.lvyoubao.app.ui.common.VoiceCallOverlay
@@ -688,6 +689,9 @@ fun LargeTextScreen(
         // 按住说话全屏动态声波与上滑取消浮层
         HoldTalkFullScreenOverlay(state = holdState, releaseLabel = "记下来")
     }
+
+    // ---------- 表格/图表全屏查看（屏幕层宿主，旋转/列表重排都不丢） ----------
+    RichFullscreenHost()
 
     // ---------- 自动更新提示 / 设置 / 更新全屏页 ----------
     val autoUpdateState by com.lvyoubao.app.data.AutoUpdater.state.collectAsState()

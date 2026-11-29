@@ -105,6 +105,7 @@ import com.lvyoubao.app.ui.common.AutoSpeakEffect
 import com.lvyoubao.app.ui.common.DoubaoCallOverlay
 import com.lvyoubao.app.ui.common.HoldTalkFullScreenOverlay
 import com.lvyoubao.app.ui.common.RichContent
+import com.lvyoubao.app.ui.common.RichFullscreenHost
 import com.lvyoubao.app.ui.common.TtsPlayer
 import com.lvyoubao.app.ui.common.VoiceCallOverlay
 import com.lvyoubao.app.ui.common.WakeHub
@@ -876,6 +877,9 @@ fun AskScreen(
         )
     } else {
         HoldTalkFullScreenOverlay(state = holdState, releaseLabel = "记下来")
+
+        // 表格/图表全屏查看（屏幕层宿主）
+        RichFullscreenHost()
     }
 }
 

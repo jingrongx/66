@@ -27,7 +27,9 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -102,12 +104,41 @@ fun RichContent(
     }
 }
 
+/* ==================== 表格/图表全屏查看器（屏幕层宿主） ==================== */
+
+/**
+ * 全屏查看状态挂在屏幕层单例，不挂在卡片上——卡片在会话列表里会被回收/重排
+ * （旋转时列表重排会把卡片项 dispose，挂在卡片上的弹窗跟着消失，即"点横屏一闪回会话页"），
+ * 屏幕层状态不受列表重排与旋转影响。
+ */
+object RichFullscreenViewer {
+    var table by mutableStateOf<RichBlocks.Block.Table?>(null)
+        private set
+    var diagram by mutableStateOf<RichBlocks.Block.Diagram?>(null)
+        private set
+    var largeText by mutableStateOf(false)
+        private set
+
+    fun showTable(t: RichBlocks.Block.Table, large: Boolean) { table = t; diagram = null; largeText = large }
+    fun showDiagram(d: RichBlocks.Block.Diagram, large: Boolean) { diagram = d; table = null; largeText = large }
+    fun dismiss() { table = null; diagram = null }
+}
+
+/** 挂在屏幕根部的全屏查看器宿主：有激活的表格/图表时盖在全屏最上层 */
+@Composable
+fun RichFullscreenHost() {
+    val table = RichFullscreenViewer.table
+    val diagram = RichFullscreenViewer.diagram
+    val largeText = RichFullscreenViewer.largeText
+    if (table != null) TableFullscreenOverlay(table, largeText) { RichFullscreenViewer.dismiss() }
+    else if (diagram != null) DiagramFullscreenOverlay(diagram, largeText) { RichFullscreenViewer.dismiss() }
+}
+
 /* ================================ 表格卡 ================================ */
 
 /** 表格卡（内嵌预览 + 点击全屏）：全屏里可横屏、双表头锁定、存 CSV、存图片 */
 @Composable
 fun TableCard(table: RichBlocks.Block.Table, largeText: Boolean) {
-    var fullscreen by rememberSaveable { mutableStateOf(false) }
     val cellFont = if (largeText) 17.sp else 15.sp
     Surface(
         shape = RoundedCornerShape(16.dp),
@@ -115,7 +146,7 @@ fun TableCard(table: RichBlocks.Block.Table, largeText: Boolean) {
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
-            .clickable { fullscreen = true },
+            .clickable { RichFullscreenViewer.showTable(table, largeText) },
     ) {
         Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
             Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
@@ -195,7 +226,6 @@ fun TableCard(table: RichBlocks.Block.Table, largeText: Boolean) {
             }
         }
     }
-    if (fullscreen) TableFullscreenDialog(table = table, largeText = largeText) { fullscreen = false }
 }
 
 /**
@@ -230,55 +260,9 @@ private fun colWidthAt(widths: List<androidx.compose.ui.unit.Dp>, index: Int): a
  * 92% 宽 × 84% 高——弹窗不铺满屏幕、内容居中，天然避开 Activity configChanges 旋转后
  * Compose Dialog 窗口沿用旧方向系统栏 inset/尺寸的坑（右侧出界、底部最后一行落在屏幕外）。
  */
-@Composable
-private fun rememberFullscreenDialogSize(): androidx.compose.ui.unit.DpSize {
-    val context = LocalContext.current
-    val density = LocalDensity.current
-    val orientation = LocalConfiguration.current.orientation
-    return remember(orientation) {
-        // currentWindowMetrics 在部分容器（卓易通）上旋转瞬间可能抛异常——兜底退回 displayMetrics，
-        // 绝不让弹窗组合崩溃（崩了应用会直接重启回会话页）
-        val bounds = runCatching {
-            if (android.os.Build.VERSION.SDK_INT >= 30) {
-                (context.getSystemService(android.content.Context.WINDOW_SERVICE) as android.view.WindowManager)
-                    .currentWindowMetrics.bounds
-            } else {
-                null
-            }
-        }.getOrNull() ?: android.graphics.Rect(
-            0, 0,
-            context.resources.displayMetrics.widthPixels,
-            context.resources.displayMetrics.heightPixels,
-        )
-        with(density) {
-            androidx.compose.ui.unit.DpSize(
-                (bounds.width() * 0.92f / density.density).dp,
-                (bounds.height() * 0.84f / density.density).dp,
-            )
-        }
-    }
-}
-
 /** 弹窗窗口适配关闭 + 强制全屏（v0.9.88 实测可存活旋转的窗口形态）：安全区交给内容的居中留白 */
 @Composable
-private fun FullscreenDialogWindowFix() {
-    val view = LocalView.current
-    val orientation = LocalConfiguration.current.orientation
-    DisposableEffect(orientation) {
-        val w = (view.parent as? DialogWindowProvider)?.window
-        if (w != null) {
-            WindowCompat.setDecorFitsSystemWindows(w, false)
-            w.attributes = w.attributes.apply {
-                width = android.view.WindowManager.LayoutParams.MATCH_PARENT
-                height = android.view.WindowManager.LayoutParams.MATCH_PARENT
-            }
-        }
-        onDispose { }
-    }
-}
-
-@Composable
-private fun TableFullscreenDialog(table: RichBlocks.Block.Table, largeText: Boolean, onDismiss: () -> Unit) {
+private fun TableFullscreenOverlay(table: RichBlocks.Block.Table, largeText: Boolean, onDismiss: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var landscape by rememberSaveable { mutableStateOf(false) }
@@ -295,27 +279,28 @@ private fun TableFullscreenDialog(table: RichBlocks.Block.Table, largeText: Bool
 
     val cellFont = if (largeText) 19.sp else 16.sp
     val hScroll = rememberScrollState()
-    val dialogSize = rememberFullscreenDialogSize()
 
-    // 窗口级错位（旋转后 Compose Dialog 沿用旧方向 inset/尺寸）由两层兜住：
-    // ① FullscreenDialogWindowFix 强制窗口全屏 + 关系统栏适配；② 内容定尺寸居中（92%×84%），
-    // 就算窗口边距再错位，内容也完整落在屏幕内。不再按朝向重建对话框（容器上重建有闪退风险）。
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+    // 屏幕层浮层（非独立窗口）：随 Activity 正常重排，旋转不错位不关闭；遮罩点击也可关闭
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.55f))
+            .clickable(onClick = onDismiss, indication = null, interactionSource = remember { MutableInteractionSource() }),
+        contentAlignment = androidx.compose.ui.Alignment.Center,
     ) {
-        Box(
-            modifier = Modifier.fillMaxSize(),
-            contentAlignment = androidx.compose.ui.Alignment.Center,
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth(0.94f)
+                .fillMaxHeight(0.88f)
+                .clip(RoundedCornerShape(18.dp))
+                .clickable(onClick = {}, indication = null, interactionSource = remember { MutableInteractionSource() }),
+            shape = RoundedCornerShape(18.dp),
+            color = MaterialTheme.colorScheme.surface,
         ) {
-            Surface(
-                modifier = Modifier.size(dialogSize),
-                shape = RoundedCornerShape(18.dp),
-                color = MaterialTheme.colorScheme.surface,
-            ) {
-                FullscreenDialogWindowFix()
-                    // 列宽按弹窗实际宽度铺满，列内长文本自动换行
-                    val fillWidth = dialogSize.width - 24.dp
+            androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxSize()) {
+                // 列宽按浮层实际宽度铺满，列内长文本自动换行；宽窄判定捕获成局部值供嵌套 lambda 用
+                val wide = maxWidth >= 560.dp
+                val fillWidth = maxWidth - 24.dp
                     val colWidths = remember(table, cellFont, fillWidth) {
                         tableColWidths(table, cellFont, maxChars = 26, fillWidth = fillWidth)
                     }
@@ -360,7 +345,7 @@ private fun TableFullscreenDialog(table: RichBlocks.Block.Table, largeText: Bool
                             }
                         }
                         // 头部：横屏宽度充足 → 单行（省高度，表格区最大化）；竖屏窄宽 → 两行（标题独占一行防挤乱）
-                        if (dialogSize.width >= 560.dp) {
+                        if (wide) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = androidx.compose.foundation.layout.Arrangement.SpaceBetween,
@@ -586,7 +571,7 @@ fun DiagramCard(diagram: RichBlocks.Block.Diagram, largeText: Boolean) {
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
-            .clickable { fullscreen = true },
+            .clickable { RichFullscreenViewer.showDiagram(diagram, largeText) },
     ) {
         Column(Modifier.padding(10.dp)) {
             Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
@@ -611,32 +596,31 @@ fun DiagramCard(diagram: RichBlocks.Block.Diagram, largeText: Boolean) {
             )
         }
     }
-    if (fullscreen) DiagramFullscreenDialog(diagram = diagram, largeText = largeText) { fullscreen = false }
 }
 
 @Composable
-private fun DiagramFullscreenDialog(diagram: RichBlocks.Block.Diagram, largeText: Boolean, onDismiss: () -> Unit) {
+private fun DiagramFullscreenOverlay(diagram: RichBlocks.Block.Diagram, largeText: Boolean, onDismiss: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val holder = rememberMermaidHolder(interactive = true)
     var savedTip by remember { mutableStateOf<String?>(null) }
-    val dialogSize = rememberFullscreenDialogSize()
-
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.55f))
+            .clickable(onClick = onDismiss, indication = null, interactionSource = remember { MutableInteractionSource() }),
+        contentAlignment = androidx.compose.ui.Alignment.Center,
     ) {
-            Box(
-                modifier = Modifier.fillMaxSize(),
-                contentAlignment = androidx.compose.ui.Alignment.Center,
-            ) {
-                Surface(
-                    modifier = Modifier.size(dialogSize),
-                    shape = RoundedCornerShape(18.dp),
-                    color = MaterialTheme.colorScheme.surface,
-                ) {
-                FullscreenDialogWindowFix()
-                Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp)) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth(0.94f)
+                .fillMaxHeight(0.88f)
+                .clip(RoundedCornerShape(18.dp))
+                .clickable(onClick = {}, indication = null, interactionSource = remember { MutableInteractionSource() }),
+            shape = RoundedCornerShape(18.dp),
+            color = MaterialTheme.colorScheme.surface,
+        ) {
+            Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp)) {
                     // 头部两行：标题独占一行，操作按钮等距铺满（竖屏窄宽不挤、横屏右侧不出界）
                     Text(
                         "📈 图表 · 双指缩放，可拖动",
@@ -679,7 +663,6 @@ private fun DiagramFullscreenDialog(diagram: RichBlocks.Block.Diagram, largeText
                             .background(Color.White),
                     )
                 }
-            }
         }
     }
 }
