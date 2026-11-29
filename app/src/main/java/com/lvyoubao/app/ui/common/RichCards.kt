@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -49,10 +50,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -222,24 +225,43 @@ private fun colWidthAt(widths: List<androidx.compose.ui.unit.Dp>, index: Int): a
     widths.getOrElse(index) { 120.dp }
 
 /**
- * 全屏弹窗窗口修正：Activity 声明了 configChanges（旋转不重建以保住弹窗状态）时，
- * Compose Dialog 的窗口会沿用旧方向的系统栏 inset 与 wrap-content 高度——切横屏后
- * 左边多出竖屏状态栏宽度的边距、右侧超出屏幕、底部最后一行落在物理屏幕之外滚动够不到。
- * 强制窗口全屏 + 关闭系统栏适配（安全区交给 Compose 的 safeDrawingPadding 按当前朝向现算）。
+ * 全屏弹窗尺寸：按真实屏幕边界（API 30+ currentWindowMetrics，旋转后即拿真实方向）取
+ * 92% 宽 × 84% 高——弹窗不铺满屏幕、内容居中，天然避开 Activity configChanges 旋转后
+ * Compose Dialog 窗口沿用旧方向系统栏 inset/尺寸的坑（右侧出界、底部最后一行落在屏幕外）。
  */
+@Composable
+private fun rememberFullscreenDialogSize(): androidx.compose.ui.unit.DpSize {
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val orientation = LocalConfiguration.current.orientation
+    return remember(orientation) {
+        val bounds = if (android.os.Build.VERSION.SDK_INT >= 30) {
+            (context.getSystemService(android.content.Context.WINDOW_SERVICE) as android.view.WindowManager)
+                .currentWindowMetrics.bounds
+        } else {
+            android.graphics.Rect(
+                0, 0,
+                context.resources.displayMetrics.widthPixels,
+                context.resources.displayMetrics.heightPixels,
+            )
+        }
+        with(density) {
+            androidx.compose.ui.unit.DpSize(
+                (bounds.width() * 0.92f / density.density).dp,
+                (bounds.height() * 0.84f / density.density).dp,
+            )
+        }
+    }
+}
+
+/** 弹窗窗口适配关闭：安全区由内容自身的尺寸与 padding 处理，不走系统 inset */
 @Composable
 private fun FullscreenDialogWindowFix() {
     val view = LocalView.current
     val orientation = LocalConfiguration.current.orientation
     DisposableEffect(orientation) {
         val w = (view.parent as? DialogWindowProvider)?.window
-        if (w != null) {
-            WindowCompat.setDecorFitsSystemWindows(w, false)
-            w.attributes = w.attributes.apply {
-                width = android.view.WindowManager.LayoutParams.MATCH_PARENT
-                height = android.view.WindowManager.LayoutParams.MATCH_PARENT
-            }
-        }
+        if (w != null) WindowCompat.setDecorFitsSystemWindows(w, false)
         onDispose { }
     }
 }
@@ -262,27 +284,29 @@ private fun TableFullscreenDialog(table: RichBlocks.Block.Table, largeText: Bool
 
     val cellFont = if (largeText) 19.sp else 16.sp
     val hScroll = rememberScrollState()
+    val dialogSize = rememberFullscreenDialogSize()
 
     // 旋转重建对话框窗口：Activity 声明了 configChanges，旋转不重建，但 Compose Dialog 的
-    // 窗口尺寸停留在旧方向——横屏后窗口比屏幕宽（右侧按钮被切）、可滚动区域大半落在屏幕外
-    // （上下滑不动）。按朝向 key 重建，窗口尺寸随新方向重新测量；landscape/savedTip 等状态提升在外不受影响
+    // 窗口尺寸/系统栏 inset 停留在旧方向——内容居中 + 定尺寸（rememberFullscreenDialogSize）
+    // 双保险，任何窗口边距错位下弹窗都完整落在屏幕内
     val orientation = LocalConfiguration.current.orientation
     key(orientation) {
         Dialog(
             onDismissRequest = onDismiss,
             properties = DialogProperties(usePlatformDefaultWidth = false),
         ) {
-            Surface(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .safeDrawingPadding(),
-                color = MaterialTheme.colorScheme.surface,
+            Box(
+                modifier = Modifier.fillMaxSize(),
+                contentAlignment = androidx.compose.ui.Alignment.Center,
             ) {
-                // 列宽按可用宽度铺满（横屏/平板不再右边一大片空白），列内长文本自动换行
-                androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxSize()) {
+                Surface(
+                    modifier = Modifier.size(dialogSize),
+                    shape = RoundedCornerShape(18.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                ) {
                     FullscreenDialogWindowFix()
-                    val availableWidth = maxWidth
-                    val fillWidth = availableWidth - 24.dp
+                    // 列宽按弹窗实际宽度铺满，列内长文本自动换行
+                    val fillWidth = dialogSize.width - 24.dp
                     val colWidths = remember(table, cellFont, fillWidth) {
                         tableColWidths(table, cellFont, maxChars = 26, fillWidth = fillWidth)
                     }
@@ -327,7 +351,7 @@ private fun TableFullscreenDialog(table: RichBlocks.Block.Table, largeText: Bool
                             }
                         }
                         // 头部：横屏宽度充足 → 单行（省高度，表格区最大化）；竖屏窄宽 → 两行（标题独占一行防挤乱）
-                        if (availableWidth >= 560.dp) {
+                        if (dialogSize.width >= 560.dp) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = androidx.compose.foundation.layout.Arrangement.SpaceBetween,
@@ -588,6 +612,7 @@ private fun DiagramFullscreenDialog(diagram: RichBlocks.Block.Diagram, largeText
     val scope = rememberCoroutineScope()
     val holder = rememberMermaidHolder(interactive = true)
     var savedTip by remember { mutableStateOf<String?>(null) }
+    val dialogSize = rememberFullscreenDialogSize()
 
     // 旋转重建对话框窗口（同表格弹窗）：Activity configChanges 不重建，Dialog 窗口尺寸停留在旧方向
     val orientation = LocalConfiguration.current.orientation
@@ -596,12 +621,15 @@ private fun DiagramFullscreenDialog(diagram: RichBlocks.Block.Diagram, largeText
             onDismissRequest = onDismiss,
             properties = DialogProperties(usePlatformDefaultWidth = false),
         ) {
-            Surface(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .safeDrawingPadding(),
-                color = MaterialTheme.colorScheme.surface,
+            Box(
+                modifier = Modifier.fillMaxSize(),
+                contentAlignment = androidx.compose.ui.Alignment.Center,
             ) {
+                Surface(
+                    modifier = Modifier.size(dialogSize),
+                    shape = RoundedCornerShape(18.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                ) {
                 FullscreenDialogWindowFix()
                 Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp)) {
                     // 头部两行：标题独占一行，操作按钮等距铺满（竖屏窄宽不挤、横屏右侧不出界）
@@ -649,6 +677,7 @@ private fun DiagramFullscreenDialog(diagram: RichBlocks.Block.Diagram, largeText
             }
         }
     }
+}
 }
 
 /**
