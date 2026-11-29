@@ -49,6 +49,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -58,7 +59,9 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.content.FileProvider
+import androidx.core.view.WindowCompat
 import com.lvyoubao.app.data.RichBlocks
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -218,6 +221,29 @@ private fun tableColWidths(
 private fun colWidthAt(widths: List<androidx.compose.ui.unit.Dp>, index: Int): androidx.compose.ui.unit.Dp =
     widths.getOrElse(index) { 120.dp }
 
+/**
+ * 全屏弹窗窗口修正：Activity 声明了 configChanges（旋转不重建以保住弹窗状态）时，
+ * Compose Dialog 的窗口会沿用旧方向的系统栏 inset 与 wrap-content 高度——切横屏后
+ * 左边多出竖屏状态栏宽度的边距、右侧超出屏幕、底部最后一行落在物理屏幕之外滚动够不到。
+ * 强制窗口全屏 + 关闭系统栏适配（安全区交给 Compose 的 safeDrawingPadding 按当前朝向现算）。
+ */
+@Composable
+private fun FullscreenDialogWindowFix() {
+    val view = LocalView.current
+    val orientation = LocalConfiguration.current.orientation
+    DisposableEffect(orientation) {
+        val w = (view.parent as? DialogWindowProvider)?.window
+        if (w != null) {
+            WindowCompat.setDecorFitsSystemWindows(w, false)
+            w.attributes = w.attributes.apply {
+                width = android.view.WindowManager.LayoutParams.MATCH_PARENT
+                height = android.view.WindowManager.LayoutParams.MATCH_PARENT
+            }
+        }
+        onDispose { }
+    }
+}
+
 @Composable
 private fun TableFullscreenDialog(table: RichBlocks.Block.Table, largeText: Boolean, onDismiss: () -> Unit) {
     val context = LocalContext.current
@@ -254,60 +280,82 @@ private fun TableFullscreenDialog(table: RichBlocks.Block.Table, largeText: Bool
             ) {
                 // 列宽按可用宽度铺满（横屏/平板不再右边一大片空白），列内长文本自动换行
                 androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxSize()) {
-                    val fillWidth = maxWidth - 24.dp
+                    FullscreenDialogWindowFix()
+                    val availableWidth = maxWidth
+                    val fillWidth = availableWidth - 24.dp
                     val colWidths = remember(table, cellFont, fillWidth) {
                         tableColWidths(table, cellFont, maxChars = 26, fillWidth = fillWidth)
                     }
                     Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp)) {
-                        // 头部两行：标题独占一行（竖屏窄宽不再被大字按钮挤成竖排乱字），操作按钮等距铺满一行
-                        Text(
-                            "📋 表格 · ${table.rows.size}行 × ${table.header.size}列",
-                            fontSize = if (largeText) 20.sp else 16.sp,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.fillMaxWidth().padding(bottom = 2.dp),
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = androidx.compose.foundation.layout.Arrangement.SpaceBetween,
-                            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
-                        ) {
+                        // 操作按钮组（头部两种形态共用）
+                        val actions: @Composable () -> Unit = {
                             TextButton(onClick = {
                                 landscape = !landscape
                             }) { Text(if (landscape) "竖屏" else "横屏", fontSize = if (largeText) 18.sp else 15.sp) }
-                    TextButton(onClick = {
-                        scope.launch {
-                            val tip = withContext(Dispatchers.IO) {
-                                runCatching {
-                                    val dir = File(context.filesDir, "exports").apply { mkdirs() }
-                                    val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-                                    val f = File(dir, "表格_$stamp.csv")
-                                    f.writeText(tableToCsv(table))
-                                    shareExport(context, f, "text/csv", "导出表格 CSV")
-                                    "已生成 CSV，去分享里保存"
-                                }.getOrElse { "导出失败：${it.message ?: "未知"}" }
+                            TextButton(onClick = {
+                                scope.launch {
+                                    val tip = withContext(Dispatchers.IO) {
+                                        runCatching {
+                                            val dir = File(context.filesDir, "exports").apply { mkdirs() }
+                                            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                                            val f = File(dir, "表格_$stamp.csv")
+                                            f.writeText(tableToCsv(table))
+                                            shareExport(context, f, "text/csv", "导出表格 CSV")
+                                            "已生成 CSV，去分享里保存"
+                                        }.getOrElse { "导出失败：${it.message ?: "未知"}" }
+                                    }
+                                    savedTip = tip
+                                }
+                            }) { Text("存CSV", fontSize = if (largeText) 18.sp else 15.sp) }
+                            TextButton(onClick = {
+                                scope.launch {
+                                    val tip = withContext(Dispatchers.IO) {
+                                        runCatching {
+                                            // 方向跟随当前查看：竖屏导竖版图，横屏导横版图
+                                            val isLandscape = context.resources.configuration.orientation ==
+                                                android.content.res.Configuration.ORIENTATION_LANDSCAPE
+                                            val bmp = drawTableBitmap(table, isLandscape)
+                                            shareBitmap(context, bmp, "表格", "保存表格图片")
+                                            "已生成图片，去分享里保存"
+                                        }.getOrElse { "导出失败：${it.message ?: "未知"}" }
+                                    }
+                                    savedTip = tip
+                                }
+                            }) { Text("存图片", fontSize = if (largeText) 18.sp else 15.sp) }
+                            TextButton(onClick = onDismiss) {
+                                Text("关闭", fontSize = if (largeText) 18.sp else 15.sp, color = MaterialTheme.colorScheme.error)
                             }
-                            savedTip = tip
                         }
-                    }) { Text("存CSV", fontSize = if (largeText) 18.sp else 15.sp) }
-                    TextButton(onClick = {
-                        scope.launch {
-                            val tip = withContext(Dispatchers.IO) {
-                                runCatching {
-                                    // 方向跟随当前查看：竖屏导竖版图，横屏导横版图
-                                    val isLandscape = context.resources.configuration.orientation ==
-                                        android.content.res.Configuration.ORIENTATION_LANDSCAPE
-                                    val bmp = drawTableBitmap(table, isLandscape)
-                                    shareBitmap(context, bmp, "表格", "保存表格图片")
-                                    "已生成图片，去分享里保存"
-                                }.getOrElse { "导出失败：${it.message ?: "未知"}" }
+                        // 头部：横屏宽度充足 → 单行（省高度，表格区最大化）；竖屏窄宽 → 两行（标题独占一行防挤乱）
+                        if (availableWidth >= 560.dp) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = androidx.compose.foundation.layout.Arrangement.SpaceBetween,
+                                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    "📋 表格 · ${table.rows.size}行 × ${table.header.size}列",
+                                    fontSize = if (largeText) 20.sp else 16.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                actions()
                             }
-                            savedTip = tip
+                        } else {
+                            Text(
+                                "📋 表格 · ${table.rows.size}行 × ${table.header.size}列",
+                                fontSize = if (largeText) 20.sp else 16.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.fillMaxWidth().padding(bottom = 2.dp),
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = androidx.compose.foundation.layout.Arrangement.SpaceBetween,
+                                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                            ) {
+                                actions()
+                            }
                         }
-                    }) { Text("存图片", fontSize = if (largeText) 18.sp else 15.sp) }
-                    TextButton(onClick = onDismiss) {
-                        Text("关闭", fontSize = if (largeText) 18.sp else 15.sp, color = MaterialTheme.colorScheme.error)
-                    }
-                }
                 savedTip?.let {
                     Text(
                         it,
@@ -554,6 +602,7 @@ private fun DiagramFullscreenDialog(diagram: RichBlocks.Block.Diagram, largeText
                     .safeDrawingPadding(),
                 color = MaterialTheme.colorScheme.surface,
             ) {
+                FullscreenDialogWindowFix()
                 Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp)) {
                     // 头部两行：标题独占一行，操作按钮等距铺满（竖屏窄宽不挤、横屏右侧不出界）
                     Text(
