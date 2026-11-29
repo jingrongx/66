@@ -831,13 +831,14 @@ class AiClient(private val settings: AiSettings) {
             if (mode == 0) {
                 val trimmed = s.trimStart()
                 if (trimmed.isEmpty()) return
-                // 前缀退化垃圾押住：模型可能先连吐 null 再写正文/信封（nullnull{"answer":…），
-                // 垃圾没定形前不决定模式也不上屏——定形后从垃圾之后开始算正文
-                val g = DEGENERATE_PREFIX.find(trimmed)
-                if (g != null && g.value.length == trimmed.length) return
+                // 前缀退化垃圾押住：null 是逐字到达的（n→nu→nul→null→…→nullnull），
+                // 半截状态（n/nu/nul）不匹配垃圾模式但不能急着定模式——等它拐弯（不是
+                // nullnull 模板的前缀）再决定 JSON/纯文本通道，并从垃圾之后开始算正文
+                if (holdingDegeneratePrefix(trimmed)) return
                 // 文本形式工具调用（模型偶尔把联网工具当正文写出来）：本轮流式整体抑制，
                 // generateOnce 识别后会执行工具并重发，下一轮的流式才是真回答
                 if (trimmed.startsWith("<tool_call", ignoreCase = true)) { mode = 3; return }
+                val g = DEGENERATE_PREFIX.find(trimmed)
                 val body = if (g != null) trimmed.substring(g.value.length) else trimmed
                 mode = if (body.startsWith("{")) 1 else 2
                 if (mode == 2 && g != null) emitted = s.length - body.length
@@ -856,11 +857,10 @@ class AiClient(private val settings: AiSettings) {
             val m = ANSWER_FIELD.find(s) ?: return
             val raw = unescapeJson(m.groupValues[1])
             val clean = stripStreamMarkdown(raw)
-            // 退化垃圾押后：模型偶发在 answer 值开头连吐 null（深度思考搜索下更常见），
-            // 恢复时还会把字段头尾巴粘回来（如 "nullnuller\":\""）。垃圾没定形前一个字都不发，
-            // 第一个正经字符出现后从垃圾末尾开始发——前缀稳定，已发文字不会被改写
+            // 退化垃圾押后：模型偶发在 answer 值开头连吐 null（同样逐字到达，半截状态也要押住），
+            // 垃圾没定形前一个字都不发，定形后从垃圾末尾开始发——前缀稳定，已发文字不会被改写
             if (garbageEnd < 0) {
-                if (DEGENERATE_PREFIX.matchEntire(clean) != null) return
+                if (holdingDegeneratePrefix(clean)) return
                 garbageEnd = DEGENERATE_PREFIX.find(clean)?.value?.length ?: 0
                 if (garbageEnd > emitted) emitted = garbageEnd
             }
@@ -880,6 +880,19 @@ class AiClient(private val settings: AiSettings) {
                 .replace("**", "").replace("`", "")
             if (t.endsWith("*")) t = t.dropLast(1)
             return t
+        }
+
+        /**
+         * 退化垃圾是否仍在「未定形」阶段（押住不发）：null 逐字到达（n→nu→nul→null→nulln→…），
+         * 每个半截状态都可能是垃圾的开头，也可能是正常正文——只有当文本拐弯（不再是
+         * nullnull 模板的前缀）或完整匹配垃圾模式时才定形。
+         */
+        private fun holdingDegeneratePrefix(t: String): Boolean {
+            val s = t.trimStart()
+            if (s.isEmpty()) return true
+            val low = s.lowercase()
+            if (low.length <= 12 && "nullnullnull".startsWith(low)) return true
+            return DEGENERATE_PREFIX.matches(low)
         }
 
         companion object {
