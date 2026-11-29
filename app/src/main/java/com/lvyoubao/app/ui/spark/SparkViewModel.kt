@@ -681,9 +681,11 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
                 messages = fullPayload,
                 thinking = curSettings.thinking,
                 searchEnabled = curSettings.searchEnabled,
-                toolExecutor = if (wantsPlace) {
-                    { name, args -> AppTools.execute(appContext, curSettings, name, args) { card -> mapCards.add(card) } }
-                } else null,
+                // 始终传执行器：DeepSeek 联网工具（deepseek_web_search 等）由 AiClient 内部拦截执行，
+                // POI/路线走 AppTools——executor 为 null 时模型发起的工具调用会被静默丢弃
+                toolExecutor = { name, args ->
+                    AppTools.execute(appContext, curSettings, name, args) { card -> mapCards.add(card) }
+                },
                 onAnswer = { chunk ->
                     if (speechBuffer.isEmpty() && chunk.isNotBlank()) {
                         slowHint.cancel()

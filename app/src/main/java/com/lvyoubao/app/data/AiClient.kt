@@ -169,10 +169,13 @@ class AiClient(private val settings: AiSettings) {
         return if (priorUser.isNotBlank()) "$priorUser $q" else q
     }
 
-    /** 用户点名要搜（搜索/查一下/最新消息…）：DeepSeek 服务端工具之外的客户端兜底保险 */
+    /** 用户点名要搜或典型时效/价格场景：DeepSeek 服务端工具之外的客户端兜底保险 */
     private val explicitSearchRegex = Regex(
-        "搜索|搜一下|搜搜|查一下|查查|帮我查|联网|上网查|最新(消息|新闻|版本|价格|型号|进展)|新闻|有什么新",
+        "搜索|搜一下|搜搜|查一下|查查|帮我查|帮我搜|联网|上网查|新闻|最新|新版本|新款|刚发布|发布了吗|现在还有|价格|票价|门票|多少钱",
     )
+
+    /** 天气类已走 Open-Meteo 专业数据源快路，不再叠加客户端检索（白费 1-3 秒还添噪） */
+    private val weatherWordsRegex = Regex("天气|下雨|气温|温度|湿度|降雨|下雪")
 
     /** 搜索与链接正文注入：失败时静默降级为无搜索（不阻断回答） */
     private suspend fun trySearchInject(query: String, messages: List<OutMessage>): List<OutMessage> {
@@ -182,8 +185,9 @@ class AiClient(private val settings: AiSettings) {
         // （系统提示词经 webSearchRule 告知模型它可以联网），客户端不强行粗暴拼接大段文本；
         // 但用户点名要搜时模型可能仍不去调工具——客户端检索注入兜底，双保险
         if (isDeepSeek && settings.apiKey.isNotBlank()) {
-            if (explicitSearchRegex.containsMatchIn(query)) {
-                LogStore.log("ai", "联网：用户点名要搜，客户端检索兜底注入")
+            val wantsFresh = explicitSearchRegex.containsMatchIn(query) && !weatherWordsRegex.containsMatchIn(query)
+            if (wantsFresh) {
+                LogStore.log("ai", "联网：命中时效/点名搜索，客户端检索兜底注入")
                 val targetUrl = FreeWebSearch.extractFirstUrl(query)
                 return if (targetUrl != null) tryUrlInject(targetUrl, messages) else injectSearchBlock(query, messages)
             }
@@ -389,9 +393,7 @@ class AiClient(private val settings: AiSettings) {
             }
             val results = turn.toolCalls.map { call ->
                 val name = call.function?.name.orEmpty()
-                val output = runCatching {
-                    toolExecutor.execute(name, call.function?.arguments ?: "{}")
-                }.getOrElse { e -> "工具执行失败：${e.message}" }
+                val output = executeToolCall(name, call.function?.arguments ?: "{}", toolExecutor)
                 buildJsonObject {
                     put("role", "tool")
                     put("tool_call_id", call.id)
@@ -401,6 +403,60 @@ class AiClient(private val settings: AiSettings) {
             convo = JsonArray(convo + listOf(turn.rawAssistant) + results)
             round++
         }
+    }
+
+    /** DeepSeek 原生联网工具的调用名（模型发起、客户端执行；此前落到 AppTools 返回"未知工具"，模型便自称"无法联网"） */
+    private val toolWebSearch = "deepseek_web_search"
+    private val toolReadUrl = "deepseek_read_url"
+
+    /**
+     * 工具调用分发：DeepSeek 原生联网工具（deepseek_web_search / deepseek_read_url）在本层拦截执行
+     * （搜索走 [search]、读网页走 [fetchUrlWithDeepSeek]），其余转交外部 [toolExecutor]（POI/天气/路线）。
+     * 全部工具调用写 [ai] 日志——此前工具链零日志，模型调了搜索而客户端回"未知工具"这种事故无法回溯。
+     * generateOnce 跑在 IO 线程（chat 的 withContext 内），联网检索用 runBlocking 桥接，与工具接口的阻塞约定一致。
+     */
+    private fun executeToolCall(name: String, argumentsJson: String, toolExecutor: ToolExecutor): String {
+        val argsBrief = argumentsJson.take(60)
+        LogStore.log("ai", "工具调用：$name($argsBrief)")
+        val output = when (name) {
+            toolWebSearch -> webSearchToolOutput(argumentsJson)
+            toolReadUrl -> readUrlToolOutput(argumentsJson)
+            else -> runCatching {
+                toolExecutor.execute(name, argumentsJson)
+            }.getOrElse { e -> "工具执行失败：${e.message}" }
+        }
+        LogStore.log("ai", "工具返回：$name → ${output.take(80)}")
+        return output
+    }
+
+    /** deepseek_web_search 参数（{"query": "..."} 或 {"search_query": "..."}）→ 检索结果格式化文本 */
+    private fun webSearchToolOutput(argumentsJson: String): String = kotlinx.coroutines.runBlocking {
+        val args = runCatching { json.parseToJsonElement(argumentsJson.ifBlank { "{}" }).jsonObject }.getOrNull()
+        val arg = { key: String -> args?.get(key)?.let { runCatching { it.jsonPrimitive.content }.getOrNull() } }
+        val query = arg("query") ?: arg("search_query") ?: arg("q") ?: argumentsJson.take(64)
+        val results = runCatching { search(query.take(128)) }.getOrDefault(emptyList())
+        if (results.isEmpty()) {
+            "搜索「$query」没有返回结果。请据实告诉用户未搜到，不要编造。"
+        } else {
+            buildString {
+                appendLine("「$query」的联网检索结果（当前时间 ${java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.CHINA).format(java.util.Date())}）：")
+                results.forEachIndexed { i, r ->
+                    appendLine("${i + 1}. ${r.title}（${r.site_name ?: host(r.url)}${r.date?.let { "，" + it.take(10) } ?: ""}）")
+                    appendLine("   摘要：${r.summary.ifBlank { r.snippet }}")
+                    appendLine("   来源：${r.url}")
+                }
+            }
+        }
+    }
+
+    /** deepseek_read_url 参数（{"url": "..."} / {"link": "..."}）→ 网页标题+正文（截 8000 字） */
+    private fun readUrlToolOutput(argumentsJson: String): String = kotlinx.coroutines.runBlocking {
+        val args = runCatching { json.parseToJsonElement(argumentsJson.ifBlank { "{}" }).jsonObject }.getOrNull()
+        val arg = { key: String -> args?.get(key)?.let { runCatching { it.jsonPrimitive.content }.getOrNull() } }
+        val url = arg("url") ?: arg("link") ?: return@runBlocking "缺少 url 参数"
+        val article = fetchUrlWithDeepSeek(url) ?: FreeWebSearch.fetchUrlContent(url)
+        ?: return@runBlocking "网页读取失败：$url。请据实告诉用户打不开该链接。"
+        "网页《${article.first}》（$url）正文：\n${article.second.take(8000)}"
     }
 
     /**
