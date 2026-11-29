@@ -640,6 +640,8 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
             val fullPayload = listOfNotNull(
                 OutMessage("system", systemPrompt),
                 if (contextInfo.isNotBlank()) OutMessage("system", "【情境】\n$contextInfo") else null,
+                // 联网能力声明跟随全局开关（v0.9.80 及之前灵动模式硬编码关搜索，模型同样自称"无法联网"）
+                AiClient.webSearchRule(curSettings)?.let { OutMessage("system", it) },
             ) + SparkChatStore.historyBudget(48_000) + listOf(
                 OutMessage(role = "user", text = userText, images = imageDataUrls),
             )
@@ -678,7 +680,7 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
             AiClient(curSettings).chat(
                 messages = fullPayload,
                 thinking = curSettings.thinking,
-                searchEnabled = false,
+                searchEnabled = curSettings.searchEnabled,
                 toolExecutor = if (wantsPlace) {
                     { name, args -> AppTools.execute(appContext, curSettings, name, args) { card -> mapCards.add(card) } }
                 } else null,

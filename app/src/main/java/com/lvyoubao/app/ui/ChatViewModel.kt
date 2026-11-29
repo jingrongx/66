@@ -873,6 +873,8 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                 OutMessage("system", AiClient.SYSTEM_PROMPT),
                 // 回答详略档（设置页：简洁/中等/详尽），优先级高于基础提示词里的长度要求
                 OutMessage("system", AiClient.answerStyleRule(settingsValue.answerStyle)),
+                // 联网能力声明（DeepSeek 官方+联网开）：不声明的话模型不知道自己有服务端检索工具，会自称"无法联网"
+                AiClient.webSearchRule(settingsValue)?.let { OutMessage("system", it) },
                 OutMessage("system", contextBlock),
             ) + (weatherBlock?.let { listOf(OutMessage("system", it)) } ?: emptyList()) + summaryBlock + history + listOf(
                 OutMessage(

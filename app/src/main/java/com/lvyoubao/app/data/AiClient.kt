@@ -101,6 +101,15 @@ class AiClient(private val settings: AiSettings) {
     ): Result<AssistantReply> = withContext(Dispatchers.IO) {
         guard {
             val lastUser = messages.lastOrNull { it.role == "user" }?.text.orEmpty()
+            // 联网链路可观测：之前搜索是否发生、走了哪条通道全无日志，用户问"怎么不能搜"时无从查起
+            LogStore.log(
+                "ai",
+                when {
+                    !searchEnabled -> "联网：关"
+                    isDeepSeek && settings.apiKey.isNotBlank() -> "联网：服务端工具 deepseek_web_search（DeepSeek 官方）"
+                    else -> "联网：客户端检索注入（免费通道）"
+                },
+            )
             val effective = if (searchEnabled) {
                 trySearchInject(lastUser, messages)
             } else {
@@ -160,16 +169,28 @@ class AiClient(private val settings: AiSettings) {
         return if (priorUser.isNotBlank()) "$priorUser $q" else q
     }
 
+    /** 用户点名要搜（搜索/查一下/最新消息…）：DeepSeek 服务端工具之外的客户端兜底保险 */
+    private val explicitSearchRegex = Regex(
+        "搜索|搜一下|搜搜|查一下|查查|帮我查|联网|上网查|最新(消息|新闻|版本|价格|型号|进展)|新闻|有什么新",
+    )
+
     /** 搜索与链接正文注入：失败时静默降级为无搜索（不阻断回答） */
     private suspend fun trySearchInject(query: String, messages: List<OutMessage>): List<OutMessage> {
         if (query.isBlank() || messages.isEmpty()) return messages
 
-        // 若是 DeepSeek 官方且配置了 Key，已声明原生服务端 deepseek_web_search / deepseek_read_url 工具，
-        // 由模型在思考中自主发起多步检索与阅读，不再在客户端强行粗暴拼接大段文本；非 DeepSeek 走本地抓取兜底
+        // DeepSeek 官方且配了 Key：主链路靠请求里声明的服务端 deepseek_web_search / deepseek_read_url 工具
+        // （系统提示词经 webSearchRule 告知模型它可以联网），客户端不强行粗暴拼接大段文本；
+        // 但用户点名要搜时模型可能仍不去调工具——客户端检索注入兜底，双保险
         if (isDeepSeek && settings.apiKey.isNotBlank()) {
+            if (explicitSearchRegex.containsMatchIn(query)) {
+                LogStore.log("ai", "联网：用户点名要搜，客户端检索兜底注入")
+                val targetUrl = FreeWebSearch.extractFirstUrl(query)
+                return if (targetUrl != null) tryUrlInject(targetUrl, messages) else injectSearchBlock(query, messages)
+            }
             return messages
         }
 
+        // 非 DeepSeek：本地抓取兜底
         // 1. 若用户输入中含有具体网页/文章链接（如公众号链接），优先走阅读链接（1:1 对标 DeepSeek App 阅读链接能力）
         val targetUrl = FreeWebSearch.extractFirstUrl(query)
         if (targetUrl != null) {
@@ -177,9 +198,21 @@ class AiClient(private val settings: AiSettings) {
         }
 
         // 2. 关键词联网搜索（智能结合上文检索词）
+        return injectSearchBlock(query, messages)
+    }
+
+    /** 检索并把参考块拼进最后一条用户消息；无结果时原样返回（失败静默降级，不阻断回答） */
+    private suspend fun injectSearchBlock(query: String, messages: List<OutMessage>): List<OutMessage> {
         val searchQuery = buildEffectiveSearchQuery(query, messages)
         val results = runCatching { search(searchQuery.take(128), oriQuestion = query) }.getOrNull().orEmpty()
-        if (results.isEmpty()) return messages
+        if (results.isEmpty()) {
+            LogStore.log("ai", "联网检索：${searchQuery.take(24)} 无结果（免费通道未命中）")
+            return messages
+        }
+        LogStore.log(
+            "ai",
+            "联网检索：${searchQuery.take(24)} 命中 ${results.size} 条（${results.first().site_name ?: host(results.first().url)} 等）",
+        )
         val now = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.CHINA)
             .format(java.util.Date())
         val block = buildString {
@@ -1010,6 +1043,17 @@ class AiClient(private val settings: AiSettings) {
 
         /** answer 被清洗成空时的诚实提示：绝不把空卡片摆给用户（也是自动重试的触发标记） */
         internal val DEGENERATE_ANSWER = "这句我没答上来，请再问一次或换个问法。"
+
+        /**
+         * 联网能力声明（动态拼进系统提示词）：仅 DeepSeek 官方且开了联网时返回。
+         * v0.9.80 及之前提示词只字未提联网——请求里虽然声明了 deepseek_web_search 服务端工具，
+         * 但模型不知道自己能搜，时效问题就凭训练记忆硬答，还自称"没法联网检索"。
+         * 非 DeepSeek 走客户端检索注入（结果已在消息里），无需声明。
+         */
+        fun webSearchRule(settings: AiSettings): String? {
+            if (settings.presetId != "deepseek" || settings.apiKey.isBlank() || !settings.searchEnabled) return null
+            return "联网能力：本请求已挂载 deepseek_web_search / deepseek_read_url 服务端工具，你可以直接联网检索并阅读网页。涉及时效性信息（新产品/新版本/新闻/价格/型号/赛事等训练截止后可能变化的事实），或用户要求\"搜一下/查一下/查最新\"时，必须先联网检索再回答，绝不凭训练记忆断言\"没有/不存在\"，也绝不对用户说\"我无法联网/无法检索\"。确实检索后仍无可靠结果时，才明说不确定并建议查证渠道。"
+        }
 
         /**
          * 回答策略：快问快答短而准；攻略类给可执行要点。
