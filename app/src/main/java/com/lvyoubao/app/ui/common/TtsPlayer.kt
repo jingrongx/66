@@ -348,7 +348,8 @@ object TtsPlayer {
     suspend fun systemTtsAvailable(context: Context): Boolean = ensureSystemTts(context) != null
 
     fun speak(context: Context, text: String) {
-        val body = text.trim()
+        // 出声前清洗：emoji 手势和信封字段名不该念给用户听（显示层保留原样）
+        val body = spokenClean(text)
         if (body.isEmpty()) return
         // 同一段文本正在播/正在合成时，重复触发直接忽略。
         // 两个页面（提问页/大字模式）同时挂着自动播报、或开关翻转导致重复触发时，
@@ -553,6 +554,32 @@ object TtsPlayer {
         currentText = null
         clearEchoRisk()
         if (_state.value !is State.Idle) _state.value = State.Idle
+    }
+
+    /**
+     * 播报文本清洗（显示层保留原样，只在出声前剥）：
+     * - emoji/符号手势（👉💡⭐⚠✅ 等）：TTS 引擎会把 👉 念成"向右手指"、把 ⚠ 念成"警告"——
+     *   模型偶尔把 emoji 写进 answer 正文（v0.9.92 真机实拍），听感莫名其妙；
+     * - JSON 信封字段头（"answer": / answer：/ "steps":[ 等）：信封泄漏变体漏到播报链时，
+     *   字段名会被当英文单词念出来（用户实测念出 "answer"）。行首逐段剥。
+     */
+    internal fun spokenClean(text: String): String {
+        var t = text.replace(Regex("(?im)^[ \\t]*\"?(answer|steps|action|map)\"?[ \\t]*[:：][ \\t]*(?:[\"\\[{][ \\t]*)*"), "")
+        val sb = StringBuilder(t.length)
+        // emoji 大多在 UTF-16 里是代理对（👉=U+1F449 两个 char），必须按码点过滤，逐 char 判 code 会漏
+        var i = 0
+        while (i < t.length) {
+            val cp = t.codePointAt(i)
+            val drop = cp in 0x1F000..0x1FAFF ||   // emoji 主区（👉、💡、😊 等）
+                cp in 0x2600..0x27BF ||            // 杂锦符号/装饰符（★⚠✅❌✓☔✂ 等）
+                cp in 0x2B00..0x2BFF ||            // 星号箭头（⭐⬆ 等）
+                cp in 0x2190..0x21FF ||            // 箭头区（←→ 等）
+                cp in 0xFE00..0xFE0F ||            // 变体选择符（emoji 收尾的 ️）
+                cp == 0x200D || cp == 0x20E3       // ZWJ 拼接符 / 键帽符
+            if (!drop) sb.appendCodePoint(cp)
+            i += Character.charCount(cp)
+        }
+        return sb.toString().replace(Regex("[ \\t]{2,}"), " ").trim()
     }
 
     /**
@@ -1987,8 +2014,10 @@ class LiveTtsSession(context: Context) {
     }
 
     private fun emit(piece: String) {
-        if (piece.isBlank()) return
-        if (!firstPiece.complete(piece)) pieces.trySend(piece)
+        // 每段出声前清洗：emoji 不念、段首的信封字段头（"answer": / steps:[）不念
+        val clean = TtsPlayer.spokenClean(piece)
+        if (clean.isBlank()) return
+        if (!firstPiece.complete(clean)) pieces.trySend(clean)
     }
 
     /** 从 [from] 起找句末标点；首句允许在逗号处切（8 字起），后续要求 40 字起 */

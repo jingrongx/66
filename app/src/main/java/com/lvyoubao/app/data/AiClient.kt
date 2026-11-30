@@ -487,21 +487,28 @@ class AiClient(private val settings: AiSettings) {
     }
 
     /**
-     * 文本形式工具调用识别：模型偶尔把该由服务端执行的联网工具当正文写出来（两种形态）——
-     * `<tool_call>名</tool_call>{"参数":…}` 或 `<tool_call>{"name":"名","arguments":{…}}</tool_call>`。
+     * 文本形式工具调用识别：模型偶尔把该由服务端执行的联网工具当正文写出来，包裹形态有三种——
+     * ① `<tool_call>名</tool_call>{"参数":…}`（名与参数分体，v0.9.85 起识别）
+     * ② `<tool_call>{"name":"名","arguments":{…}}</tool_call>`（JSON 一体）
+     * ③ `<tool_search><tool_name>名</tool_name><tool_arguments>{"query":…}</tool_arguments></tool_search>`
+     *    （内层字段标签，外层包裹叫 tool_call/tool_search 都行——v0.9.92 真机实拍正是这种新形态漏上了卡片）
      * 识别到就照常执行（executeToolCall），结果回灌后重要一次正式回答；识别不到返回 null 按普通正文处理。
      */
     private fun parseInlineToolCall(content: String?): Pair<String, String>? {
         if (content.isNullOrBlank()) return null
-        Regex("<tool_call>\\s*([\\w.]+)\\s*</tool_call>\\s*(\\{[\\s\\S]*?\\})").find(content)?.let {
-            return it.groupValues[1] to it.groupValues[2]
+        Regex("<tool_(\\w+)>\\s*([\\w.]+)\\s*</tool_\\1>\\s*(\\{[\\s\\S]*?\\})").find(content)?.let {
+            return it.groupValues[2] to it.groupValues[3]
         }
-        Regex("<tool_call>\\s*(\\{[\\s\\S]*?\\})\\s*</tool_call>").find(content)?.let { m ->
-            val o = runCatching { json.parseToJsonElement(m.groupValues[1]).jsonObject }.getOrNull() ?: return null
+        Regex("<tool_(\\w+)>\\s*(\\{[\\s\\S]*?\\})\\s*</tool_\\1>").find(content)?.let { m ->
+            val o = runCatching { json.parseToJsonElement(m.groupValues[2]).jsonObject }.getOrNull() ?: return null
             val name = o["name"]?.let { r -> runCatching { r.jsonPrimitive.content }.getOrNull() } ?: return null
             val args = o["arguments"]?.toString() ?: "{}"
             return name to args
         }
+        Regex("<tool_name>\\s*([\\w.]+)\\s*</tool_name>\\s*<tool_arguments>\\s*(\\{[\\s\\S]*?\\})\\s*</tool_arguments>")
+            .find(content)?.let {
+                return it.groupValues[1] to it.groupValues[2]
+            }
         return null
     }
 
@@ -835,12 +842,22 @@ class AiClient(private val settings: AiSettings) {
                 // 半截状态（n/nu/nul）不匹配垃圾模式但不能急着定模式——等它拐弯（不是
                 // nullnull 模板的前缀）再决定 JSON/纯文本通道，并从垃圾之后开始算正文
                 if (holdingDegeneratePrefix(trimmed)) return
-                // 文本形式工具调用（模型偶尔把联网工具当正文写出来）：本轮流式整体抑制，
+                // 漏写花括号的信封字段头（"answer": / answer：）也是逐字到达的，定形前押住；
+                // Markdown 代码围栏（```json）同理——不剥围栏整段信封会走纯文本通道，
+                // 字段名 "answer" 原样漏上屏、被 TTS 念出 "answer"
+                if (holdingEnvelopeHead(trimmed)) return
+                if (holdingFenceHead(trimmed)) return
+                // 文本形式工具调用（模型偶尔把联网工具当正文写出来，<tool_call>/<tool_search>
+                // 等包裹形态都有，v0.9.92 真机实拍 <tool_search>）：本轮流式整体抑制，
                 // generateOnce 识别后会执行工具并重发，下一轮的流式才是真回答
-                if (trimmed.startsWith("<tool_call", ignoreCase = true)) { mode = 3; return }
+                if (trimmed.startsWith("<tool_", ignoreCase = true)) { mode = 3; return }
+                val quotedHead = QUOTED_ANSWER_HEAD.find(trimmed)
                 val g = DEGENERATE_PREFIX.find(trimmed)
+                    ?: quotedHead   // 带引号的字段头按 JSON 信封处理（多半只是漏了左花括号）
+                    ?: ENVELOPE_HEAD.find(trimmed)
+                    ?: FENCE_HEAD.find(trimmed)
                 val body = if (g != null) trimmed.substring(g.value.length) else trimmed
-                mode = if (body.startsWith("{")) 1 else 2
+                mode = if (body.startsWith("{") || quotedHead != null) 1 else 2
                 if (mode == 2 && g != null) emitted = s.length - body.length
             }
             if (mode == 3) return
@@ -895,11 +912,44 @@ class AiClient(private val settings: AiSettings) {
             return DEGENERATE_PREFIX.matches(low)
         }
 
+        /**
+         * 漏写花括号的信封字段头是否仍在「未定形」阶段：answer 逐字到达（a→an→…），
+         * 到齐后可能还跟着引号/冒号（中英文冒号都认），出现模板之外的字符才放行定通道。
+         * 正常英文单词（如 "answers to…"）在第三个字母处就会拐弯放行，不误伤。
+         */
+        private fun holdingEnvelopeHead(t: String): Boolean {
+            val s = t.trimStart()
+            if (s.isEmpty()) return true
+            val low = s.lowercase()
+            val bare = low.removePrefix("\"")
+            if (bare.length <= 6 && "answer".startsWith(bare)) return true
+            if (bare.startsWith("answer")) {
+                val tail = bare.substring(6)
+                return tail.length <= 4 && tail.all { it == '"' || it == '：' || it == ':' || it == ' ' || it == '“' || it == '”' }
+            }
+            return false
+        }
+
+        /** Markdown 代码围栏逐字到达（` → `` → ``` → ```js…）时押住，定形后由 FENCE_HEAD 剥头 */
+        private fun holdingFenceHead(t: String): Boolean {
+            val s = t.trimStart()
+            if (s.isEmpty()) return false
+            if (s.length < 3) return "`".repeat(s.length) == s
+            if (!s.startsWith("```")) return false
+            val rest = s.substring(3).lowercase()
+            return rest.isNotEmpty() && rest.all { it.isLetterOrDigit() || it == '_' || it == '-' }
+        }
+
         companion object {
             // "answer":"...（可未闭合）——值部分贪婪匹配到当前位置
             private val ANSWER_FIELD = Regex("\"answer\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)")
             // answer 值开头的退化垃圾：连吐 null（2 连以上）+ 可能粘着的字段头尾巴（er":"），只锚定开头
             private val DEGENERATE_PREFIX = Regex("(?i)^\\s*null{2,}[a-z]{0,6}[\"“”]{0,2}[:：]{0,2}[\"“”]{0,2}")
+            // 漏写左花括号的信封：带引号的 "answer": 按信封通道处理，裸 answer: 按纯文本剥头
+            private val QUOTED_ANSWER_HEAD = Regex("(?i)^\\s*\"answer\"\\s*[:：]\\s*")
+            private val ENVELOPE_HEAD = Regex("(?i)^\\s*answer\\s*[:：]\\s*")
+            // 包裹信封的 Markdown 围栏（```json 换行或直接跟花括号都认）
+            private val FENCE_HEAD = Regex("(?i)^```[a-zA-Z0-9_-]*(?:\\r?\\n)?")
         }
     }
 
@@ -956,6 +1006,8 @@ class AiClient(private val settings: AiSettings) {
     }
 
     private fun parseReply(content: String): AssistantReply {
+        // 终稿兜底：先剥掉违规的工具调用标签，别让调用文本混进卡片或被播报
+        val content = stripToolCallText(content)
         val start = content.indexOf('{')
         val end = content.lastIndexOf('}')
         if (start in 0 until end) {
@@ -1048,7 +1100,7 @@ class AiClient(private val settings: AiSettings) {
         return "$answer\n\n$merged"
     }
 
-    /** 连排 null 是模型的退化输出（深度思考下常见），从回答正文里整段清掉 */
+        /** 连排 null 是模型的退化输出（深度思考下常见），从回答正文里整段清掉 */
     private fun stripDegenerateNulls(s: String): String {
         // 值开头的退化垃圾（如 "nullnuller\":\""：2 连 null + 粘回来的字段头尾巴）先剥掉
         var t = s.replace(Regex("(?i)^[\\s]*null{2,}[a-z]{0,6}[\"“”]{0,2}[:：]{0,2}[\"“”]{0,2}\\s*"), "")
@@ -1209,7 +1261,7 @@ class AiClient(private val settings: AiSettings) {
          */
         fun webSearchRule(settings: AiSettings): String? {
             if (settings.presetId != "deepseek" || settings.apiKey.isBlank() || !settings.searchEnabled) return null
-            return "联网能力：本请求已挂载 deepseek_web_search / deepseek_read_url 服务端工具，联网检索由服务端自动完成、结果自动进入你的上下文。涉及时效性信息（新产品/新版本/新闻/价格/型号/赛事等训练截止后可能变化的事实），或用户要求\"搜一下/查一下/查最新\"时，先联网检索再回答，绝不凭训练记忆断言\"没有/不存在\"，也绝不对用户说\"我无法联网/无法检索\"。注意：绝不要在回答正文里输出 <tool_call> 等工具调用标签或参数 JSON——那是给系统看的数据，用户会原样看到；你只管输出正常回答。确实检索后仍无可靠结果时，才明说不确定并建议查证渠道。"
+            return "联网能力：本请求已挂载 deepseek_web_search / deepseek_read_url 服务端工具，联网检索由服务端自动完成、结果自动进入你的上下文。涉及时效性信息（新产品/新版本/新闻/价格/型号/赛事等训练截止后可能变化的事实），或用户要求\"搜一下/查一下/查最新\"时，先联网检索再回答，绝不凭训练记忆断言\"没有/不存在\"，也绝不对用户说\"我无法联网/无法检索\"。注意：绝不要在回答正文里输出 <tool_search>、<tool_call>、<tool_arguments> 等任何工具调用标签或参数 JSON——那是给系统看的数据，用户会原样看到甚至被朗读出来；你只管输出正常回答。确实检索后仍无可靠结果时，才明说不确定并建议查证渠道。"
         }
 
         /**
@@ -1229,6 +1281,7 @@ class AiClient(private val settings: AiSettings) {
             以 json 格式输出：{"answer": "一句话总结，不超过2句", "steps": ["要点1", "要点2", ...]，快问快答时为空数组, "action": "一句话的下一步动作建议，没有则为 null"}
             注意：answer 字段必须放在 JSON 最前面（用户边生成边看，answer 先出才有流式体验）
             注意：回答正文里绝不出现 answer/steps/action/map 这些字段名，也不解释输出格式或回答档位（"steps 留空""按你的简洁档"这类说明）——那些是给机器看的约定，用户看不懂；照常把回答写完整就行。
+            注意：回答正文绝不允许出现 <tool_search>、<tool_call> 等任何形式的工具调用标签、XML 标记或调用参数 JSON——工具由系统自动执行，你只管把回答写成正常的话；也绝不使用 emoji 表情符号（👉💡😊等），追问和建议都用纯文字表达。
             注意：表格、清单、长正文一律放进 answer 字段（answer 不限长度，可以多行多段），整个回复只输出这一个 JSON 信封，绝不在 JSON 前后附加正文、表格或代码块，也绝不输出第二个 JSON。
             另外，当回答涉及具体地点时（某景点/场馆/店铺的位置、怎么去、从A到B、值得一去的去处），加一个 "map" 字段让界面在回答下方配一张地图：
             {"type": "place" 或 "route", "keyword": "地点关键词", "origin": "起点名", "destination": "目的地名"}
@@ -1241,6 +1294,42 @@ class AiClient(private val settings: AiSettings) {
         """.trimIndent()
 
         /**
+         * 终稿兜底：剥掉模型违规写进正文的工具调用文本（<tool_search>/<tool_call> 等任何
+         * <tool_xxx> 包裹块，含 <tool_name>/<tool_arguments> 内层标签），再清掉没配对成功的
+         * 孤立标签。流式抑制与 parseInlineToolCall 救援是主链路，这里兜住漏网的——
+         * v0.9.92 真机实拍 75 字的"回答"整段是 <tool_search> 调用文本，还全文播给了用户。
+         */
+        internal fun stripToolCallText(s: String): String {
+            var t = s
+            // 分体形态（<tool_call>名</tool_call>{"参数":…}）连身后的参数 JSON 一起剥，别让它单独漏下
+            t = t.replace(Regex("<tool_\\w+>\\s*[\\w.]+\\s*</tool_\\w+>\\s*\\{[\\s\\S]*?\\}"), "")
+            // 由内向外循环剥：块内容不含工具标签的最内层成对块先剥掉，外层包裹露出后下一轮剥。
+            // 一次非贪婪匹配只会剥到第一个闭合标签，嵌套包裹会剩下参数 JSON
+            while (true) {
+                val next = t.replace(Regex("<tool_(\\w+)>(?:(?!</?tool_)[\\s\\S])*?</tool_\\1>"), "")
+                if (next == t) break
+                t = next
+            }
+            return t.replace(Regex("</?tool_\\w+>"), "").trim()
+        }
+
+        /**
+         * 思考链展示清洗：模型在 reasoning_content 里也会"演练"工具调用（XML 标签逐字到达），
+         * 展示时把成对块剥掉；还没闭合的半截（含正在到达的 `<tool_sea`）从起点整段藏住，
+         * 等闭合后自然剥除或确认是普通思考再放出来。
+         */
+        internal fun stripReasoningDisplay(s: String): String {
+            var cut = -1
+            Regex("<tool_(\\w+)>").findAll(s).forEach { m ->
+                if (s.indexOf("</tool_${m.groupValues[1]}>", m.range.last + 1) < 0 && cut < 0) cut = m.range.first
+            }
+            var t = if (cut >= 0) s.substring(0, cut) else s
+            val lt = t.lastIndexOf("<tool_")
+            if (lt >= 0 && !t.substring(lt).contains('>')) t = t.substring(0, lt)
+            return stripToolCallText(t)
+        }
+
+        /**
          * 清掉模型输出里的 Markdown 痕迹，但**保留结构**（v0.8.48 起表格/图表卡要靠结构渲染）：
          * - 图表围栏块（```mermaid / ```flowchart / ```mindmap 等）整块原样保留，含围栏行——渲染层靠它生成图表卡；
          * - Markdown 表格整组保留（含 |---| 分隔行），只清单元格内的加粗/反引号——渲染层靠它生成表格卡；
@@ -1249,7 +1338,9 @@ class AiClient(private val settings: AiSettings) {
          * 模型偶尔把格式约定说漏进回答（如"steps 留空（按你的简洁档）。"）也一并摘掉。
          */
         internal fun stripMarkdown(s: String): String {
-            val lines = s.split('\n')
+            // 模型违规写进正文的工具调用标签整段剥掉（stripToolCallText），别混进卡片被播报
+            val src = stripToolCallText(s)
+            val lines = src.split('\n')
             val out = StringBuilder()
             var inFence = false
             var fenceDiagram = false
@@ -1293,6 +1384,9 @@ class AiClient(private val settings: AiSettings) {
             }
             var t = out.toString()
                 .replace(Regex("(?m)^#{1,6} +"), "")             // 行首标题井号（# 后必须带空格，#话题标签 不受影响）
+                // 信封字段头剥掉（模型偶尔把 "answer":/answer：/steps:[ 写进行首——
+                // 字段名是给机器看的约定，上屏难看、TTS 还会把 "answer" 当单词念出来）
+                .replace(Regex("(?im)^[ \\t]*\"?(answer|steps|action|map)\"?[ \\t]*[:：][ \\t]*(?:[\"\\[{][ \\t]*)*"), "")
             t = t.replace(
                 Regex("(?i)\\n?\\s*(?:answer|steps|action|map)\\s*字段?\\s*(?:留空|省略|为空)[（(][^）)]*[)）][。；;]?"),
                 "",

@@ -919,7 +919,14 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                         live.feed(d)
                     }
                 },
-                onReasoning = { d -> _stream.update { cur -> val s = cur ?: StreamState(); s.copy(reasoning = s.reasoning + d) } },
+                // 思考链展示清洗：模型在 reasoning_content 里也会"演练"工具调用（XML 标签逐字到达），
+                // 原样上屏就是一坨代码——剥掉成对块、藏住未闭合的半截，普通思考内容不受影响
+                onReasoning = { d ->
+                    _stream.update { cur ->
+                        val s = cur ?: StreamState()
+                        s.copy(reasoning = AiClient.stripReasoningDisplay(s.reasoning + d))
+                    }
+                },
                 // 退化输出自动重试时复位流式卡：重试的内容从头累积，不和上一轮的垃圾拼在一起
                 onRetry = {
                     _stream.value = StreamState()
