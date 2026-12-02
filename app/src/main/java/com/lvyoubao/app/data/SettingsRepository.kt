@@ -58,6 +58,8 @@ class SettingsRepository(private val context: Context) {
         val duplexVoice = stringPreferencesKey("duplex_voice")
         val duplexDialect = stringPreferencesKey("duplex_dialect")
         val duplexMusic = booleanPreferencesKey("duplex_music")
+        val duplexMaxCallMin = intPreferencesKey("duplex_max_call_min")
+        val duplexIdleHangupSec = intPreferencesKey("duplex_idle_hangup_sec")
         val wakeAction = stringPreferencesKey("wake_action")
         val reasoningEffort = stringPreferencesKey("reasoning_effort")
         val savedAddresses = stringPreferencesKey("saved_addresses")
@@ -117,6 +119,8 @@ class SettingsRepository(private val context: Context) {
             duplexVoice = p[Keys.duplexVoice] ?: defaults.duplexVoice,
             duplexDialect = p[Keys.duplexDialect] ?: defaults.duplexDialect,
             duplexMusic = p[Keys.duplexMusic] ?: defaults.duplexMusic,
+            duplexMaxCallMin = p[Keys.duplexMaxCallMin] ?: defaults.duplexMaxCallMin,
+            duplexIdleHangupSec = p[Keys.duplexIdleHangupSec] ?: defaults.duplexIdleHangupSec,
             wakeAction = p[Keys.wakeAction] ?: defaults.wakeAction,
             reasoningEffort = p[Keys.reasoningEffort] ?: "high",
             // 地址列表：新格式优先；旧版只有一个 homeAddress 时迁移成「家」一条，不丢老用户数据
@@ -177,6 +181,8 @@ class SettingsRepository(private val context: Context) {
             p[Keys.duplexVoice] = settings.duplexVoice
             p[Keys.duplexDialect] = settings.duplexDialect
             p[Keys.duplexMusic] = settings.duplexMusic
+            p[Keys.duplexMaxCallMin] = settings.duplexMaxCallMin
+            p[Keys.duplexIdleHangupSec] = settings.duplexIdleHangupSec
             p[Keys.wakeAction] = settings.wakeAction
             p[Keys.reasoningEffort] = settings.reasoningEffort
             p[Keys.savedAddresses] = providerJson.encodeToString(settings.savedAddresses)

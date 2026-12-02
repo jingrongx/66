@@ -72,6 +72,23 @@ internal fun VoiceConfigCard(state: SettingsViewModel.UiState, vm: SettingsViewM
         VoiceOption("0", "关闭（默认）"),
         VoiceOption("1", "开启（说「唱一首…」会开唱）"),
     )
+    // 自动挂断计时：0 一律表示关闭（默认），避免用户没想好就被挂电话
+    val maxCallOptions = listOf(
+        VoiceOption("0", "关闭（默认）"),
+        VoiceOption("5", "5 分钟"),
+        VoiceOption("10", "10 分钟"),
+        VoiceOption("20", "20 分钟"),
+        VoiceOption("30", "30 分钟"),
+        VoiceOption("60", "60 分钟"),
+    )
+    val idleHangupOptions = listOf(
+        VoiceOption("0", "关闭（默认）"),
+        VoiceOption("30", "30 秒"),
+        VoiceOption("60", "1 分钟"),
+        VoiceOption("120", "2 分钟"),
+        VoiceOption("300", "5 分钟"),
+        VoiceOption("600", "10 分钟"),
+    )
 
     Column(
         Modifier
@@ -371,6 +388,48 @@ internal fun VoiceConfigCard(state: SettingsViewModel.UiState, vm: SettingsViewM
                             )
                         }
                     }
+                    Spacer(Modifier.height(8.dp))
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        CsLabel("通话超时挂断")
+                        Spacer(Modifier.width(10.dp))
+                        Box(Modifier.weight(1f)) {
+                            SettingsDropdown(
+                                options = maxCallOptions,
+                                selected = maxCallOptions.firstOrNull { it.id == d.duplexMaxCallMin.toString() }
+                                    ?: maxCallOptions.first(),
+                                label = { it.label },
+                                onSelect = { v ->
+                                    vm.updateDraft { it.copy(duplexMaxCallMin = v.id.toIntOrNull() ?: 0) }
+                                },
+                                fill = fieldBg,
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        CsLabel("静音超时挂断")
+                        Spacer(Modifier.width(10.dp))
+                        Box(Modifier.weight(1f)) {
+                            SettingsDropdown(
+                                options = idleHangupOptions,
+                                selected = idleHangupOptions.firstOrNull { it.id == d.duplexIdleHangupSec.toString() }
+                                    ?: idleHangupOptions.first(),
+                                label = { it.label },
+                                onSelect = { v ->
+                                    vm.updateDraft { it.copy(duplexIdleHangupSec = v.id.toIntOrNull() ?: 0) }
+                                },
+                                fill = fieldBg,
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "两项计时默认关闭：通话超时限制单次通话最长时长；静音超时按「双方都没有声音往来」计时，" +
+                            "到点自动挂断回到待机。",
+                        color = p.faint,
+                        fontSize = 10.sp,
+                        lineHeight = 15.sp,
+                    )
                     Spacer(Modifier.height(8.dp))
                     Column(
                         Modifier

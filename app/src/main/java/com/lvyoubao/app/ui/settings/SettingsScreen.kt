@@ -1382,14 +1382,23 @@ internal fun openHomeSettings(context: Context): Boolean {
     return false
 }
 
+/** 字号档位：小 → 标准 → 特大 → 三倍（300% 封顶），设置弹窗与显示名共用同一份 */
+internal val FONT_SCALE_STEPS = listOf(
+    0.85f to "小一档",
+    1.0f to "标准",
+    1.15f to "大一档",
+    1.3f to "特大",
+    1.5f to "特大+",
+    1.75f to "超大",
+    2.0f to "两倍",
+    2.5f to "2.5 倍",
+    3.0f to "三倍",
+)
+
 /** 字号系数显示名（未知自定义值兜底显示百分比） */
-internal fun fontScaleLabel(v: Float): String = when (v) {
-    0.85f -> "小一档 85%"
-    1.0f -> "标准 100%"
-    1.15f -> "大一档 115%"
-    1.3f -> "特大 130%"
-    else -> "${(v * 100).toInt()}%"
-}
+internal fun fontScaleLabel(v: Float): String =
+    FONT_SCALE_STEPS.firstOrNull { it.first == v }?.let { "${it.second} ${(v * 100).toInt()}%" }
+        ?: "${(v * 100).toInt()}%"
 
 /** 空闲息屏时长文案：0 = 常亮，其余按秒显示（满 60 秒进位成分钟） */
 internal fun screenOffLabel(sec: Int): String = when {
@@ -1414,18 +1423,18 @@ private fun FontScaleDialog(
         onDismissRequest = onDismiss,
         title = { Text(title, fontWeight = FontWeight.Bold) },
         text = {
-            // 同上：4 档字号 + 说明，在 320dp 高的屏上会顶到边界，加滚动保险
+            // 9 档字号 + 说明，小屏放不下：限高 + 滚动
             Column(
                 Modifier
-                    .heightIn(max = 170.dp)
+                    .heightIn(max = 280.dp)
                     .verticalScroll(rememberScrollState()),
             ) {
-                listOf(0.85f to "小一档", 1.0f to "标准", 1.15f to "大一档", 1.3f to "特大").forEach { (value, label) ->
+                FONT_SCALE_STEPS.forEach { (value, label) ->
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable { onPick(value) }
-                            .padding(vertical = 8.dp),
+                            .padding(vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         RadioButton(selected = current == value, onClick = { onPick(value) })
@@ -1435,7 +1444,11 @@ private fun FontScaleDialog(
                         Text("${(value * 100).toInt()}%", fontSize = 12.sp)
                     }
                 }
-                Text("调整后该模式全部文字整体放大/缩小，立即生效", fontSize = 11.sp)
+                Text(
+                    "调整后该模式全部文字整体放大/缩小，立即生效；超过 200% 时个别按钮/标签可能换行或截断，属正常放大效果",
+                    fontSize = 11.sp,
+                    lineHeight = 16.sp,
+                )
             }
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text("完成") } },

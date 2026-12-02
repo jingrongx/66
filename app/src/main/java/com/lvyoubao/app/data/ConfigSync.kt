@@ -26,6 +26,8 @@ data class SyncableConfig(
     val mapMirrorUrl: String = "",
     val duplexApiKey: String = "",   // 豆包全双工实时语音 Key
     val duplexVoice: String = "",    // 全双工音色 ID
+    val duplexMaxCallMin: Int? = null,    // 全双工通话最长时长（分钟，0=关闭）
+    val duplexIdleHangupSec: Int? = null, // 全双工静音超时（秒，0=关闭）
 
     // ===== 全量同步扩展（设计稿：同步所有配置页的所有配置）=====
     // 布尔/数值一律可空：null = 旧版载荷没这个字段，merge 时保留接收端原值，兼容老二维码
@@ -84,6 +86,8 @@ object ConfigSyncCodec {
         mapMirrorUrl = s.mapMirrorUrl,
         duplexApiKey = s.duplexApiKey,
         duplexVoice = s.duplexVoice,
+        duplexMaxCallMin = s.duplexMaxCallMin,
+        duplexIdleHangupSec = s.duplexIdleHangupSec,
         thinking = s.thinking,
         reasoningEffort = s.reasoningEffort,
         searchEnabled = s.searchEnabled,
@@ -134,6 +138,8 @@ object ConfigSyncCodec {
         mapMirrorUrl = c.mapMirrorUrl.ifEmpty { s.mapMirrorUrl },
         duplexApiKey = c.duplexApiKey.ifEmpty { s.duplexApiKey },
         duplexVoice = c.duplexVoice.ifEmpty { s.duplexVoice },
+        duplexMaxCallMin = c.duplexMaxCallMin ?: s.duplexMaxCallMin,
+        duplexIdleHangupSec = c.duplexIdleHangupSec ?: s.duplexIdleHangupSec,
         // 字符串：非空覆盖；布尔/数值可空：null（旧版载荷没带）保留接收端原值
         thinking = c.thinking ?: s.thinking,
         reasoningEffort = c.reasoningEffort.ifEmpty { s.reasoningEffort },

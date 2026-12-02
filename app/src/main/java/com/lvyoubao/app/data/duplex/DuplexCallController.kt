@@ -249,8 +249,31 @@ class DuplexCallController(
         timerJob = scope.launch {
             while (_ui.value.active) {
                 delay(1_000)
-                val elapsed = ((System.currentTimeMillis() - _ui.value.startedAtMs) / 1000L).toInt().coerceAtLeast(0)
+                val now = System.currentTimeMillis()
+                val elapsed = ((now - _ui.value.startedAtMs) / 1000L).toInt().coerceAtLeast(0)
                 _ui.update { it.copy(elapsedSec = elapsed) }
+                // 自动挂断计时：两项都默认 0=关闭，只在用户显式设置后生效
+                val maxSec = currentSettings.duplexMaxCallMin * 60
+                if (maxSec > 0 && elapsed >= maxSec) {
+                    LogStore.log(
+                        "duplex",
+                        "通话超时：已通话 ${elapsed} 秒（上限 ${currentSettings.duplexMaxCallMin} 分钟），自动挂断",
+                    )
+                    hangUp()
+                    return@launch
+                }
+                val idleSec = currentSettings.duplexIdleHangupSec
+                if (idleSec > 0) {
+                    val silentSec = ((now - lastVoiceAt) / 1000L).toInt().coerceAtLeast(0)
+                    if (silentSec >= idleSec) {
+                        LogStore.log(
+                            "duplex",
+                            "静音超时：已 ${silentSec} 秒无声音交流（上限 ${idleSec} 秒），自动挂断",
+                        )
+                        hangUp()
+                        return@launch
+                    }
+                }
             }
         }
         collapseJob?.cancel()
