@@ -11,6 +11,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -20,8 +21,8 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
@@ -88,7 +89,8 @@ fun HanziStrokeCard(card: HanziCardData, largeText: Boolean = false, mini: Boole
     val chipSize = if (largeText) 15.sp else 12.sp
     // 机器人 308×240px（约 411×320dp）这类小屏：卡片必须收着长，否则一张卡顶满整屏
     val config = LocalConfiguration.current
-    val compact = mini || config.screenWidthDp < 480 || config.screenHeightDp < 420
+    // 只有「小屏/横屏矮窗口」才收成 compact；普通手机竖屏即使宽度 <480dp 也要用完整卡（FlowRow 换行）
+    val compact = mini || config.screenHeightDp < 420
     val canvasMax = when {
         mini -> minOf(
             config.screenWidthDp - 40,
@@ -253,13 +255,11 @@ private fun StrokeWritingView(
     }
 
     Spacer(Modifier.height(if (compact) 6.dp else 10.dp))
-    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-        Canvas(
-            Modifier
-                .widthIn(max = canvasMax)
-                .fillMaxWidth()
-                .aspectRatio(1f),
-        ) {
+    BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        // 显式算正方形边长：aspectRatio + fillMaxWidth 在横屏/大字号下可能被父约束改成长方形，
+        // 田字格和字就会错位。这里直接用 min(可用宽, 上限) 定死两边。
+        val side = minOf(maxWidth, canvasMax)
+        Canvas(Modifier.size(side)) {
             // 田字格
             val dash = PathEffect.dashPathEffect(floatArrayOf(8f, 8f))
             drawRect(color = grid, style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.2f))
@@ -276,7 +276,9 @@ private fun StrokeWritingView(
 
             withTransform({
                 translate(offX, offY)
-                scale(scale, -scale)
+                // 关键：Compose 的 scale 默认绕画布中心缩放，必须显式指定原点，
+                // 否则整字会被推到右下角、跑出田字格
+                scale(scale, -scale, pivot = Offset.Zero)
                 translate(-bounds[0], -bounds[3]) // bounds[3] = 原始坐标的最大 y（y 向上）
             }) {
                 paths.forEachIndexed { i, path ->
