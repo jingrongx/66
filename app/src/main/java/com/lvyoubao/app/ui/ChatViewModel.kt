@@ -713,7 +713,14 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                     is LocalCommandRouter.Outcome.Replied -> {
                         sessions.appendMessage(
                             sessionId,
-                            SessionMessage(role = "assistant", text = local.displayText, ts = System.currentTimeMillis()),
+                            SessionMessage(
+                                role = "assistant",
+                                text = local.displayText,
+                                // 笔顺回答的播报稿是逐笔念的，和屏幕上的短提示不同；持久化后「朗读」可重播
+                                speechText = if (local.hanzi != null) local.spokenText.takeIf { it != local.displayText } else null,
+                                hanziCard = local.hanzi,
+                                ts = System.currentTimeMillis(),
+                            ),
                         )
                         _ui.update { it.copy(sending = false, question = "", attachments = emptyList(), error = null) }
                         if ((liveSpeakEnabled || settingsValue.autoSpeak) && local.shouldSpeak) {
@@ -1405,7 +1412,7 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
         /** 天气类问题（强制注入专业气象数据） */
         val WEATHER_INTENT = Regex("天气|下雨|下雪|降雪|降雨|天晴|放晴|转晴|晴不晴|气温|温度|几度|冷不冷|热不热|穿什么|带伞|雨伞|刮风|风力|风速|湿度|降水")
         /** 拼一条消息的可朗读文本（回答 + 要点 + 建议），会话页与大字模式共用 */
-        fun speakableText(message: SessionMessage): String = buildString {
+        fun speakableText(message: SessionMessage): String = message.speechText ?: buildString {
             // v0.8.48：正文里的表格读成「列头…第1行…」、图表跳过（读代码没意义），其余文本原样
             append(RichBlocks.speakableText(message.text))
             message.steps.forEachIndexed { i, s -> append("。第${i + 1}条，$s") }

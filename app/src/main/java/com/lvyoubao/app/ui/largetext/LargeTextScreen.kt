@@ -118,6 +118,7 @@ import com.lvyoubao.app.ui.common.AutoSpeakEffect
 import com.lvyoubao.app.ui.common.CardShareTipDialog
 import com.lvyoubao.app.ui.common.DoubaoCallOverlay
 import com.lvyoubao.app.ui.common.HoldTalkFullScreenOverlay
+import com.lvyoubao.app.ui.common.HanziStrokeCard
 import com.lvyoubao.app.ui.common.RichContent
 import com.lvyoubao.app.ui.common.RichFullscreenHost
 import com.lvyoubao.app.ui.common.SpeechInput
@@ -1495,6 +1496,11 @@ private fun LargeTextAssistantCard(
                         }
                     }
                 }
+            }
+
+            message.hanziCard?.let { card ->
+                Spacer(Modifier.height(10.dp))
+                HanziStrokeCard(card = card, largeText = true)
             }
 
             message.mapCard?.let { card ->

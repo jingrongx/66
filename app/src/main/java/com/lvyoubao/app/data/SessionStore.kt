@@ -24,6 +24,8 @@ data class SessionMessage(
     // 发送时压缩落盘的图片文件路径（filesDir/sent_images），供缩略图/看大图与下一轮随历史重发；旧消息为空
     val imagePaths: List<String> = emptyList(),
     val mapCard: MapCardData? = null,   // 地图卡：问路线/地点时由工具层捕获，会话里直接渲染
+    val hanziCard: HanziCardData? = null, // 笔顺卡：问「某字怎么写」时本地生成，会话里渲染逐笔动画
+    val speechText: String? = null,     // 自定义播报稿（如笔顺逐笔念）；为空=按正文/steps 朗读
     val ts: Long,
     // 来自豆包全双工实时语音通话：S2S 已原声播报，切回对话界面后禁止被自动朗读重复播报
     val fromDuplexCall: Boolean = false,

@@ -15,6 +15,7 @@ import com.lvyoubao.app.data.AiSettings
 import com.lvyoubao.app.data.AppTools
 import com.lvyoubao.app.data.CalendarContext
 import com.lvyoubao.app.data.CallTimer
+import com.lvyoubao.app.data.HanziCardData
 import com.lvyoubao.app.data.HotwordCorrector
 import com.lvyoubao.app.data.LocalCommandRouter
 import com.lvyoubao.app.data.LocationContext
@@ -64,6 +65,7 @@ data class SparkMessage(
     val text: String,
     val photos: List<Bitmap> = emptyList(),
     val mapCard: MapCardData? = null,
+    val hanziCard: HanziCardData? = null,
 )
 
 /** 待发送照片：解码转正后的位图 + 视觉模型要的 base64 dataUrl */
@@ -486,7 +488,7 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
 
         when (outcome) {
             is LocalCommandRouter.Outcome.Replied -> {
-                appendMessage(SparkMessage("assistant", outcome.displayText))
+                appendMessage(SparkMessage("assistant", outcome.displayText, hanziCard = outcome.hanzi))
                 _eyeState.value = SparkEyeState.IDLE
                 if (outcome.shouldSpeak) speakHint(appContext, outcome.spokenText)
                 else finishSpeaking()

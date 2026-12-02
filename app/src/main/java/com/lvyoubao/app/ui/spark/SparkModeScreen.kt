@@ -999,6 +999,15 @@ private fun ChatStream(
                             Spacer(Modifier.height((6 * scale).dp))
                             RouteMapCard(card = card, app = app, largeText = false)
                         }
+                        msg.hanziCard?.let { card ->
+                            Spacer(Modifier.height((6 * scale).dp))
+                            // 灵动屏（手表/机器人小屏）用 mini：只留大字动画 + 当前笔 + 重播，卡片不会被顶出屏
+                            com.lvyoubao.app.ui.common.HanziStrokeCard(
+                                card = card,
+                                largeText = false,
+                                mini = true,
+                            )
+                        }
                     }
                 }
             }

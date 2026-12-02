@@ -110,6 +110,8 @@ object LocalCommandRouter {
             val displayText: String,
             val spokenText: String = displayText,
             val shouldSpeak: Boolean = true,
+            /** 笔顺卡：问「某字怎么写」时携带；普通本地回复为 null */
+            val hanzi: HanziCardData? = null,
         ) : Outcome()
         data class LookRequested(val userAsk: String) : Outcome()
         data class StopConversationRequested(val replyText: String) : Outcome()
@@ -156,6 +158,29 @@ object LocalCommandRouter {
                 return Outcome.Replied("好的，不响了")
             }
             CallTimer.stopAlarm()
+        }
+
+        // 「这个字怎么写 / 某字笔顺」：本地秒出笔顺动画卡，不占大模型；
+        // 生僻字没有内置矢量数据时退回正常 AI 回答（宁可不画，也不画错）
+        HanziIntent.match(text)?.let { chars ->
+            val glyphs = HanziStrokes.loadMany(context, chars)
+            if (glyphs.isNotEmpty()) {
+                val supported = glyphs.map { it.char }
+                val missing = chars.filter { it !in supported }
+                val display = buildString {
+                    append("“${supported.joinToString("")}”的笔顺动画：")
+                    append(glyphs.joinToString("，") { "“${it.char}”${it.strokes.size}画" })
+                    append("。下面一笔一笔看，点「重播」可以再看一遍。")
+                    if (missing.isNotEmpty()) {
+                        append("（“${missing.joinToString("")}”的笔顺数据暂时没有）")
+                    }
+                }
+                return Outcome.Replied(
+                    displayText = display,
+                    spokenText = HanziStrokes.narration(glyphs),
+                    hanzi = HanziCardData(chars = supported, unsupported = missing),
+                )
+            }
         }
 
         if (settings.robotEnabled) {

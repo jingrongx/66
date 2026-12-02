@@ -104,6 +104,7 @@ import com.lvyoubao.app.ui.ChatViewModel
 import com.lvyoubao.app.ui.common.AutoSpeakEffect
 import com.lvyoubao.app.ui.common.DoubaoCallOverlay
 import com.lvyoubao.app.ui.common.HoldTalkFullScreenOverlay
+import com.lvyoubao.app.ui.common.HanziStrokeCard
 import com.lvyoubao.app.ui.common.RichContent
 import com.lvyoubao.app.ui.common.RichFullscreenHost
 import com.lvyoubao.app.ui.common.TtsPlayer
@@ -1130,6 +1131,11 @@ private fun AssistantCard(
                         }
                     }
                 }
+            }
+            // 问「某字怎么写」时：回答下方给逐笔动画卡
+            message.hanziCard?.let { card ->
+                Spacer(Modifier.height(10.dp))
+                HanziStrokeCard(card = card, largeText = false)
             }
             // 问路线/地点时：回答下方直接给可交互的地图卡
             message.mapCard?.let { card ->
