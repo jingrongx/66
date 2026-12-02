@@ -32,6 +32,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -59,7 +60,10 @@ import com.lvyoubao.app.data.HanziCardData
 import com.lvyoubao.app.data.HanziGlyph
 import com.lvyoubao.app.data.HanziStroke
 import com.lvyoubao.app.data.HanziStrokes
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import java.io.File
 import kotlin.math.max
 import kotlin.math.min
 
@@ -70,11 +74,19 @@ import kotlin.math.min
  * 语音播报稿由 [HanziStrokes.narration] 逐笔生成（在消息层持久化，点「朗读」可重播）。
  */
 @Composable
-fun HanziStrokeCard(card: HanziCardData, largeText: Boolean = false, mini: Boolean = false) {
+fun HanziStrokeCard(
+    card: HanziCardData,
+    largeText: Boolean = false,
+    mini: Boolean = false,
+    /** 是否自动播报（只有最新一条回答为 true；老消息滚回来不自动出声，点重播才念） */
+    autoPlayVoice: Boolean = false,
+) {
     val context = LocalContext.current
     var glyphs by remember(card.chars) { mutableStateOf<List<HanziGlyph>>(emptyList()) }
     var loading by remember(card.chars) { mutableStateOf(true) }
     var selected by rememberSaveable(card.chars) { mutableStateOf(0) }
+    // 用户点过字签/重播后，即使老消息也要出声
+    var voiceRequest by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(card.chars) {
         loading = true
@@ -171,7 +183,10 @@ fun HanziStrokeCard(card: HanziCardData, largeText: Boolean = false, mini: Boole
                             ),
                             modifier = Modifier
                                 .clip(RoundedCornerShape(10.dp))
-                                .clickable { selected = idx },
+                                .clickable {
+                                    selected = idx
+                                    voiceRequest++
+                                },
                         ) {
                             Text(
                                 "${g.char} · ${g.strokes.size}画",
@@ -194,6 +209,7 @@ fun HanziStrokeCard(card: HanziCardData, largeText: Boolean = false, mini: Boole
                 canvasMax = canvasMax,
                 bodySize = bodySize,
                 chipSize = chipSize,
+                autoPlayVoice = autoPlayVoice || voiceRequest > 0,
             )
 
             if (card.unsupported.isNotEmpty()) {
@@ -218,12 +234,14 @@ private fun StrokeWritingView(
     canvasMax: androidx.compose.ui.unit.Dp,
     bodySize: androidx.compose.ui.unit.TextUnit,
     chipSize: androidx.compose.ui.unit.TextUnit,
+    autoPlayVoice: Boolean,
 ) {
     val scheme = MaterialTheme.colorScheme
     val ink = scheme.onSurface
     val ghost = scheme.onSurface.copy(alpha = 0.12f)
     val grid = scheme.outline.copy(alpha = 0.25f)
     val accent = scheme.primary
+    val context = LocalContext.current
 
     val paths = remember(glyph) {
         glyph.strokes.map { s ->
@@ -236,22 +254,79 @@ private fun StrokeWritingView(
     var current by remember(glyph) { mutableIntStateOf(0) }
     var progress by remember(glyph) { mutableFloatStateOf(0f) }
     var finished by remember(glyph) { mutableStateOf(false) }
+    var preparing by remember(glyph) { mutableStateOf(false) }
+    var voiceOn by remember(glyph) { mutableStateOf(autoPlayVoice) }
+
+    // 消息底部「朗读」走 TtsPlayer 时让出声道，别和逐笔语音叠在一起
+    val ttsState by TtsPlayer.state.collectAsState()
+    LaunchedEffect(ttsState) {
+        if (ttsState is TtsPlayer.State.Speaking || ttsState is TtsPlayer.State.Loading) {
+            HanziVoice.stop()
+        }
+    }
 
     LaunchedEffect(glyph, replay) {
         finished = false
-        // 一笔一笔写：笔尖沿中线走完一笔，停顿一下再起下一笔。
-        // 单笔时长对齐语音「第X笔，横」的语速，动画和播报大体同步。
-        val drawMs = 780
-        val pauseMs = 260
-        for (i in glyph.strokes.indices) {
-            current = i
-            progress = 0f
-            animate(0f, 1f, animationSpec = tween(drawMs, easing = LinearEasing)) { v, _ ->
-                progress = v
+        current = 0
+        progress = 0f
+        var token = 0
+        try {
+            val wantVoice = voiceOn
+            var clips: Map<String, File> = emptyMap()
+            var durations: Map<String, Long> = emptyMap()
+            if (wantVoice) {
+                preparing = true
+                val intro = HanziStrokes.charIntro(glyph)
+                val texts = listOf(intro) + glyph.strokes.map { it.name }
+                clips = HanziVoice.prepare(context, texts)
+                durations = clips.mapValues { HanziVoice.durationMs(it.value) }
+                token = HanziVoice.newSession()
+                preparing = false
             }
-            delay(pauseMs.toLong())
+
+            if (!wantVoice || clips.isEmpty()) {
+                // 没有逐笔音频（离线 / 首选系统 TTS / 合成超时）：退回整段朗读，动画按固定节拍
+                if (wantVoice) {
+                    TtsPlayer.speak(context, HanziStrokes.narration(listOf(glyph)))
+                }
+                for (i in glyph.strokes.indices) {
+                    current = i
+                    progress = 0f
+                    animate(0f, 1f, animationSpec = tween(780, easing = LinearEasing)) { v, _ ->
+                        progress = v
+                    }
+                    delay(180)
+                }
+                finished = true
+                return@LaunchedEffect
+            }
+
+            // 先念「某字共几画」，再逐笔：画到哪一笔，念哪一笔的名字
+            clips[HanziStrokes.charIntro(glyph)]?.let { intro ->
+                HanziVoice.play(token, intro)
+                delay(100)
+            }
+            for (i in glyph.strokes.indices) {
+                current = i
+                progress = 0f
+                val stroke = glyph.strokes[i]
+                val clip = clips[stroke.name]
+                val voiceMs = durations[stroke.name] ?: 0L
+                // 单笔时长跟着这句笔画名的音频走：名字念完，这一笔也正好写完
+                val drawMs = max(650L, voiceMs + 80L).toInt()
+                coroutineScope {
+                    if (clip != null) launch { HanziVoice.play(token, clip) }
+                    animate(0f, 1f, animationSpec = tween(drawMs, easing = LinearEasing)) { v, _ ->
+                        progress = v
+                    }
+                }
+                delay(if (voiceMs > 0) 100 else 180)
+            }
+            finished = true
+        } finally {
+            preparing = false
+            if (token != 0) HanziVoice.release(token)
         }
-        finished = true
     }
 
     Spacer(Modifier.height(if (compact) 6.dp else 10.dp))
@@ -304,8 +379,11 @@ private fun StrokeWritingView(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
-            if (finished) "写完了 · 共 ${glyph.strokes.size} 画"
-            else "第 ${current + 1} 笔 · ${glyph.strokes.getOrNull(current)?.name.orEmpty()}",
+            when {
+                preparing -> "正在准备语音…"
+                finished -> "写完了 · 共 ${glyph.strokes.size} 画"
+                else -> "第 ${current + 1} 笔 · ${glyph.strokes.getOrNull(current)?.name.orEmpty()}"
+            },
             fontSize = bodySize,
             fontWeight = FontWeight.SemiBold,
             color = accent,
@@ -320,11 +398,17 @@ private fun StrokeWritingView(
                 color = accent,
                 modifier = Modifier
                     .clip(RoundedCornerShape(8.dp))
-                    .clickable { replay++ }
+                    .clickable {
+                        voiceOn = true
+                        replay++
+                    }
                     .padding(horizontal = 10.dp, vertical = 4.dp),
             )
         } else {
-            TextButton(onClick = { replay++ }) {
+            TextButton(onClick = {
+                voiceOn = true
+                replay++
+            }) {
                 Text(if (finished) "再看一遍" else "重播", fontSize = bodySize)
             }
         }

@@ -74,7 +74,7 @@ class HanziStrokeDataTest {
             ),
         )
         assertEquals(
-            "先写“你”字，共二画：第一笔，撇；第二笔，竖。",
+            "“你”字共二画。撇，竖。",
             HanziStrokes.narration(listOf(glyph)),
         )
     }

@@ -586,6 +586,7 @@ fun AskScreen(
                         }
                     }
                 }
+                val latestAssistantTs = messages.lastOrNull { it.role == "assistant" }?.ts
                 items(messages) { message ->
                     when (message.role) {
                         "user" -> UserBubble(
@@ -598,6 +599,7 @@ fun AskScreen(
                             savedMemory = vm.evidenceTitle(message) in savedEvidenceTitles,
                             onToggleMemory = { vm.toggleSaveMemory(message) },
                             app = app,
+                            autoPlayVoice = message.ts == latestAssistantTs,
                         )
                     }
                 }
@@ -1080,6 +1082,7 @@ private fun AssistantCard(
     savedMemory: Boolean,
     onToggleMemory: () -> Unit,
     app: TravelApp,
+    autoPlayVoice: Boolean = false,
 ) {
     val context = LocalContext.current
     val ttsState by TtsPlayer.state.collectAsState()
@@ -1135,7 +1138,7 @@ private fun AssistantCard(
             // 问「某字怎么写」时：回答下方给逐笔动画卡
             message.hanziCard?.let { card ->
                 Spacer(Modifier.height(10.dp))
-                HanziStrokeCard(card = card, largeText = false)
+                HanziStrokeCard(card = card, largeText = false, autoPlayVoice = autoPlayVoice)
             }
             // 问路线/地点时：回答下方直接给可交互的地图卡
             message.mapCard?.let { card ->

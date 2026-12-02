@@ -723,7 +723,7 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                             ),
                         )
                         _ui.update { it.copy(sending = false, question = "", attachments = emptyList(), error = null) }
-                        if ((liveSpeakEnabled || settingsValue.autoSpeak) && local.shouldSpeak) {
+                        if ((liveSpeakEnabled || settingsValue.autoSpeak) && local.shouldSpeak && local.hanzi == null) {
                             TtsPlayer.speak(context, local.spokenText)
                         }
                         return@launch

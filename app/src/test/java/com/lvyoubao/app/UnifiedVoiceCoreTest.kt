@@ -163,6 +163,20 @@ class UnifiedVoiceCoreTest {
                 nowMs = now,
             )
         )
+        // 笔顺卡：卡片自己逐笔念，消息层不得再整段朗读（否则两路声音叠在一起）
+        assertFalse(
+            shouldAutoSpeakFallback(
+                msg = normalMsg.copy(
+                    hanziCard = com.lvyoubao.app.data.HanziCardData(listOf("徐")),
+                ),
+                autoSpeak = true,
+                inClassicCall = false,
+                inDuplexCall = false,
+                suppressed = false,
+                lastSpokenTs = 0L,
+                nowMs = now,
+            )
+        )
         // 豆包全双工通话中禁止插手
         assertFalse(
             shouldAutoSpeakFallback(

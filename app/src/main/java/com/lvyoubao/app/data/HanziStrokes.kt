@@ -110,19 +110,20 @@ object HanziStrokes {
     }
 
     /**
-     * 语音播报稿：逐字、逐笔念出来，例如：
-     * 「"你"字共七画：第一笔，撇；第二笔，竖；……。再看"好"字，共六画：……。」
+     * 整段朗读稿：先报「某字共几画」，然后依次念笔画名（不念「第几笔」），例如：
+     * 「“徐”字共十画。撇，撇，竖，撇，捺，横，横，竖钩，撇，点。」
      */
     fun narration(glyphs: List<HanziGlyph>): String = buildString {
         glyphs.forEachIndexed { idx, glyph ->
             if (idx > 0) append("。")
-            append(if (idx == 0) "先写" else "再看")
-            append("“${glyph.char}”字，共${chineseNumber(glyph.strokes.size)}画：")
-            glyph.strokes.forEachIndexed { i, stroke ->
-                if (i > 0) append("；")
-                append("第${chineseNumber(i + 1)}笔，${stroke.name}")
-            }
+            append(charIntro(glyph))
+            append("。")
+            append(glyph.strokes.joinToString("，") { it.name })
         }
         append("。")
     }
+
+    /** 单字开场白：「“徐”字共十画」——笔顺卡逐笔播放前的第一句 */
+    fun charIntro(glyph: HanziGlyph): String =
+        "“${glyph.char}”字共${chineseNumber(glyph.strokes.size)}画"
 }

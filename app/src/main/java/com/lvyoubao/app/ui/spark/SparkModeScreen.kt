@@ -1001,11 +1001,13 @@ private fun ChatStream(
                         }
                         msg.hanziCard?.let { card ->
                             Spacer(Modifier.height((6 * scale).dp))
-                            // 灵动屏（手表/机器人小屏）用 mini：只留大字动画 + 当前笔 + 重播，卡片不会被顶出屏
+                            // 灵动屏（手表/机器人小屏）用 mini：只留动画 + 当前笔 + 重播，卡片不会被顶出屏。
+                            // 只有最后一条消息自动播报；翻开历史不突然出声。
                             com.lvyoubao.app.ui.common.HanziStrokeCard(
                                 card = card,
                                 largeText = false,
                                 mini = true,
+                                autoPlayVoice = msg === messages.lastOrNull(),
                             )
                         }
                     }

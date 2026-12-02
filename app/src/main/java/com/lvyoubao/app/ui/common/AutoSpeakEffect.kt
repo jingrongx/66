@@ -32,6 +32,8 @@ internal fun shouldAutoSpeakFallback(
     nowMs: Long = System.currentTimeMillis(),
 ): Boolean {
     if (msg == null || msg.role != "assistant") return false
+    // 笔顺卡自己逐笔念（画到哪笔念哪笔），消息层整段朗读会让两路声音叠在一起
+    if (msg.hanziCard != null) return false
     if (inDuplexCall || msg.fromDuplexCall || suppressed) return false
     if (!inClassicCall && !autoSpeak) return false
     if (msg.ts == lastSpokenTs) return false

@@ -490,8 +490,16 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
             is LocalCommandRouter.Outcome.Replied -> {
                 appendMessage(SparkMessage("assistant", outcome.displayText, hanziCard = outcome.hanzi))
                 _eyeState.value = SparkEyeState.IDLE
-                if (outcome.shouldSpeak) speakHint(appContext, outcome.spokenText)
-                else finishSpeaking()
+                if (outcome.hanzi != null) {
+                    // 笔顺卡：卡片自己逐笔播报，且动画要十几秒——别按「说完 N 秒回萌眼」把卡盖掉。
+                    // 用户看够了点右上角眼睛图标手动回去。
+                    idleToEyesJob?.cancel()
+                    ScreenAwake.keepOn()
+                } else if (outcome.shouldSpeak) {
+                    speakHint(appContext, outcome.spokenText)
+                } else {
+                    finishSpeaking()
+                }
             }
             is LocalCommandRouter.Outcome.StopConversationRequested -> {
                 appendMessage(SparkMessage("assistant", outcome.replyText))

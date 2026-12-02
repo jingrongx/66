@@ -549,6 +549,7 @@ fun LargeTextScreen(
                         )
                     }
                 }
+                val latestAssistantTs = messages.lastOrNull { it.role == "assistant" }?.ts
                 items(messages) { message ->
                     when (message.role) {
                         "user" -> LargeTextUserBubble(
@@ -567,6 +568,7 @@ fun LargeTextScreen(
                             },
                             savedMemory = vm.evidenceTitle(message) in savedEvidenceTitles,
                             onToggleMemory = { vm.toggleSaveMemory(message) },
+                            autoPlayVoice = message.ts == latestAssistantTs,
                         )
                     }
                 }
@@ -1370,6 +1372,7 @@ private fun LargeTextAssistantCard(
     onToggleSpeak: () -> Unit,
     savedMemory: Boolean,
     onToggleMemory: () -> Unit,
+    autoPlayVoice: Boolean = false,
 ) {
     val shareState = rememberCardShareState(message)
     val timeLabel = remember(message.ts) {
@@ -1500,7 +1503,7 @@ private fun LargeTextAssistantCard(
 
             message.hanziCard?.let { card ->
                 Spacer(Modifier.height(10.dp))
-                HanziStrokeCard(card = card, largeText = true)
+                HanziStrokeCard(card = card, largeText = true, autoPlayVoice = autoPlayVoice)
             }
 
             message.mapCard?.let { card ->
