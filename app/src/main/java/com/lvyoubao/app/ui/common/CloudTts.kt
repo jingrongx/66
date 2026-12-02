@@ -66,7 +66,8 @@ object CloudTts {
             val body = text.trim().take(MAX_CHARS)
             if (body.isEmpty() || apiKey.isBlank()) return@withContext null
             cacheDir.mkdirs()
-            val out = File(cacheDir, "tts_cld_${System.currentTimeMillis()}.mp3")
+            // 毫秒级文件名在并行合成时会撞名（笔顺卡逐笔合成），用系统唯一临时文件
+            val out = File.createTempFile("tts_cld_", ".mp3", cacheDir)
             for (voice in VOICE_CANDIDATES) {
                 val (file, tryNext) = runCatching {
                     attempt(body, out, apiKey, voice)

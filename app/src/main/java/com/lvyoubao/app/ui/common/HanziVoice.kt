@@ -24,8 +24,11 @@ import kotlin.coroutines.resume
  */
 object HanziVoice {
 
-    private const val CACHE_DIR = "hanzi_tts"
+    private const val CACHE_DIR = "hanzi_tts_v2"
     private const val PREPARE_TIMEOUT_MS = 4_500L
+
+    /** 旧版并行合成撞名留下的串音缓存，启动后第一次用时清掉 */
+    @Volatile private var legacyCacheCleared = false
 
     private var session = 0
     private var player: MediaPlayer? = null
@@ -45,6 +48,7 @@ object HanziVoice {
         } ?: emptyMap()
 
     private suspend fun clip(context: Context, text: String): File? = withContext(Dispatchers.IO) {
+        clearLegacyCache(context)
         val dir = File(context.cacheDir, CACHE_DIR).apply { mkdirs() }
         val file = File(dir, "hz_" + cacheKey(text) + ".mp3")
         if (file.length() > 0) return@withContext file
@@ -57,6 +61,12 @@ object HanziVoice {
             }
             file.takeIf { it.length() > 0 }
         }.getOrNull()
+    }
+
+    private fun clearLegacyCache(context: Context) {
+        if (legacyCacheCleared) return
+        legacyCacheCleared = true
+        runCatching { File(context.cacheDir, "hanzi_tts").deleteRecursively() }
     }
 
     private fun cacheKey(text: String): String {

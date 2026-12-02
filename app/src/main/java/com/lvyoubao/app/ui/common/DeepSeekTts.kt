@@ -60,7 +60,8 @@ object DeepSeekTts {
             val body = text.trim().take(MAX_CHARS)
             if (body.isEmpty() || apiKey.isBlank()) return@withContext null
             cacheDir.mkdirs()
-            val out = File(cacheDir, "tts_ds_${System.currentTimeMillis()}.wav")
+            // 毫秒级文件名在并行合成时会撞名（笔顺卡逐笔合成），用系统唯一临时文件
+            val out = File.createTempFile("tts_ds_", ".wav", cacheDir)
             for (voice in VOICES) {
                 val file = runCatching { attempt(body, out, apiKey, voice) }
                     .onFailure { e ->

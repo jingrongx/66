@@ -94,7 +94,9 @@ object EdgeTts {
         val body = text.trim().take(MAX_CHARS)
         if (body.isEmpty()) return null
         cacheDir.mkdirs()
-        val out = File(cacheDir, "tts_${System.currentTimeMillis()}.mp3")
+        // 不要用 System.currentTimeMillis() 命名：笔顺卡会并行合成多个笔画名，
+        // 同一毫秒内多个请求会撞到同一个临时文件，音频互相追加成串音（真机实测）
+        val out = File.createTempFile("tts_", ".mp3", cacheDir)
         var audioBytes = 0L
         val result = suspendCancellableCoroutine { cont ->
             val ws = client.newWebSocket(buildRequest(), object : WebSocketListener() {
