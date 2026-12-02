@@ -11,14 +11,14 @@ import java.io.FileInputStream
 import java.util.zip.GZIPInputStream
 
 /**
- * 内置笔顺数据（assets/hanzi 下的 .hz.gz 分片）解析回归：
+ * 内置笔顺数据（assets/hanzi 下的 .hzz gzip 分片）解析回归：
  * 直接读仓库里的分片，验证格式、笔画数、顺序名（含「横撇/横钩」「点2→点」两个消歧点）。
  */
 class HanziStrokeDataTest {
 
     private fun shardText(char: String): String {
         val cp = char.codePointAt(0)
-        val name = (cp and 0xFF).toString(16).padStart(2, '0') + ".hz.gz"
+        val name = (cp and 0xFF).toString(16).padStart(2, '0') + ".hzz"
         val file = listOf(
             File("src/main/assets/hanzi/$name"),
             File("app/src/main/assets/hanzi/$name"),

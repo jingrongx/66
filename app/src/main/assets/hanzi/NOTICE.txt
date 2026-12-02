@@ -1,7 +1,7 @@
 笔顺动画内置数据说明
 ====================
 
-hanzi/*.hz.gz
+hanzi/*.hzz
   - 笔画矢量路径与中线：hanzi-writer-data（https://github.com/chanind/hanzi-writer-data），
     数据源自 Make Me a Hanzi（https://github.com/skishore/makemeahanzi），
     由 Arphic PL KaitiM GB / UKai 字体轮廓生成，遵循 Arphic Public License（见 ARPHICPL.TXT）。

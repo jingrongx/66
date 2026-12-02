@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /*
- * 生成「笔顺动画」内置数据（app/src/main/assets/hanzi/*.hz.gz）。
+ * 生成「笔顺动画」内置数据（app/src/main/assets/hanzi/*.hzz）。
  *
  * 数据来源：
  *  - 笔画矢量/中线：hanzi-writer-data（Make Me a Hanzi，Arphic Public License）
@@ -12,7 +12,8 @@
  *
  * 输出格式：每个字一行，制表符分隔：
  *   char \t N \t path1..pathN \t median1..medianN \t name1,name2,...
- * median 写成 "x,y x,y"；按字形码点低 8 位分 256 个分片（<hex>.hz.gz），
+ * median 写成 "x,y x,y"；按字形码点低 8 位分 256 个分片（<hex>.hzz，内容是 gzip；
+ * 不用 .gz 后缀是因为 AGP 打包时会自动解压 .gz 资源并去掉扩展名）。
  * 客户端按码点定位分片、扫描该字所在行，内存里只保留最近用过的几个字。
  *
  * 用法：
@@ -100,8 +101,8 @@ fs.mkdirSync(OUT_DIR, { recursive: true })
 for (const [shard, rows] of shards) {
   rows.sort((a, b) => a.ch.codePointAt(0) - b.ch.codePointAt(0))
   const data = rows.map(r => r.line).join('\n') + '\n'
-  fs.writeFileSync(path.join(OUT_DIR, shard + '.hz.gz'), zlib.gzipSync(Buffer.from(data, 'utf8'), { level: 9 }))
+  fs.writeFileSync(path.join(OUT_DIR, shard + '.hzz'), zlib.gzipSync(Buffer.from(data, 'utf8'), { level: 9 }))
 }
 
-const totalBytes = [...shards.keys()].reduce((n, s) => n + fs.statSync(path.join(OUT_DIR, s + '.hz.gz')).size, 0)
+const totalBytes = [...shards.keys()].reduce((n, s) => n + fs.statSync(path.join(OUT_DIR, s + '.hzz')).size, 0)
 console.log(`written ${written} chars -> ${shards.size} shards, ${(totalBytes / 1048576).toFixed(2)} MB gz, skipped ${skipped}`)

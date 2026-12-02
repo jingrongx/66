@@ -54,7 +54,7 @@ object HanziStrokes {
 
     private fun readFromAssets(context: Context, char: String): HanziGlyph? {
         val cp = char.codePointAt(0)
-        val shard = (cp and 0xFF).toString(16).padStart(2, '0') + ".hz.gz"
+        val shard = (cp and 0xFF).toString(16).padStart(2, '0') + ".hzz"
         val text = context.assets.open("hanzi/$shard").use { raw ->
             GZIPInputStream(raw).bufferedReader(Charsets.UTF_8).use { it.readText() }
         }
