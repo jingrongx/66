@@ -36,16 +36,13 @@ class HandsFreeCallSession(
 ) {
 
     interface Listener {
-        /** 刚听到有人开口/这一口结束：界面即时反馈，不用等转写 */
-        fun onHearing(active: Boolean)
-
         /** 一句话转写完成（已过碎片词过滤），调用方负责发送 */
         fun onTranscript(text: String)
 
         /** 播报中被真人开口打断：调用方立刻停 TTS 并取消在途回答 */
         fun onInterrupt()
 
-        /** 麦克风打不开等硬故障：调用方退回按住模式并提示 */
+        /** 麦克风打不开等硬故障：调用方提示（通话还能挂断重进） */
         fun onBroken(message: String)
     }
 
@@ -54,6 +51,10 @@ class HandsFreeCallSession(
 
     /** 在途转写任务：新一来的段会取消它（最新一句话赢） */
     private var asrJob: Job? = null
+
+    /** TTS 是否在播（镜像自 TtsPlayer 状态收集协程）：起振瞬间要靠它判打断 */
+    @Volatile
+    private var ttsActiveMirror = false
 
     fun start() {
         if (engine != null) return
@@ -71,11 +72,13 @@ class HandsFreeCallSession(
             ),
             listener = object : ContinuousConversation.Listener {
                 override fun onSpeechStart() {
-                    listener.onHearing(true)
+                    // 播报中起振 = 真·打断（豆包全双工语义）：立刻停播报、取消在途回答，
+                    // 不等这句话转写完。引擎自己的 onBargeIn 一直是空实现（老代码打断走唤醒词），
+                    // 打断判据在这里做：TTS 镜像状态 + 引擎的播报期抬阈值/起振静默窗/连续 3 帧。
+                    if (ttsActiveMirror) scope.launch { listener.onInterrupt() }
                 }
 
                 override fun onUtterance(wav: File, snrDb: Float) {
-                    listener.onHearing(false)
                     // 引擎不会停（下一句接着听），这里只管把这段送转写
                     asrJob?.cancel()
                     asrJob = scope.launch {
@@ -85,7 +88,7 @@ class HandsFreeCallSession(
                 }
 
                 override fun onBargeIn() {
-                    listener.onInterrupt()
+                    // 引擎不触发（见上），打断走 onSpeechStart + TTS 镜像
                 }
 
                 override fun onAutoTimeout() {
@@ -99,10 +102,13 @@ class HandsFreeCallSession(
         )
         engine = session
         // TTS 播报状态喂给引擎：播报中抬打断阈值/开起振静默窗，半双工档(0)期间整帧丢弃。
-        // LiveTtsSession（边生成边播）与整段朗读都走 TtsPlayer 的音轨，看这一个状态就够。
+        // LiveTtsSession（边生成边播）与整段朗读都走 TtsPlayer 的音轨，看这一个状态就够；
+        // 镜像变量供 onSpeechStart 在音频线程上同步判「这次起振是不是打断」。
         ttsJob = scope.launch {
             TtsPlayer.state.collect { st ->
-                session.setTtsActive(st is TtsPlayer.State.Speaking || st is TtsPlayer.State.Loading)
+                val active = st is TtsPlayer.State.Speaking || st is TtsPlayer.State.Loading
+                ttsActiveMirror = active
+                session.setTtsActive(active)
             }
         }
         session.start()

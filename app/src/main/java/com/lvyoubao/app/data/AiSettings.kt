@@ -57,9 +57,6 @@ data class AiSettings(
     val callEngine: String = "doubao",
     // 实时通话默认声音输出：true 免提外放（默认） / false 听筒（通话界面中也可随时切换）
     val callSpeakerphone: Boolean = true,
-    // 经典串行通话免按模式：VAD 自动断句、说完自动问、播报中开口即打断（豆包全双工的手感，
-    // 费用仍是串行三段计费）；关=按住说话。串行通话界面里也可随时切换，全程自动保存
-    val callHandsFree: Boolean = false,
     // 经典串行链路三段独立选模型，空字符串=跟随全局/默认
     val callAsrModel: String = "",
     val callLlmModel: String = "",

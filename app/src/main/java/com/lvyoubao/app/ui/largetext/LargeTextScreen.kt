@@ -121,6 +121,7 @@ import com.lvyoubao.app.ui.common.HoldTalkFullScreenOverlay
 import com.lvyoubao.app.ui.common.HandsFreeUi
 import com.lvyoubao.app.ui.common.HanziStrokeCard
 import com.lvyoubao.app.ui.common.RichContent
+import com.lvyoubao.app.ui.common.SerialCallOverlay
 import com.lvyoubao.app.ui.common.RichFullscreenHost
 import com.lvyoubao.app.ui.common.SpeechInput
 import com.lvyoubao.app.ui.common.TtsPlayer
@@ -657,17 +658,28 @@ fun LargeTextScreen(
             onToggleSpeakerphone = { vm.callController.toggleSpeakerphone() },
         )
     } else if (showClassicCall) {
-        VoiceCallOverlay(
+        SerialCallOverlay(
             messages = messages,
             streamState = streamState,
             sending = state.sending,
             attachments = state.attachments,
-            listening = holdState.listening,
-            recording = holdState.recording,
-            recordTick = holdState.recordTick,
             ttsSpeaking = isTtsBusy,
             ttsUnavailable = (ttsState as? TtsPlayer.State.Unavailable)?.reason,
+            handsFree = HandsFreeUi(
+                supported = settings.asrKey.isNotBlank() && settings.voiceAsrModel != "system_asr",
+                asrKey = settings.asrKey,
+                dialect = settings.dialectMode,
+                bargeInSensitivity = settings.voiceBargeIn,
+                onTranscript = { text ->
+                    vm.appendVoiceTranscript(text, polish = false)
+                    vm.send(context)
+                },
+                onInterrupt = { vm.stopAnswering() },
+            ),
             holdModifier = holdToTalkModifier(autoSend = true),
+            holdState = holdState,
+            listening = holdState.listening,
+            recordTick = holdState.recordTick,
             onPickCamera = {
                 keyboard?.hide()
                 val uri = newCameraImageUri(context)
@@ -686,21 +698,7 @@ fun LargeTextScreen(
                 showClassicCall = false
             },
             showPhotoActions = true,
-            holdState = holdState,
             defaultSpeakerphone = settings.callSpeakerphone,
-            handsFree = HandsFreeUi(
-                enabled = settings.callHandsFree,
-                supported = settings.asrKey.isNotBlank() && settings.voiceAsrModel != "system_asr",
-                asrKey = settings.asrKey,
-                dialect = settings.dialectMode,
-                bargeInSensitivity = settings.voiceBargeIn,
-                onChange = { vm.setCallHandsFree(it) },
-                onTranscript = { text ->
-                    vm.appendVoiceTranscript(text, polish = false)
-                    vm.send(context)
-                },
-                onInterrupt = { vm.stopAnswering() },
-            ),
         )
     } else if (!showHistory && !showSettings && !showUpdate) {
         // 按住说话全屏动态声波与上滑取消浮层

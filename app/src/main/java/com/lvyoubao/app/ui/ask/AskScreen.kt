@@ -104,6 +104,7 @@ import com.lvyoubao.app.ui.ChatViewModel
 import com.lvyoubao.app.ui.common.AutoSpeakEffect
 import com.lvyoubao.app.ui.common.DoubaoCallOverlay
 import com.lvyoubao.app.ui.common.HoldTalkFullScreenOverlay
+import com.lvyoubao.app.ui.common.SerialCallOverlay
 import com.lvyoubao.app.ui.common.HanziStrokeCard
 import com.lvyoubao.app.ui.common.RichContent
 import com.lvyoubao.app.ui.common.RichFullscreenHost
@@ -847,17 +848,29 @@ fun AskScreen(
             onToggleSpeakerphone = { vm.callController.toggleSpeakerphone() },
         )
     } else if (showClassicCall) {
-        VoiceCallOverlay(
+        SerialCallOverlay(
             messages = messages,
             streamState = streamState,
             sending = state.sending,
             attachments = state.attachments,
-            listening = holdState.listening,
-            recording = holdState.recording,
-            recordTick = holdState.recordTick,
             ttsSpeaking = ttsState is TtsPlayer.State.Speaking || ttsState is TtsPlayer.State.Loading,
             ttsUnavailable = (ttsState as? TtsPlayer.State.Unavailable)?.reason,
+            handsFree = HandsFreeUi(
+                supported = settings.asrKey.isNotBlank() && settings.voiceAsrModel != "system_asr",
+                asrKey = settings.asrKey,
+                dialect = settings.dialectMode,
+                bargeInSensitivity = settings.voiceBargeIn,
+                onTranscript = { text ->
+                    // 与唤醒直说同一条路：免纠错直发（免按要的是快，AI 纠错那 2 秒等不起）
+                    vm.appendVoiceTranscript(text, polish = false)
+                    vm.send(context)
+                },
+                onInterrupt = { vm.stopAnswering() },
+            ),
             holdModifier = holdTalkModifier(autoSend = true),
+            holdState = holdState,
+            listening = holdState.listening,
+            recordTick = holdState.recordTick,
             onPickCamera = {
                 keyboard?.hide()
                 val uri = newCameraImageUri(context)
@@ -876,22 +889,7 @@ fun AskScreen(
                 showClassicCall = false
             },
             showPhotoActions = true,
-            holdState = holdState,
             defaultSpeakerphone = settings.callSpeakerphone,
-            handsFree = HandsFreeUi(
-                enabled = settings.callHandsFree,
-                supported = settings.asrKey.isNotBlank() && settings.voiceAsrModel != "system_asr",
-                asrKey = settings.asrKey,
-                dialect = settings.dialectMode,
-                bargeInSensitivity = settings.voiceBargeIn,
-                onChange = { vm.setCallHandsFree(it) },
-                onTranscript = { text ->
-                    // 与唤醒直说同一条路：免纠错直发（免按模式要的是快，AI 纠错那 2 秒等不起）
-                    vm.appendVoiceTranscript(text, polish = false)
-                    vm.send(context)
-                },
-                onInterrupt = { vm.stopAnswering() },
-            ),
         )
     } else {
         HoldTalkFullScreenOverlay(state = holdState, releaseLabel = "记下来")

@@ -189,9 +189,6 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
         holdTalk.cancelTalk()
     }
 
-    /** 串行通话免按模式开关（通话界面里随时切换，全自动保存） */
-    fun setCallHandsFree(value: Boolean) = updateSettings { it.copy(callHandsFree = value) }
-
     /**
      * 免按通话的「开口即打断」：停播报、取消在途回答。半截答案不落库（用户已经不想要它了），
      * 紧接着的新一句话会走正常发送。与 holdTalk.begin 里的 TtsPlayer.stop() 不同点在于

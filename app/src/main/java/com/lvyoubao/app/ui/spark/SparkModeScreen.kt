@@ -95,8 +95,8 @@ import com.lvyoubao.app.ui.map.RouteMapCard
 import com.lvyoubao.app.data.duplex.DoubaoDuplexClient
 import com.lvyoubao.app.ui.common.DoubaoCallOverlay
 import com.lvyoubao.app.ui.common.HandsFreeUi
+import com.lvyoubao.app.ui.common.SerialCallOverlay
 import com.lvyoubao.app.ui.common.TtsPlayer
-import com.lvyoubao.app.ui.common.VoiceCallOverlay
 import com.lvyoubao.app.ui.common.rememberHoldTalkGestureModifier
 import com.lvyoubao.app.ui.settings.SettingsScreen
 import kotlinx.coroutines.Dispatchers
@@ -810,16 +810,24 @@ fun SparkModeScreen(
                 onToggleSpeakerphone = { vm.callController.toggleSpeakerphone() },
             )
         } else if (showClassicCall) {
-            VoiceCallOverlay(
+            SerialCallOverlay(
                 messages = classicMessages,
                 streamState = classicStream,
                 sending = isStreaming,
                 attachments = emptyList(),
-                listening = holdState.listening,
-                recording = holdState.recording,
-                recordTick = holdState.recordTick,
                 ttsSpeaking = ttsState is TtsPlayer.State.Speaking || ttsState is TtsPlayer.State.Loading,
                 ttsUnavailable = (ttsState as? TtsPlayer.State.Unavailable)?.reason,
+                handsFree = HandsFreeUi(
+                    supported = !(settings.asrKey.isBlank() || settings.voiceAsrModel == "system_asr"),
+                    asrKey = settings.asrKey,
+                    dialect = settings.dialectMode,
+                    bargeInSensitivity = settings.voiceBargeIn,
+                    onTranscript = { text ->
+                        // 与按住说话同一出口：转写成品直接问答（免按过不了草稿输入框）
+                        callScope.launch { vm.answerVoiceQuestion(text) }
+                    },
+                    onInterrupt = { vm.stopAnswering() },
+                ),
                 holdModifier = rememberHoldTalkGestureModifier(
                     key = "spark-classic-call-hold",
                     onBegin = {
@@ -831,6 +839,9 @@ fun SparkModeScreen(
                     onRelease = { vm.endHoldTalk(context) },
                     onCancel = { vm.cancelHoldTalk() },
                 ),
+                holdState = holdState,
+                listening = holdState.listening,
+                recordTick = holdState.recordTick,
                 onPickCamera = {},
                 onPickGallery = {},
                 onRemoveAttachment = {},
@@ -840,21 +851,7 @@ fun SparkModeScreen(
                     vm.setClassicCallActive(false)
                 },
                 showPhotoActions = false,
-                holdState = holdState,
                 defaultSpeakerphone = settings.callSpeakerphone,
-                handsFree = HandsFreeUi(
-                    enabled = settings.callHandsFree,
-                    supported = !(settings.asrKey.isBlank() || settings.voiceAsrModel == "system_asr"),
-                    asrKey = settings.asrKey,
-                    dialect = settings.dialectMode,
-                    bargeInSensitivity = settings.voiceBargeIn,
-                    onChange = { vm.setCallHandsFree(it) },
-                    onTranscript = { text ->
-                        // 与按住说话同一出口：转写成品直接问答（免按模式过不了草稿输入框）
-                        callScope.launch { vm.answerVoiceQuestion(text) }
-                    },
-                    onInterrupt = { vm.stopAnswering() },
-                ),
             )
         }
 
