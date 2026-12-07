@@ -118,6 +118,7 @@ import com.lvyoubao.app.ui.common.AutoSpeakEffect
 import com.lvyoubao.app.ui.common.CardShareTipDialog
 import com.lvyoubao.app.ui.common.DoubaoCallOverlay
 import com.lvyoubao.app.ui.common.HoldTalkFullScreenOverlay
+import com.lvyoubao.app.ui.common.HandsFreeUi
 import com.lvyoubao.app.ui.common.HanziStrokeCard
 import com.lvyoubao.app.ui.common.RichContent
 import com.lvyoubao.app.ui.common.RichFullscreenHost
@@ -687,6 +688,19 @@ fun LargeTextScreen(
             showPhotoActions = true,
             holdState = holdState,
             defaultSpeakerphone = settings.callSpeakerphone,
+            handsFree = HandsFreeUi(
+                enabled = settings.callHandsFree,
+                supported = settings.asrKey.isNotBlank() && settings.voiceAsrModel != "system_asr",
+                asrKey = settings.asrKey,
+                dialect = settings.dialectMode,
+                bargeInSensitivity = settings.voiceBargeIn,
+                onChange = { vm.setCallHandsFree(it) },
+                onTranscript = { text ->
+                    vm.appendVoiceTranscript(text, polish = false)
+                    vm.send(context)
+                },
+                onInterrupt = { vm.stopAnswering() },
+            ),
         )
     } else if (!showHistory && !showSettings && !showUpdate) {
         // 按住说话全屏动态声波与上滑取消浮层

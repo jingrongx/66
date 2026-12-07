@@ -71,7 +71,11 @@ class ContinuousConversation(
         val peakDropDb: Float = 0f,
         val bargeInSensitivity: Int = 1,    // 0=关（半双工）1=标准 2=灵敏
         val echoWindowMs: Long = 300L,      // TTS 起振静默窗
-        val idleTimeoutMs: Long = 60_000L,  // 空闲多久回调超时
+        /**
+         * 空闲多久回调超时（一直没人说话）。<= 0 = 永不超时：
+         * 免按通话整场都靠这口麦轮转，退出只认「挂断」，不能安静一会儿就被收走。
+         */
+        val idleTimeoutMs: Long = 60_000L,
         // 待机唤醒用的起振灵敏度：相对底噪的余量越小、绝对阈值越低，越容易开口就触发。
         // 默认值沿用原行为（12dB / -45dBFS）；唤醒监听按设置里的灵敏度档位覆盖。
         val onsetMarginDb: Float = 12f,
@@ -632,7 +636,8 @@ class ContinuousConversation(
         if (inSpeech && now - speechStartAt > config.maxUtteranceMs) endSpeech(now)
 
         // 空闲超时：既没在说话也没在放 TTS、调用方也不忙，安静太久交还控制权
-        if (!inSpeech && !ttsActive && !busy &&
+        // （idleTimeoutMs <= 0 = 关闭：免按通话整场挂在这口麦上，退出只认挂断）
+        if (config.idleTimeoutMs > 0 && !inSpeech && !ttsActive && !busy &&
             now - maxOf(lastActivityAt, lastVoiceAt) > config.idleTimeoutMs
         ) {
             lastActivityAt = now // 只报一次，等调用方 stop()

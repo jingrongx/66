@@ -189,6 +189,25 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
         holdTalk.cancelTalk()
     }
 
+    /** 串行通话免按模式开关（通话界面里随时切换，全自动保存） */
+    fun setCallHandsFree(value: Boolean) = updateSettings { it.copy(callHandsFree = value) }
+
+    /**
+     * 免按通话的「开口即打断」：停播报、取消在途回答。半截答案不落库（用户已经不想要它了），
+     * 紧接着的新一句话会走正常发送。与 holdTalk.begin 里的 TtsPlayer.stop() 不同点在于
+     * 这里还 cancelling LLM 流——不然旧回答继续流完，又会整段播出来压住用户的新问题。
+     */
+    fun stopAnswering() {
+        sendJob?.cancel()
+        sendJob = null
+        liveTts?.cancel()
+        liveTts = null
+        _speech.value = Speech.NONE
+        _stream.value = null
+        _ui.update { it.copy(sending = false) }
+        TtsPlayer.stop()
+    }
+
     init {
         // 纠错飞轮：加载用户纠正记录（语音稿 vs 用户实际发送的差异对），AI 纠错时注入提示词
         HotwordCorrector.loadLearnedFixes(app.applicationContext)
@@ -420,6 +439,9 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
 
     private val polishInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
 
+    /** 在途回答的发送协程：免按通话打断时取消（半截答案不落库），send() 里赋值 */
+    private var sendJob: Job? = null
+
     /** 语音稿版本（本地热词纠完、AI 未动时的整段草稿）：发送时与用户认可稿对比，喂纠错飞轮 */
     private var lastVoiceText: String? = null
     /** 用户是否在语音识别之后亲自手动编辑过草稿（只有用户亲手改的才被视为黄金样本存入纠错飞轮） */
@@ -647,7 +669,7 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
             runCatching { HotwordCorrector.learnFix(context, voiceVersion, question) }
         }
 
-        viewModelScope.launch {
+        sendJob = viewModelScope.launch {
             _ui.update { it.copy(sending = true, error = null) }
 
             val settingsValue = repo.settings.firstOrNull() ?: AiSettings()

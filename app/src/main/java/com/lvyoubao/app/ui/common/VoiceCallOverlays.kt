@@ -45,6 +45,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -67,6 +68,25 @@ import java.util.Locale
 
 /** 通话会话流的一条消息：user=识别稿（右侧），assistant=回答（左侧）；streaming=还在收字 */
 data class DuplexTurnUi(val role: String, val text: String, val streaming: Boolean = false)
+
+/**
+ * 经典串行通话「免按模式」的界面数据与回调（豆包全双工的手感，串行三段计费）：
+ * VAD 自动断句、说完自动问、播报中开口即打断。null = 本机不支持（没配云端 ASR）不显示入口。
+ */
+data class HandsFreeUi(
+    val enabled: Boolean,
+    /** 云端 ASR 就绪（asrKey 非空且没选系统识别）；false 时「免按」入口置灰 */
+    val supported: Boolean,
+    val asrKey: String,
+    val dialect: Boolean,
+    /** 直接映射设置里的「语音打断灵敏度」：0=播报期间不监听 1=标准 2=灵敏 */
+    val bargeInSensitivity: Int,
+    val onChange: (Boolean) -> Unit,
+    /** 一句话转写完成（已过碎片词过滤），调用方负责发送 */
+    val onTranscript: (String) -> Unit,
+    /** 播报中被开口打断：调用方停 TTS 并取消在途回答 */
+    val onInterrupt: () -> Unit,
+)
 
 /**
  * 全应用共用的豆包全双工通话界面（端到端 S2S）：
@@ -348,6 +368,10 @@ fun DoubaoCallOverlay(
  * 全应用共用的经典串行语音通话界面（ASR → LLM → TTS 三段各自独立选模型）：
  * 按住说话、松手就问，回答自动朗读；期间自动切换到设置里配置的通话 TTS 引擎（`callTtsModel`）
  * 并暂时停止待机唤醒避免与按住采集抢麦，挂断后恢复。
+ *
+ * 底栏大按钮右侧有「免按」切换 chip（[HandsFreeUi]）：VAD 自动断句 + 播报中开口即打断，
+ * 不用按住也有豆包全双工的手感；[HandsFreeCallSession] 的生命周期挂在本界面，
+ * 切模式/挂断即停引擎让出麦克风。
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -369,8 +393,10 @@ fun VoiceCallOverlay(
     showPhotoActions: Boolean = true,
     holdState: HoldTalkController.State? = null,
     defaultSpeakerphone: Boolean = true,
+    handsFree: HandsFreeUi? = null,
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var speakerphone by remember(defaultSpeakerphone) { mutableStateOf(defaultSpeakerphone) }
     DisposableEffect(Unit) {
         TtsPlayer.setCallMode(true, context, speakerphone)
@@ -378,6 +404,49 @@ fun VoiceCallOverlay(
         onDispose {
             TtsPlayer.setCallMode(false)
             WakeHub.resumeStandby()
+        }
+    }
+
+    // ---------- 免按模式：连续对话引擎整场挂在麦上（退出只认挂断/切回按住） ----------
+    val hfActive = handsFree != null && handsFree.enabled && handsFree.supported
+    var hfHearing by remember { mutableStateOf(false) }
+    var hfBrokenMsg by remember { mutableStateOf<String?>(null) }
+    DisposableEffect(hfActive, handsFree?.asrKey, handsFree?.dialect, handsFree?.bargeInSensitivity) {
+        hfBrokenMsg = null
+        val session = if (hfActive && handsFree != null) {
+            HandsFreeCallSession(
+                context = context,
+                scope = scope,
+                asrKey = handsFree.asrKey,
+                dialect = handsFree.dialect,
+                bargeInSensitivity = handsFree.bargeInSensitivity,
+                listener = object : HandsFreeCallSession.Listener {
+                    override fun onHearing(active: Boolean) {
+                        hfHearing = active
+                    }
+
+                    override fun onTranscript(text: String) {
+                        handsFree.onTranscript(text)
+                    }
+
+                    override fun onInterrupt() {
+                        handsFree.onInterrupt()
+                    }
+
+                    override fun onBroken(message: String) {
+                        hfHearing = false
+                        // 麦克风拿不回来这类硬故障：自动退回按住模式，别把用户晾在没耳朵的通话里
+                        hfBrokenMsg = message
+                        handsFree.onChange(false)
+                    }
+                },
+            ).also { it.start() }
+        } else {
+            null
+        }
+        onDispose {
+            session?.stop()
+            hfHearing = false
         }
     }
 
@@ -440,6 +509,9 @@ fun VoiceCallOverlay(
                     isHoldPressing -> "正在听你说…（${recordTick}s，说完松手）"
                     listening -> "正在记下来…"
                     sending -> "正在帮你想…"
+                    hfActive && ttsSpeaking -> "正在回答，开口就能打断"
+                    hfActive && hfHearing -> "在听你说…"
+                    hfActive -> "免按模式：直接说就行"
                     ttsSpeaking -> "正在回答，想插话就按住说话"
                     else -> "按住下面的按钮说话"
                 }
@@ -453,6 +525,16 @@ fun VoiceCallOverlay(
                 Spacer(Modifier.height(6.dp))
                 Text(
                     it,
+                    fontSize = 17.sp,
+                    lineHeight = 24.sp,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(horizontal = 20.dp),
+                )
+            }
+            if (hfBrokenMsg != null) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    hfBrokenMsg + "，已切回按住说话",
                     fontSize = 17.sp,
                     lineHeight = 24.sp,
                     color = MaterialTheme.colorScheme.error,
@@ -592,6 +674,14 @@ fun VoiceCallOverlay(
                         }
                         Spacer(Modifier.height(8.dp))
                     }
+                    if (handsFree != null && !handsFree.supported) {
+                        Text(
+                            "免按对话需要先在设置里填「语音识别 Key」",
+                            fontSize = 14.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(bottom = 6.dp),
+                        )
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -661,10 +751,21 @@ fun VoiceCallOverlay(
                                 .height(72.dp)
                                 .clip(RoundedCornerShape(20.dp))
                                 .background(
-                                    if (isHoldPressing) MaterialTheme.colorScheme.error
-                                    else MaterialTheme.colorScheme.primary,
+                                    when {
+                                        isHoldPressing -> MaterialTheme.colorScheme.error
+                                        // 免按模式：听到人开口就变红，跟按住说话同一种「正在收音」信号
+                                        hfActive && hfHearing -> MaterialTheme.colorScheme.error
+                                        else -> MaterialTheme.colorScheme.primary
+                                    },
                                 )
-                                .then(holdModifier),
+                                // 免按模式没有按住手势：点一下=手动打断（回声重的设备的兜底按钮）
+                                .then(
+                                    if (hfActive) {
+                                        Modifier.clickable { handsFree?.onInterrupt() }
+                                    } else {
+                                        holdModifier
+                                    },
+                                ),
                             contentAlignment = Alignment.Center,
                         ) {
                             Row(
@@ -675,8 +776,11 @@ fun VoiceCallOverlay(
                                 Icon(
                                     painter = painterResource(R.drawable.ic_spark_mic),
                                     contentDescription = null,
-                                    tint = if (isHoldPressing) MaterialTheme.colorScheme.onError
-                                    else MaterialTheme.colorScheme.onPrimary,
+                                    tint = if (isHoldPressing || (hfActive && hfHearing)) {
+                                        MaterialTheme.colorScheme.onError
+                                    } else {
+                                        MaterialTheme.colorScheme.onPrimary
+                                    },
                                     modifier = Modifier.size(20.dp),
                                 )
                                 Spacer(Modifier.width(6.dp))
@@ -684,19 +788,31 @@ fun VoiceCallOverlay(
                                     when {
                                         holdState?.cancelling == true -> "松手取消"
                                         isHoldPressing -> "松手（${recordTick}s）"
+                                        hfActive && hfHearing -> "在听你说…"
+                                        hfActive -> "免按 · 直接说"
                                         listening -> "正在记录…"
                                         else -> "按住说话"
                                     },
                                     fontSize = 19.sp,
                                     maxLines = 1,
                                     fontWeight = FontWeight.Bold,
-                                    color = if (isHoldPressing) {
+                                    color = if (isHoldPressing || (hfActive && hfHearing)) {
                                         MaterialTheme.colorScheme.onError
                                     } else {
                                         MaterialTheme.colorScheme.onPrimary
                                     },
                                 )
                             }
+                        }
+                        // 模式切换 chip：显示的是「切过去的模式」（当前免按时显示「按住」，反之「免按」）。
+                        // 没做成独立分段行——那会在按住模式下与状态行/大按钮把「按住说话」重复三遍
+                        if (handsFree != null) {
+                            ModeToggleChip(
+                                handsFreeActive = hfActive,
+                                enabled = handsFree.supported && !isHoldPressing && !listening,
+                                onClick = { handsFree.onChange(!handsFree.enabled) },
+                            )
+                            Spacer(Modifier.width(4.dp))
                         }
                         Button(
                             onClick = onHangUp,
@@ -720,6 +836,53 @@ fun VoiceCallOverlay(
         }
         if (holdState != null) {
             HoldTalkFullScreenOverlay(state = holdState, releaseLabel = "发出去")
+        }
+    }
+}
+
+/**
+ * 通话底栏的说话模式切换 chip（大按钮右侧、挂断左侧）：宽约 56dp、与大按钮同高，
+ * 文案是「切过去之后的模式」——当前按住显示「免按」，当前免按显示「按住」。
+ */
+@Composable
+private fun ModeToggleChip(
+    handsFreeActive: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    val fg = when {
+        !enabled -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+        handsFreeActive -> MaterialTheme.colorScheme.onSurfaceVariant
+        else -> MaterialTheme.colorScheme.primary
+    }
+    Surface(
+        modifier = Modifier
+            .height(72.dp)
+            .clip(RoundedCornerShape(18.dp))
+            .clickable(enabled = enabled, onClick = onClick),
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            Icon(
+                painter = painterResource(R.drawable.ic_spark_mic),
+                contentDescription = if (handsFreeActive) "切回按住说话" else "切到免按对话",
+                tint = fg,
+                modifier = Modifier.size(18.dp),
+            )
+            Spacer(Modifier.height(3.dp))
+            Text(
+                if (handsFreeActive) "按住" else "免按",
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+                color = fg,
+                maxLines = 1,
+            )
         }
     }
 }

@@ -378,6 +378,24 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
         )
     }
 
+    /** 串行通话免按模式开关（与普通/大字共用 callHandsFree 字段，通话界面里随时切换、自动保存） */
+    fun setCallHandsFree(value: Boolean) {
+        viewModelScope.launch { repo.save(settings.value.copy(callHandsFree = value)) }
+    }
+
+    /**
+     * 免按通话「开口即打断」：取消在途回答与播报（被取消那轮的空占位由下次发送清理），
+     * 用户接着说的那句话照常走 answerVoiceQuestion，不用等旧回答流完。
+     */
+    fun stopAnswering() {
+        aiRequestJob?.cancel()
+        aiRequestJob = null
+        liveTts?.cancel()
+        liveTts = null
+        _isStreaming.value = false
+        TtsPlayer.stop()
+    }
+
     fun setHoldTalkCancelling(cancelling: Boolean) {
         holdTalk.setCancelling(cancelling)
         if (_eyeState.value == SparkEyeState.LISTENING || cancelling) {

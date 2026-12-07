@@ -94,6 +94,7 @@ import com.lvyoubao.app.TravelApp
 import com.lvyoubao.app.ui.map.RouteMapCard
 import com.lvyoubao.app.data.duplex.DoubaoDuplexClient
 import com.lvyoubao.app.ui.common.DoubaoCallOverlay
+import com.lvyoubao.app.ui.common.HandsFreeUi
 import com.lvyoubao.app.ui.common.TtsPlayer
 import com.lvyoubao.app.ui.common.VoiceCallOverlay
 import com.lvyoubao.app.ui.common.rememberHoldTalkGestureModifier
@@ -791,6 +792,7 @@ fun SparkModeScreen(
 
         // ---------- 通话覆盖层：豆包全双工 vs 经典串行通话 ----------
         // 豆包模式仅在 uiVisible 时铺满屏：收起时露出下方萌眼动画，通话不断连
+        val callScope = rememberCoroutineScope()
         if (showDuplexCall && callUiVisible) {
             DoubaoCallOverlay(
                 state = duplexState,
@@ -840,6 +842,19 @@ fun SparkModeScreen(
                 showPhotoActions = false,
                 holdState = holdState,
                 defaultSpeakerphone = settings.callSpeakerphone,
+                handsFree = HandsFreeUi(
+                    enabled = settings.callHandsFree,
+                    supported = !(settings.asrKey.isBlank() || settings.voiceAsrModel == "system_asr"),
+                    asrKey = settings.asrKey,
+                    dialect = settings.dialectMode,
+                    bargeInSensitivity = settings.voiceBargeIn,
+                    onChange = { vm.setCallHandsFree(it) },
+                    onTranscript = { text ->
+                        // 与按住说话同一出口：转写成品直接问答（免按模式过不了草稿输入框）
+                        callScope.launch { vm.answerVoiceQuestion(text) }
+                    },
+                    onInterrupt = { vm.stopAnswering() },
+                ),
             )
         }
 
