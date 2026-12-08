@@ -19,6 +19,7 @@ import com.lvyoubao.app.data.LocalCommandRouter
 import com.lvyoubao.app.data.LocationContext
 import com.lvyoubao.app.data.OutMessage
 import com.lvyoubao.app.data.RichBlocks
+import com.lvyoubao.app.data.VoicePolish
 import com.lvyoubao.app.data.observation.FatigueEngine
 import com.lvyoubao.app.data.MapCardData
 import com.lvyoubao.app.data.MapIntent
@@ -187,6 +188,41 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
     /** 上滑取消松手：停录删音频并静音恢复待机 */
     fun cancelHoldTalk() {
         holdTalk.cancelTalk()
+    }
+
+    private var callTurnJob: Job? = null
+
+    /**
+     * 免按通话一句话进来：热词纠错 → AI 智能纠错（与按住说话同一套提示词与护栏）→ 直接发送。
+     * 最新一句话赢：新一来的段取消上一段还在纠错/发送的链路。
+     */
+    fun sendCallTurn(context: Context, text: String) {
+        callTurnJob?.cancel()
+        callTurnJob = viewModelScope.launch {
+            // 安全网：播报还在放（正常已在会话层停过）就再停一次，幂等
+            stopAnswering()
+            HotwordCorrector.buildIfNeeded(sessionList.value, quickNotes, memoryFacts)
+            var draft = HotwordCorrector.correct(text)
+            val settingsValue = repo.settings.firstOrNull() ?: AiSettings()
+            if (draft.length >= 4) {
+                val recent = currentSessionId.value
+                    ?.let { sessions.get(it) }
+                    ?.messages
+                    ?.takeLast(6)
+                    ?.joinToString("\n") { m ->
+                        (if (m.role == "user") "用户" else "助手") + "：" + m.text.take(80)
+                    }
+                    .orEmpty()
+                VoicePolish.correct(
+                    settingsValue,
+                    draft,
+                    recent,
+                    memory.profileFacts().take(8).joinToString("；"),
+                )?.let { draft = it }
+            }
+            appendVoiceTranscript(draft, polish = false)
+            send(context)
+        }
     }
 
     /**
@@ -458,7 +494,6 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
             if (!polishInFlight.compareAndSet(false, true)) return@launch
             try {
                 val settingsValue = repo.settings.firstOrNull() ?: return@launch
-                if (settingsValue.apiKey.isBlank()) return@launch
                 val draft = _ui.value.question
                 if (draft.length < 4) return@launch
                 _ui.update { it.copy(polishing = true) }
@@ -471,68 +506,7 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                     }
                     .orEmpty()
                 val facts = memory.profileFacts().take(8).joinToString("；")
-                val isDialect = settingsValue.dialectMode
-                val prompt = buildString {
-                    appendLine("【最近对话】（专有名词写法的参考来源）")
-                    appendLine(recent.ifBlank { "（无）" })
-                    if (facts.isNotBlank()) appendLine("【用户常用词】$facts")
-                    val learned = HotwordCorrector.learnedFixBlock()
-                    if (learned.isNotBlank()) {
-                        appendLine()
-                        append(learned)
-                    }
-                    if (isDialect) {
-                        appendLine()
-                        appendLine("【特别说明】用户开启了方言口音识别（TeleSpeech-ASR），语音稿可能包含方言口音发音偏差或方言通假字；允许修正明显的发音错别字，但严禁根据上下文无端篡改提问主题！")
-                    }
-                    appendLine()
-                    appendLine("【刚识别出的语音稿】$draft")
-                    append(
-                        "任务：语音识别纠错。只把语音稿里明显的识别错误改掉：同音错字、近音错字、数字混写" +
-                            "（如「90酸」改「酒石酸」）、粘连断句、多余标点；专有名词（地名/药名/人名/景点）" +
-                            "优先参考最近对话里出现的正确字形写法。\n" +
-                            "【铁律原则】\n" +
-                            "1.严禁语义篡改：你只是听觉纠错器，绝对不能顺着上下文话题脑补或改变用户的提问主旨！" +
-                            "严禁把原句里的词汇替换为上一轮对话中讨论的词汇（例如上一轮在讨论颜色，绝不能把本句涉及味道、酸甜的词改成颜色）；\n" +
-                            "2.只输出纠正后的语音稿原文，一个字都不能多、一个字都不能少；\n" +
-                            "3.绝不回答问题、绝不补充任何内容、绝不解释；\n" +
-                            "4.拿不准的一律保持原样（宁可不改，不可改错）；\n" +
-                            "5.改动幅度必须很小，且改动后的词在发音上必须与原稿高度相近（同音或近音）。",
-                    )
-                }
-                val reply = try {
-                    kotlinx.coroutines.withTimeout(8_000) {
-                        AiClient(settingsValue).chatPlain(
-                            listOf(
-                                OutMessage(
-                                    "system",
-                                    "你是语音识别纠错器，唯一的职责是把语音稿里的识别错字改对。" +
-                                        "只输出纠正后的语音稿原文本身；绝不回答问题、绝不解释、绝不加引号或任何多余文字。" +
-                                        "你不是助手，是纠错过滤器。",
-                                ),
-                                OutMessage("user", prompt),
-                            ),
-                            thinking = false,
-                        ).getOrNull()
-                    }
-                } catch (_: kotlinx.coroutines.TimeoutCancellationException) {
-                    null   // 超时放行：保留本地热词结果，不拦着用户发送
-                }
-                val polished = reply?.trim()?.trimMatching('「', '」', '“', '”', '"') ?: return@launch
-                if (polished.isEmpty() || polished == draft) return@launch
-                // 机械护栏 1：改动必须是"小修"——长度基本一致、原文的词基本都还在
-                val lengthOk = polished.length >= draft.length * 0.6 && polished.length <= draft.length * 1.4
-                val grams = draft.windowed(2).toSet()
-                val keptRatio = if (grams.isEmpty()) 1f else grams.count { polished.contains(it) } * 1f / grams.size
-                if (!lengthOk || keptRatio < 0.5) return@launch
-                // 机械护栏 2（声学拼音护栏）：纠错前后的模糊拼音相似度必须达标；
-                // 普通话模式下严格执行 ≥75%，坚决拦截「酸奶也有甜」篡改为「红的也有白的」这类发音完全无关的语义漂移；
-                // 方言口音模式（TeleSpeech）下自适应调整至 ≥70%，既为方言特有音系保留容错空间，又守住语义不被颠覆的底线
-                val phoneticThreshold = if (isDialect) 0.70f else 0.75f
-                if (!com.lvyoubao.app.data.PhoneticGuard.isPhoneticallyPlausible(draft, polished, threshold = phoneticThreshold)) {
-                    android.util.Log.w("lvyoubao.ai", "AI 智能纠错被拼音护栏否决：原稿「$draft」 vs 纠错稿「$polished」（方言模式=$isDialect, 阈值=$phoneticThreshold）")
-                    return@launch
-                }
+                val polished = VoicePolish.correct(settingsValue, draft, recent, facts) ?: return@launch
                 // 用户没动过输入框、也还没发送才回填；动过就尊重用户的版本
                 if (_ui.value.question == draft && !_ui.value.sending) {
                     _ui.update { it.copy(question = polished) }

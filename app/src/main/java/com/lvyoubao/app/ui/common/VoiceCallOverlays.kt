@@ -70,20 +70,18 @@ import java.util.Locale
 data class DuplexTurnUi(val role: String, val text: String, val streaming: Boolean = false)
 
 /**
- * 经典串行通话「免按」驱动数据：统一为豆包全双工同款界面（VAD 自动断句、说完自动问、
- * 播报中开口即打断，费用仍是串行三段计费）。supported=false 时整个免按不可用，
- * 通话退回按住说话的降级界面（没配云端 ASR Key 的设备）。
+ * 经典串行通话「免按」驱动数据：统一为豆包全双工同款界面（VAD 自动断句、说完自动问；
+ * 播报期间与播后静默期不收听——回答绝不可能变成问题；打断只认「插话打断」按钮）。
+ * supported=false 时整个免按不可用，通话退回按住说话的降级界面（没配云端 ASR Key 的设备）。
  */
 data class HandsFreeUi(
     /** 云端 ASR 就绪（asrKey 非空且没选系统识别）；false 走按住说话降级界面 */
     val supported: Boolean,
     val asrKey: String,
     val dialect: Boolean,
-    /** 直接映射设置里的「语音打断灵敏度」：0=播报期间不监听 1=标准 2=灵敏 */
-    val bargeInSensitivity: Int,
-    /** 一句话转写完成（已过碎片词过滤），调用方负责发送 */
+    /** 一句话转写完成（已过碎片词过滤与回声比对），调用方负责发送 */
     val onTranscript: (String) -> Unit,
-    /** 播报中被开口打断：调用方停 TTS 并取消在途回答 */
+    /** 「插话打断」按钮：调用方停 TTS 并取消在途回答 */
     val onInterrupt: () -> Unit,
 )
 
@@ -408,7 +406,7 @@ fun SerialCallOverlay(
     val hfSupported = handsFree != null && handsFree.supported
     var hfBrokenMsg by remember { mutableStateOf<String?>(null) }
     // 免按引擎：整场挂在麦上（退出只认挂断），生命周期跟通话界面走
-    DisposableEffect(handsFree?.asrKey, handsFree?.dialect, handsFree?.bargeInSensitivity) {
+    DisposableEffect(handsFree?.asrKey, handsFree?.dialect) {
         hfBrokenMsg = null
         val session = if (hfSupported && handsFree != null) {
             HandsFreeCallSession(
@@ -416,7 +414,6 @@ fun SerialCallOverlay(
                 scope = scope,
                 asrKey = handsFree.asrKey,
                 dialect = handsFree.dialect,
-                bargeInSensitivity = handsFree.bargeInSensitivity,
                 listener = object : HandsFreeCallSession.Listener {
                     override fun onTranscript(text: String) {
                         handsFree.onTranscript(text)

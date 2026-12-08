@@ -33,8 +33,6 @@ class HandsFreeCallSession(
     private val scope: CoroutineScope,
     private val asrKey: String,
     private val dialect: Boolean,
-    /** 直接映射设置里的「语音打断灵敏度」（0=半双工免按 1=标准 2=灵敏） */
-    private val bargeInSensitivity: Int,
     private val listener: Listener,
 ) {
 
@@ -64,7 +62,10 @@ class HandsFreeCallSession(
                 adaptiveSilence = true,     // 老人语速慢：本句停过 1 秒就等 1.6 秒再收，不切半句
                 minSpeechMs = 300L,
                 peakDropDb = 16f,           // 电平掉到峰值以下 16dB 即收，嘈杂屋子不拖长句
-                bargeInSensitivity = bargeInSensitivity,
+                // 半双工铁律：播报期间不收听、播完 1 秒静默期后才收——回答绝不可能变成问题。
+                // 打断只认「插话打断」按钮；灵敏度设置只管待机唤醒，与通话无关
+                bargeInSensitivity = 0,
+                postTtsBlackoutMs = 1_000L,
                 // 通话里没有「待机」概念，退出只认挂断，空闲不收麦
                 idleTimeoutMs = 0L,
                 denoise = true,

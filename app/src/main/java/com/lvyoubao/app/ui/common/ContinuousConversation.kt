@@ -78,6 +78,12 @@ class ContinuousConversation(
          * 免按通话整场都靠这口麦轮转，退出只认「挂断」，不能安静一会儿就被收走。
          */
         val idleTimeoutMs: Long = 60_000L,
+        /**
+         * 播报结束后的静默期：房间混响/回声尾音还在衰减（无 AEC 设备尤其明显），
+         * 这段时间采到的一律当回声丢弃——「播完才能收听」的最后一道闸。
+         * 灵敏度 0 的半双工模式下，它兜住播报刚停那几百毫秒最容易漏进来的尾巴。
+         */
+        val postTtsBlackoutMs: Long = 1_000L,
         // 待机唤醒用的起振灵敏度：相对底噪的余量越小、绝对阈值越低，越容易开口就触发。
         // 默认值沿用原行为（12dB / -45dBFS）；唤醒监听按设置里的灵敏度档位覆盖。
         val onsetMarginDb: Float = 12f,
@@ -123,6 +129,7 @@ class ContinuousConversation(
     @Volatile private var ttsActive = false
     @Volatile private var ttsEchoRisk = false
     @Volatile private var ttsStartedAt = 0L
+    @Volatile private var ttsEndedAt = 0L
     @Volatile private var busy = false
 
     /** 一组采集配置：采样率 x 采集源 */
@@ -429,10 +436,12 @@ class ContinuousConversation(
         LogStore.log("conv", "stop 已释放 AudioRecord（mic 让出）")
     }
 
-    /** TTS 开始/结束播报（播报中：攒打断候选段，回声裁决在会话层） */
+    /** TTS 开始/结束播报（播报中：攒打断候选段，回声裁决在会话层）；结束时记静默期起点 */
     fun setTtsActive(active: Boolean) {
         if (active) {
             ttsStartedAt = SystemClock.elapsedRealtime()
+        } else {
+            ttsEndedAt = SystemClock.elapsedRealtime()
         }
         if (ttsActive != active) {
             ttsActive = active
@@ -599,6 +608,9 @@ class ContinuousConversation(
             }
             return
         }
+
+        // 播报刚结束的静默期：混响/回声尾音还在衰减，采到的一律当回声丢（最后一道闸）
+        if (now - ttsEndedAt < config.postTtsBlackoutMs) return
 
         val onsetDb = maxOf(noiseFloorDb + config.onsetMarginDb, config.minOnsetDb) + standbyBoost()
         // 峰值回落：段内电平掉到峰值以下 peakDropDb，即便还高于绝对门槛也认为这句说完了。

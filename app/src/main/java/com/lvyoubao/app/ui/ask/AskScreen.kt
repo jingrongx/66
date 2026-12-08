@@ -859,11 +859,9 @@ fun AskScreen(
                 supported = settings.asrKey.isNotBlank() && settings.voiceAsrModel != "system_asr",
                 asrKey = settings.asrKey,
                 dialect = settings.dialectMode,
-                bargeInSensitivity = settings.voiceBargeIn,
                 onTranscript = { text ->
-                    // 与唤醒直说同一条路：免纠错直发（免按要的是快，AI 纠错那 2 秒等不起）
-                    vm.appendVoiceTranscript(text, polish = false)
-                    vm.send(context)
+                    // 与按住说话同一套自动纠正（本地热词 + AI 智能纠错）后直发
+                    vm.sendCallTurn(context, text)
                 },
                 onInterrupt = { vm.stopAnswering() },
             ),

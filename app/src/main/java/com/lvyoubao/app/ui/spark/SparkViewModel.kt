@@ -391,6 +391,34 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
         TtsPlayer.stop()
     }
 
+    private var callTurnJob: Job? = null
+
+    /**
+     * 免按通话一句话进来：热词纠错 → AI 智能纠错（与按住说话同一套提示词与护栏）→ 直接问答。
+     * 最新一句话赢：新一来的段取消上一段还在纠错/回答的链路。
+     */
+    fun handleCallTranscript(text: String) {
+        callTurnJob?.cancel()
+        callTurnJob = viewModelScope.launch {
+            // 安全网：播报还在放（正常已在会话层停过）就再停一次，幂等
+            stopAnswering()
+            // 与按住说话同源：先本地热词纠错，再 AI 智能纠错
+            var draft = HotwordCorrector.correct(text.trim())
+            val cur = settings.value
+            if (draft.length >= 4 && cur.apiKey.isNotBlank()) {
+                val facts = memory.profileFacts().take(8).joinToString("；")
+                val recent = SparkChatStore.historyBudget(4_000)
+                    .takeLast(6)
+                    .joinToString("\n") { m ->
+                        (if (m.role == "user") "用户" else "助手") + "：" + m.text.take(80)
+                    }
+                val polished = com.lvyoubao.app.data.VoicePolish.correct(cur, draft, recent, facts)
+                if (polished != null) draft = polished
+            }
+            answerVoiceQuestion(draft)
+        }
+    }
+
     fun setHoldTalkCancelling(cancelling: Boolean) {
         holdTalk.setCancelling(cancelling)
         if (_eyeState.value == SparkEyeState.LISTENING || cancelling) {

@@ -792,7 +792,6 @@ fun SparkModeScreen(
 
         // ---------- 通话覆盖层：豆包全双工 vs 经典串行通话 ----------
         // 豆包模式仅在 uiVisible 时铺满屏：收起时露出下方萌眼动画，通话不断连
-        val callScope = rememberCoroutineScope()
         if (showDuplexCall && callUiVisible) {
             DoubaoCallOverlay(
                 state = duplexState,
@@ -821,10 +820,9 @@ fun SparkModeScreen(
                     supported = !(settings.asrKey.isBlank() || settings.voiceAsrModel == "system_asr"),
                     asrKey = settings.asrKey,
                     dialect = settings.dialectMode,
-                    bargeInSensitivity = settings.voiceBargeIn,
                     onTranscript = { text ->
-                        // 与按住说话同一出口：转写成品直接问答（免按过不了草稿输入框）
-                        callScope.launch { vm.answerVoiceQuestion(text) }
+                        // 与按住说话同一套自动纠正（本地热词 + AI 智能纠错）后直接问答
+                        vm.handleCallTranscript(text)
                     },
                     onInterrupt = { vm.stopAnswering() },
                 ),
