@@ -419,6 +419,12 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
         }
     }
 
+    /** 免按通话的断句裁判（true=完整 false=不完整 null=判不了，会话层继续等） */
+    suspend fun judgeTurnComplete(text: String): Boolean? {
+        val cur = settings.value
+        return com.lvyoubao.app.data.VoicePolish.judgeComplete(cur, text)
+    }
+
     fun setHoldTalkCancelling(cancelling: Boolean) {
         holdTalk.setCancelling(cancelling)
         if (_eyeState.value == SparkEyeState.LISTENING || cancelling) {

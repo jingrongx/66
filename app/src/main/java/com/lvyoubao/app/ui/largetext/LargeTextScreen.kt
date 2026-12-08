@@ -669,6 +669,7 @@ fun LargeTextScreen(
                 supported = settings.asrKey.isNotBlank() && settings.voiceAsrModel != "system_asr",
                 asrKey = settings.asrKey,
                 dialect = settings.dialectMode,
+                onJudge = { text -> vm.judgeTurnComplete(text) },
                 onTranscript = { text ->
                     // 与按住说话同一套自动纠正（本地热词 + AI 智能纠错）后直发
                     vm.sendCallTurn(context, text)

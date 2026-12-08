@@ -96,4 +96,50 @@ object VoicePolish {
         }
         return s
     }
+
+    // ---------- 语义完整性裁决（免按通话的断句裁判） ----------
+
+    /**
+     * 这段语音稿能不能作为一句独立的请求/提问直接答复？
+     * true=完整（直接发）/ false=不完整（继续听，后文会拼上来）/ null=判不了（Key 缺失、
+     * 超时、回复不认识）——null 由调用方按「继续等静默预算」处理，绝不因判不了而发送半截话。
+     */
+    suspend fun judgeComplete(settings: AiSettings, text: String): Boolean? {
+        if (settings.apiKey.isBlank()) return null
+        val reply = try {
+            kotlinx.coroutines.withTimeout(6_000) {
+                AiClient(settings).chatPlain(
+                    listOf(
+                        OutMessage(
+                            "system",
+                            "你是断句裁判。唯一的职责是判断用户语音转写稿是否语义完整，只回答「完整」或「不完整」，绝不解释。",
+                        ),
+                        OutMessage(
+                            "user",
+                            "判断下面这段用户语音转写稿是否语义完整——即它能否作为一句独立的指令或提问直接答复，" +
+                                "而不像话说到一半被停顿截断。\n" +
+                                "【语音稿】$text\n" +
+                                "判断要点：句尾是否悬空（如「我想」「然后」「帮我查一下」后面没有了）、宾语或关键信息是否缺失、" +
+                                "是否明显未说完。不要因为「话说得简短」就判不完整——简短但独立成立就是完整。\n" +
+                                "只回答两个字：完整 或 不完整。",
+                        ),
+                    ),
+                    thinking = false,
+                ).getOrNull()
+            }
+        } catch (_: kotlinx.coroutines.TimeoutCancellationException) {
+            null
+        } ?: return null
+        return parseCompleteness(reply)
+    }
+
+    /** 裁决回复解析：true=完整 false=不完整 null=回复不认识（纯函数，可单测） */
+    internal fun parseCompleteness(reply: String?): Boolean? {
+        val s = reply?.trim() ?: return null
+        return when {
+            s.contains("不完整") -> false
+            s.contains("完整") -> true
+            else -> null
+        }
+    }
 }

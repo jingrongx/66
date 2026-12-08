@@ -79,7 +79,9 @@ data class HandsFreeUi(
     val supported: Boolean,
     val asrKey: String,
     val dialect: Boolean,
-    /** 一句话转写完成（已过碎片词过滤与回声比对），调用方负责发送 */
+    /** 语义完整性裁决：true=完整 false=不完整 null=判不了（继续等静默预算） */
+    val onJudge: suspend (String) -> Boolean?,
+    /** 一轮话说完（可能多段拼接，已过过滤与裁决），调用方负责发送 */
     val onTranscript: (String) -> Unit,
     /** 「插话打断」按钮：调用方停 TTS 并取消在途回答 */
     val onInterrupt: () -> Unit,
@@ -414,6 +416,7 @@ fun SerialCallOverlay(
                 scope = scope,
                 asrKey = handsFree.asrKey,
                 dialect = handsFree.dialect,
+                judgeCompleteness = { text -> handsFree.onJudge(text) },
                 listener = object : HandsFreeCallSession.Listener {
                     override fun onTranscript(text: String) {
                         handsFree.onTranscript(text)

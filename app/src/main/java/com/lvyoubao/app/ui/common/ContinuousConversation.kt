@@ -180,6 +180,12 @@ class ContinuousConversation(
     /** 当前环境噪声底（dBFS）：只给上层写日志/调参看，别拿它做判活决策 */
     fun debugNoiseFloorDb(): Float = noiseFloorDb
 
+    /** 距上一人声帧的静默毫秒数（免按通话的「等他说完」预算用）；还没听过人声返回极大值 */
+    fun currentSilenceMs(): Long {
+        val last = lastVoiceAt
+        return if (last == 0L) Long.MAX_VALUE else SystemClock.elapsedRealtime() - last
+    }
+
     /** 空转惩罚：待机起振门槛临时抬高的幅度（dB）与截止时刻 */
     @Volatile private var onsetBoostDb = 0f
     @Volatile private var onsetBoostUntil = 0L
@@ -211,7 +217,7 @@ class ContinuousConversation(
     // 100Hz 一阶高通的状态（去空调/桌面震动/手持低频轰鸣）
     private var hpPrevIn = 0f
     private var hpPrevOut = 0f
-    private var lastVoiceAt = 0L
+    @Volatile private var lastVoiceAt = 0L
     private var readErrors = 0
     private val preroll = ArrayDeque<ShortArray>(PREROLL_FRAMES)
     private var segment = ByteArrayOutputStream()

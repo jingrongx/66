@@ -226,6 +226,15 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
     }
 
     /**
+     * 免按通话的断句裁判：这段转写能否作为一句独立请求直接答复？
+     * true=完整 false=不完整 null=判不了（会话层继续等静默预算，绝不因判不了发半截话）
+     */
+    suspend fun judgeTurnComplete(text: String): Boolean? {
+        val settingsValue = repo.settings.firstOrNull() ?: return null
+        return VoicePolish.judgeComplete(settingsValue, text)
+    }
+
+    /**
      * 免按通话的「开口即打断」：停播报、取消在途回答。半截答案不落库（用户已经不想要它了），
      * 紧接着的新一句话会走正常发送。与 holdTalk.begin 里的 TtsPlayer.stop() 不同点在于
      * 这里还 cancelling LLM 流——不然旧回答继续流完，又会整段播出来压住用户的新问题。

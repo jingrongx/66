@@ -61,4 +61,15 @@ class EchoGuardTest {
         assertEquals(4, EchoGuard.longestCommonSubstring("abcdxyz", "xyzabcd"))
         assertEquals(0, EchoGuard.longestCommonSubstring("abc", "xyz"))
     }
+
+    @Test
+    fun `断句裁判回复解析`() {
+        assertEquals(true, com.lvyoubao.app.data.VoicePolish.parseCompleteness("完整"))
+        assertEquals(true, com.lvyoubao.app.data.VoicePolish.parseCompleteness(" 语义完整 "))
+        assertEquals(false, com.lvyoubao.app.data.VoicePolish.parseCompleteness("不完整"))
+        // 「不完整」优先于「完整」命中
+        assertEquals(false, com.lvyoubao.app.data.VoicePolish.parseCompleteness("这句话不完整"))
+        assertEquals(null, com.lvyoubao.app.data.VoicePolish.parseCompleteness("好的，这是一段话"))
+        assertEquals(null, com.lvyoubao.app.data.VoicePolish.parseCompleteness(null))
+    }
 }
