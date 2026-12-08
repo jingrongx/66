@@ -22,10 +22,11 @@ import kotlin.math.sqrt
  *
  * 回声处理（打断效果好坏的关键）：
  * - 音源 VOICE_COMMUNICATION + AcousticEchoCanceler/NoiseSuppressor：免原生库，多数设备能压掉自己喇叭的回声；
- * - **播报期间帧一律不进段**：和喇叭声混采的音频不可信（压不干净就是「自己问自己答」），
- *   只盯起振——灵敏度 >0 时连续 3 帧高于打断阈值即回调 onBargeIn（一次播报只开一炮），
- *   上层停完播报再从头安静地收；灵敏度 0 = 纯丢弃（半双工，打断靠点按/按住）；
- * - TTS 开播后 300ms 起振静默窗内不判打断（喇叭起振爆音免疫）。
+ *   无 AEC 的设备（机器人 BSP 实测全不可用）压不住自己——所以打断**不能靠电平瞬时判**；
+ * - **播报期间攒「打断候选段」**：灵敏度 >0 时照常断句（阈值抬高 + 开播 300ms 静默窗 + 连续 3 帧），
+ *   候选段交付 onUtterance，由会话层转写后用 EchoGuard 裁决——回声丢弃、播报继续；真人话先停播报再发问；
+ *   灵敏度 0 = 播报期间纯丢弃（半双工，打断靠点按/按住）；
+ * - 混采候选段的转写质量一般，宁可打断晚 1~2 秒，也不冒「回答只出两三个字就被自己掐掉」的险。
  *
  * 断句节奏：说话中静音 800ms 判说完（老人语速慢，停顿不抢断）；最短语音 300ms（低于当噪声丢弃）；
  * 单段上限 30 秒强制切（防忘词录满内存）。320ms 前滚缓冲保证首字不被掐。
@@ -123,7 +124,6 @@ class ContinuousConversation(
     @Volatile private var ttsEchoRisk = false
     @Volatile private var ttsStartedAt = 0L
     @Volatile private var busy = false
-    @Volatile private var bargeInFired = false
 
     /** 一组采集配置：采样率 x 采集源 */
     private data class CaptureCfg(val rate: Int, val source: Int, val label: String)
@@ -373,7 +373,6 @@ class ContinuousConversation(
                 voiceRun = 0
                 inSpeech = false
                 readErrors = 0
-                bargeInFired = false
                 lastActivityAt = SystemClock.elapsedRealtime()
                 running = true
                 audioThread = thread(name = "conv-audio") {
@@ -430,11 +429,10 @@ class ContinuousConversation(
         LogStore.log("conv", "stop 已释放 AudioRecord（mic 让出）")
     }
 
-    /** TTS 开始/结束播报（播报中：半双工档丢弃收音，其余档用打断阈值监听） */
+    /** TTS 开始/结束播报（播报中：攒打断候选段，回声裁决在会话层） */
     fun setTtsActive(active: Boolean) {
         if (active) {
             ttsStartedAt = SystemClock.elapsedRealtime()
-            bargeInFired = false
         }
         if (ttsActive != active) {
             ttsActive = active
@@ -571,13 +569,12 @@ class ContinuousConversation(
             noiseFloorDb = noiseFloorDb * 0.95f + db * 0.05f
         }
 
-        // ---------- 播报期间：帧一律不进段 ----------
-        // 和喇叭声混在一起采的音频不可信（单麦 AEC 压不干净就是「自己问自己答」的来源），
-        // 所以播报中绝不攒句子，只做两件事：
-        // - 灵敏度 0：纯丢弃（半双工，打断靠点按/按住）；
-        // - 灵敏度 >0：盯起振，真人开口立刻回调 onBargeIn 让上层停播报，
-        //   停完（ttsActive 翻 false）再从头安静地收，绝不在播报里采话。
-        // 起振静默窗（开播 300ms 内）不开炮：喇叭起振爆音 immunity。
+        // ---------- 播报期间：攒「打断候选段」，绝不因电平瞬时停播 ----------
+        // 无 AEC 的设备（机器人实测系统音效全不可用）喇叭自己的声音轻松越过打断阈值，
+        // 起振即停播 = 回答只出两三个字就被自己掐掉。电平分不开「真人插话」和「自己念」，
+        // 所以播报中照常攒候选段（阈值抬高 + 起振静默窗 + 连续 3 帧），到静音交付
+        // onUtterance，由会话层转写后用 EchoGuard 裁决：是回声 → 丢弃、播报继续；
+        // 是真人话 → 先停播报/取消在途回答再发问。代价是打断晚 1~2 秒，换来不再自打断。
         if (ttsActive) {
             pushPreroll(frame)
             if (config.bargeInSensitivity == 0) return
@@ -586,16 +583,19 @@ class ContinuousConversation(
             } else {
                 maxOf(noiseFloorDb + 20f, BARGE_ABS_DB_STD)
             }
-            val echoWindowOpen = now - ttsStartedAt < config.echoWindowMs
-            if (db >= onsetDb && !echoWindowOpen) {
-                if (++voiceRun >= ONSET_RUN_TTS && !bargeInFired) {
-                    bargeInFired = true // 一次播报只开一炮，停播报是幂等的别刷回调
-                    voiceRun = 0
-                    lastActivityAt = now
-                    listener.onBargeIn()
-                }
+            if (inSpeech) {
+                lastVoiceAt = now
+                lastActivityAt = now
+                if (db > speechPeakDb) speechPeakDb = db
+                appendSegment(frame)
+                if (now - lastVoiceAt > config.silenceEndMs) endSpeech(now)
+                if (inSpeech && now - speechStartAt > config.maxUtteranceMs) endSpeech(now)
             } else {
-                voiceRun = 0
+                if (db >= onsetDb && now - ttsStartedAt >= config.echoWindowMs) {
+                    if (++voiceRun >= ONSET_RUN_TTS) startSpeech(now, frame)
+                } else {
+                    voiceRun = 0
+                }
             }
             return
         }

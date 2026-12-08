@@ -16,10 +16,12 @@ import java.io.File
  * 与豆包全双工的差别只在管道：豆包是云端一条 S2S 流（按时长计费）；这里是本地三段
  * 各自计费，费用与按住说话完全一样，省掉的是「每句都要按住」这个动作。
  *
- * 回声防线（喇叭在念回答时不能把自己的声音当成新的一句）：
- * - 引擎内置：播报期间帧一律不进段（打断=停播报+重新收，绝不在播报里攒句子）；
- * - 内容比对：转写和最近播出文本重合（[EchoGuard]）判回声丢弃，兜住播报刚停的余音；
- * - 本层再过一道：转写成品扔掉极短碎片词（「嗯」「啊」不上对话）；
+ * 回声防线（喇叭在念回答时不能把自己的声音当成新的一句，也不能掐掉自己的回答）：
+ * - 引擎播报期间攒「打断候选段」但**不因电平停播**——无 AEC 设备自己的声音
+ *   轻松越过打断阈值，瞬时打断 = 回答只出两三个字就被掐；
+ * - 候选段转写后由 [EchoGuard] 裁决：与最近播出文本重合 → 回声丢弃、播报继续；
+ *   是真人话 → 先停播报/取消在途回答再发问（打断因此晚 1~2 秒，值得）；
+ * - 转写成品再过碎片词过滤（「嗯」「啊」不上对话）；
  * - 设备回声实在压不住时，设置里的「语音打断灵敏度」调到 0——还是免按（自动断句照常），
  *   只是播报期间不监听，等它念完再说话。
  *
@@ -69,7 +71,7 @@ class HandsFreeCallSession(
             ),
             listener = object : ContinuousConversation.Listener {
                 override fun onSpeechStart() {
-                    // 只在非播报期的正常起振时触发；打断统一走 onBargeIn（引擎播报期专用回调）
+                    // 轻量即时反馈；打断决策在候选段转写裁决之后
                 }
 
                 override fun onUtterance(wav: File, snrDb: Float) {
@@ -77,14 +79,19 @@ class HandsFreeCallSession(
                     asrJob?.cancel()
                     asrJob = scope.launch {
                         val text = transcribe(wav, snrDb) ?: return@launch
+                        // 播报还在放 = 这句是播报中插进来的真人话（回声已被 transcribe 丢弃）：
+                        // 先停播报、取消在途回答，再把这句发出去；播报自己放完了就不用打断
+                        val st = TtsPlayer.state.value
+                        if (st is TtsPlayer.State.Speaking || st is TtsPlayer.State.Loading) {
+                            listener.onInterrupt()
+                        }
                         listener.onTranscript(text)
                     }
                 }
 
                 override fun onBargeIn() {
-                    // 播报中真人开口（引擎播报期专用回调，一次播报只开一炮）：
-                    // 豆包全双工语义——立刻停播报、取消在途回答，停完从头安静地收这句
-                    scope.launch { listener.onInterrupt() }
+                    // 引擎 v0.9.102 起不再在播报期触发（瞬时电平分不开自己和真人），
+                    // 打断改在 onUtterance 转写裁决后派发
                 }
 
                 override fun onAutoTimeout() {
