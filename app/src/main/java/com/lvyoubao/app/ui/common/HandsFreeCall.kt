@@ -17,7 +17,8 @@ import java.io.File
  * 各自计费，费用与按住说话完全一样，省掉的是「每句都要按住」这个动作。
  *
  * 回声防线（喇叭在念回答时不能把自己的声音当成新的一句）：
- * - 引擎内置：系统 AEC + TTS 期间阈值抬高 + 起振静默窗 + 连续 3 帧才判真人开口；
+ * - 引擎内置：播报期间帧一律不进段（打断=停播报+重新收，绝不在播报里攒句子）；
+ * - 内容比对：转写和最近播出文本重合（[EchoGuard]）判回声丢弃，兜住播报刚停的余音；
  * - 本层再过一道：转写成品扔掉极短碎片词（「嗯」「啊」不上对话）；
  * - 设备回声实在压不住时，设置里的「语音打断灵敏度」调到 0——还是免按（自动断句照常），
  *   只是播报期间不监听，等它念完再说话。
@@ -52,10 +53,6 @@ class HandsFreeCallSession(
     /** 在途转写任务：新一来的段会取消它（最新一句话赢） */
     private var asrJob: Job? = null
 
-    /** TTS 是否在播（镜像自 TtsPlayer 状态收集协程）：起振瞬间要靠它判打断 */
-    @Volatile
-    private var ttsActiveMirror = false
-
     fun start() {
         if (engine != null) return
         val session = ContinuousConversation(
@@ -72,10 +69,7 @@ class HandsFreeCallSession(
             ),
             listener = object : ContinuousConversation.Listener {
                 override fun onSpeechStart() {
-                    // 播报中起振 = 真·打断（豆包全双工语义）：立刻停播报、取消在途回答，
-                    // 不等这句话转写完。引擎自己的 onBargeIn 一直是空实现（老代码打断走唤醒词），
-                    // 打断判据在这里做：TTS 镜像状态 + 引擎的播报期抬阈值/起振静默窗/连续 3 帧。
-                    if (ttsActiveMirror) scope.launch { listener.onInterrupt() }
+                    // 只在非播报期的正常起振时触发；打断统一走 onBargeIn（引擎播报期专用回调）
                 }
 
                 override fun onUtterance(wav: File, snrDb: Float) {
@@ -88,7 +82,9 @@ class HandsFreeCallSession(
                 }
 
                 override fun onBargeIn() {
-                    // 引擎不触发（见上），打断走 onSpeechStart + TTS 镜像
+                    // 播报中真人开口（引擎播报期专用回调，一次播报只开一炮）：
+                    // 豆包全双工语义——立刻停播报、取消在途回答，停完从头安静地收这句
+                    scope.launch { listener.onInterrupt() }
                 }
 
                 override fun onAutoTimeout() {
@@ -101,14 +97,11 @@ class HandsFreeCallSession(
             },
         )
         engine = session
-        // TTS 播报状态喂给引擎：播报中抬打断阈值/开起振静默窗，半双工档(0)期间整帧丢弃。
-        // LiveTtsSession（边生成边播）与整段朗读都走 TtsPlayer 的音轨，看这一个状态就够；
-        // 镜像变量供 onSpeechStart 在音频线程上同步判「这次起振是不是打断」。
+        // TTS 播报状态喂给引擎：播报中帧不进段 + 抬打断阈值/起振静默窗，半双工档(0)纯丢弃。
+        // LiveTtsSession（边生成边播）与整段朗读都走 TtsPlayer 的音轨，看这一个状态就够。
         ttsJob = scope.launch {
             TtsPlayer.state.collect { st ->
-                val active = st is TtsPlayer.State.Speaking || st is TtsPlayer.State.Loading
-                ttsActiveMirror = active
-                session.setTtsActive(active)
+                session.setTtsActive(st is TtsPlayer.State.Speaking || st is TtsPlayer.State.Loading)
             }
         }
         session.start()
@@ -150,6 +143,13 @@ class HandsFreeCallSession(
         }
         // 极短碎片词（嗯/啊/单字）当没说，继续听下一句
         if (WakeHub.isFragmentUtterance(text)) return null
+        // 回声内容比对：转写和最近 15 秒播出过的文本重合，就是喇叭余音被听成了话——
+        // 丢弃，绝不自己问自己答（引擎层播报期不采段，这里兜住播报刚停的余音）
+        val spokenRecent = TtsPlayer.recentSpokenForEcho()
+        if (EchoGuard.looksLikeEcho(text, spokenRecent)) {
+            LogStore.log("call", "免按：转写与播报内容重合，判回声丢弃「$text」")
+            return null
+        }
         return text
     }
 }

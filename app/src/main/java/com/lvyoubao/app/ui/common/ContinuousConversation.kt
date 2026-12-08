@@ -22,9 +22,10 @@ import kotlin.math.sqrt
  *
  * 回声处理（打断效果好坏的关键）：
  * - 音源 VOICE_COMMUNICATION + AcousticEchoCanceler/NoiseSuppressor：免原生库，多数设备能压掉自己喇叭的回声；
- * - TTS 播放期间阈值抬高（灵敏度分档：0=半双工不监听 / 1=标准 / 2=灵敏），且 TTS 开播后 300ms 起振静默窗
- *   内不判打断（喇叭起振爆音免疫）；
- * - 连续 3 帧（240ms）高于打断阈值才算真人开口，杜绝单帧噪声误打断。
+ * - **播报期间帧一律不进段**：和喇叭声混采的音频不可信（压不干净就是「自己问自己答」），
+ *   只盯起振——灵敏度 >0 时连续 3 帧高于打断阈值即回调 onBargeIn（一次播报只开一炮），
+ *   上层停完播报再从头安静地收；灵敏度 0 = 纯丢弃（半双工，打断靠点按/按住）；
+ * - TTS 开播后 300ms 起振静默窗内不判打断（喇叭起振爆音免疫）。
  *
  * 断句节奏：说话中静音 800ms 判说完（老人语速慢，停顿不抢断）；最短语音 300ms（低于当噪声丢弃）；
  * 单段上限 30 秒强制切（防忘词录满内存）。320ms 前滚缓冲保证首字不被掐。
@@ -570,29 +571,44 @@ class ContinuousConversation(
             noiseFloorDb = noiseFloorDb * 0.95f + db * 0.05f
         }
 
-        // 半双工档：播报期间整帧丢弃（无语音打断，靠点按/按住打断）
-        if (ttsActive && config.bargeInSensitivity == 0) {
+        // ---------- 播报期间：帧一律不进段 ----------
+        // 和喇叭声混在一起采的音频不可信（单麦 AEC 压不干净就是「自己问自己答」的来源），
+        // 所以播报中绝不攒句子，只做两件事：
+        // - 灵敏度 0：纯丢弃（半双工，打断靠点按/按住）；
+        // - 灵敏度 >0：盯起振，真人开口立刻回调 onBargeIn 让上层停播报，
+        //   停完（ttsActive 翻 false）再从头安静地收，绝不在播报里采话。
+        // 起振静默窗（开播 300ms 内）不开炮：喇叭起振爆音 immunity。
+        if (ttsActive) {
             pushPreroll(frame)
-            return
-        }
-
-        val onsetDb = when {
-            ttsActive -> if (config.bargeInSensitivity >= 2) {
+            if (config.bargeInSensitivity == 0) return
+            val onsetDb = if (config.bargeInSensitivity >= 2) {
                 maxOf(noiseFloorDb + 12f, BARGE_ABS_DB_HOT)
             } else {
                 maxOf(noiseFloorDb + 20f, BARGE_ABS_DB_STD)
             }
-            else -> maxOf(noiseFloorDb + config.onsetMarginDb, config.minOnsetDb) + standbyBoost()
+            val echoWindowOpen = now - ttsStartedAt < config.echoWindowMs
+            if (db >= onsetDb && !echoWindowOpen) {
+                if (++voiceRun >= ONSET_RUN_TTS && !bargeInFired) {
+                    bargeInFired = true // 一次播报只开一炮，停播报是幂等的别刷回调
+                    voiceRun = 0
+                    lastActivityAt = now
+                    listener.onBargeIn()
+                }
+            } else {
+                voiceRun = 0
+            }
+            return
         }
+
+        val onsetDb = maxOf(noiseFloorDb + config.onsetMarginDb, config.minOnsetDb) + standbyBoost()
         // 峰值回落：段内电平掉到峰值以下 peakDropDb，即便还高于绝对门槛也认为这句说完了。
         // 不加这条，屋里有人聊天/开着电视时，一段话永远等不到「静音」，只能靠 maxUtteranceMs 硬切。
         val peakSilent = inSpeech && config.peakDropDb > 0f && db < speechPeakDb - config.peakDropDb
         // 模型判定「这一帧不像人话」时，即使电平够也不起振：
         // 电视/直播/旁人聊天经常比安静人声还响（实测 -10dBFS、20dB 信噪比），光看电平分不开。
-        // 播报中不做这个否决——那一刻用户就是要打断，宁可松一点。
-        val vadVeto = !inSpeech && !ttsActive && denoiseVad >= 0f && denoiseVad < config.standbyVadMin
+        val vadVeto = !inSpeech && denoiseVad >= 0f && denoiseVad < config.standbyVadMin
         val isVoice = db >= onsetDb && !peakSilent && !vadVeto
-        val requiredRun = if (ttsActive) ONSET_RUN_TTS else ONSET_RUN_STANDBY
+        val requiredRun = ONSET_RUN_STANDBY
         // 上一帧人声距今多久：用来学「这个人一句话里能停多长」
         val gapSinceVoice = if (lastVoiceAt == 0L) 0L else now - lastVoiceAt
 
@@ -604,11 +620,8 @@ class ContinuousConversation(
             lastVoiceAt = now
             lastActivityAt = now
             if (!inSpeech) {
-                val echoWindowOpen = ttsActive && now - ttsStartedAt < config.echoWindowMs
-                if (!echoWindowOpen) {
-                    voiceRun++
-                    if (voiceRun >= requiredRun) startSpeech(now, frame)
-                }
+                voiceRun++
+                if (voiceRun >= requiredRun) startSpeech(now, frame)
                 // 起振窗内的帧先进前滚缓冲，窗一过若继续说话能带上开头
                 if (!inSpeech) pushPreroll(frame)
             } else {

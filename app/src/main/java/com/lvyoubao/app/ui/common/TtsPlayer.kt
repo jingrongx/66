@@ -9,6 +9,7 @@ import android.media.MediaFormat
 import android.media.MediaPlayer
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import com.lvyoubao.app.data.CallAudioRouter
@@ -74,8 +75,39 @@ object TtsPlayer {
     private var sessionEchoRisk = false
 
     private fun markEchoRisk(text: String?) {
+        recordSpoken(text)
         if (text != null && text.contains("小源")) sessionEchoRisk = true
         _echoRisk.value = sessionEchoRisk || (text?.contains("小源") == true)
+    }
+
+    // ---------- 最近播出文本窗口（免按通话的回声内容比对基准） ----------
+    // 单麦设备的系统 AEC 压不干净喇叭回声：播报刚停的几百毫秒里，麦克风拾到的余音
+    // 转写出来和刚念过的内容几乎一致，不剔除就是「自己问自己答」。把每句播出的文本
+    // 记下来，采集侧转写完成后比对，重合即判回声丢弃。
+
+    private class SpokenPiece(val text: String, val at: Long)
+
+    private val recentSpoken = ArrayDeque<SpokenPiece>()
+
+    /** 播出一句记一句（markEchoRisk 是整段/流式/系统 TTS 三条链的共同入口） */
+    private fun recordSpoken(text: String?) {
+        val body = text?.let { spokenClean(it) }?.take(400) ?: return
+        if (body.isBlank()) return
+        val now = SystemClock.elapsedRealtime()
+        synchronized(recentSpoken) {
+            recentSpoken.addLast(SpokenPiece(body, now))
+            while (recentSpoken.size > 16) recentSpoken.removeFirst()
+        }
+    }
+
+    /** 最近 [windowMs] 内播出过的文本（已清洗拼接）；回声比对用，与播报代次无关 */
+    fun recentSpokenForEcho(windowMs: Long = 15_000L): String {
+        val cutoff = SystemClock.elapsedRealtime() - windowMs
+        val sb = StringBuilder()
+        synchronized(recentSpoken) {
+            for (p in recentSpoken) if (p.at >= cutoff) sb.append(p.text).append('，')
+        }
+        return sb.toString()
     }
 
     private fun clearEchoRisk() {
