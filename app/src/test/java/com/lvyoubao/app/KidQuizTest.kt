@@ -26,7 +26,14 @@ class KidQuizTest {
     fun judge_acceptsOptionIndexAndSpokenAnswer() {
         val q = mathQuestion()
         assertTrue(KidQuizJudge.isCorrect(q, "第一个"))
-        assertTrue(KidQuizJudge.isCorrect(q, "一"))
+        // 数学题的「一」按数字 1 处理，不算选项；非数学题才把「一」当第一个
+        val wordQ = KidQuizBank.random().copy(
+            category = "组词",
+            prompt = "「大」可以组成哪个词？",
+            options = listOf("大象", "天空"),
+            answerIndex = 0,
+        )
+        assertTrue(KidQuizJudge.isCorrect(wordQ, "一"))
         assertTrue(KidQuizJudge.isCorrect(q, "A"))
         assertTrue(KidQuizJudge.isCorrect(q, "五"))
         assertTrue(KidQuizJudge.isCorrect(q, "5"))
@@ -34,6 +41,10 @@ class KidQuizTest {
         assertFalse(KidQuizJudge.isCorrect(q, "第二个"))
         assertFalse(KidQuizJudge.isCorrect(q, "四"))
         assertFalse(KidQuizJudge.isCorrect(q, ""))
+        // 数学题里说「二」是数字 2（本题答案 5），不能被当成「第二个选项」误判
+        val answerAtSecond = q.copy(options = listOf("4", "5"), answerIndex = 1)
+        assertFalse(KidQuizJudge.isCorrect(answerAtSecond, "二"))
+        assertTrue(KidQuizJudge.isCorrect(answerAtSecond, "第二个"))
     }
 
     @Test

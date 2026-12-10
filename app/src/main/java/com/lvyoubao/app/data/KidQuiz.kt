@@ -124,7 +124,8 @@ object KidQuizJudge {
     private fun optionIndex(text: String): Int? {
         val s = text.trim().lowercase()
         val first = listOf("第一个", "第一个选项", "第一", "前面那个", "前一个", "前面", "一", "1", "a", "甲")
-        val second = listOf("第二个", "第二个选项", "第二", "后面那个", "后一个", "后面", "二", "两", "2", "b", "乙")
+        // 不放「两」：数学题里孩子说「两」是数字 2，不能被当成「第二个」
+        val second = listOf("第二个", "第二个选项", "第二", "后面那个", "后一个", "后面", "二", "2", "b", "乙")
         if (first.any { s == it || s.startsWith(it) && s.length <= it.length + 1 }) return 0
         if (second.any { s == it || s.startsWith(it) && s.length <= it.length + 1 }) return 1
         return null
@@ -133,15 +134,16 @@ object KidQuizJudge {
     fun isCorrect(question: KidQuestion, spoken: String): Boolean {
         val raw = spoken.trim()
         if (raw.isBlank()) return false
-        optionIndex(raw)?.let { return it == question.answerIndex }
-
         val said = normalize(raw)
         val answer = normalize(question.answer)
         if (said.isBlank() || answer.isBlank()) return false
-        // 直接说答案：中文数字/阿拉伯数字、英文大小写已归一化；允许「是五」「五啊」这类口语尾巴
+        // 先判「直接说答案」：中文数字/阿拉伯数字、英文大小写已归一化；允许「是五」「五啊」这类口语尾巴
         if (said == answer) return true
         if (said.length <= answer.length + 2 && said.contains(answer)) return true
-        // 英文单词识别常把 apple 听成「阿剖」这种中文，机内无音素比对，靠选项序号兜底即可
+        // 数学题里「二」「2」是数字，不能误读成「第二个选项」
+        if (question.category == "数学" && raw.all { it.isDigit() || it in cnDigit }) return false
+        // 其余按「第一个 / 第二个 / A / B」判；英文识别不准时靠序号兜底
+        optionIndex(raw)?.let { return it == question.answerIndex }
         return false
     }
 }
