@@ -21,11 +21,16 @@ import java.io.File
  * - 极短碎片词（嗯/啊）过滤。
  *
  * 断句（边说边想的人）：引擎的静音收段上限管不了 2~6 秒的思考停顿，所以候选段收上来
- * **先不发送**——先由 [judgeCompleteness] 做语义完整性裁决：
- * - 完整 → 立刻派发（纠错后发送）；
- * - 不完整/判不了 → 继续听，后续段转写文本拼接到同一条 pending 上再裁决；
- *   静默超过 [TURN_SILENCE_BUDGET_MS]（从最后一次人声算）就强制派发，绝不卡死。
- * 代价是完整问句多一次小裁决调用（约 1 秒），换来思考停顿不再被腰斩。
+ * **先判完整性再决定发不发**：
+ * - 先走 [looksIncomplete] 本地先验（0ms）——句尾明显悬空（虚词/助动词/量词/连词收尾）
+ *   才值得等后文；其余一律当说完**立刻派发**，一次网络往返都不加；
+ * - 只有本地判悬空时，才并行起两件事：[judgeCompleteness] 语义裁决（此刻用户本来就在
+ *   停顿思考，裁决的 1~6 秒往返不可感知）+ 静默预算兜底；
+ * - 裁决说完整 → 立即派发；说悬空/判不了 → 继续听，后文拼到同一条 pending 上重新判。
+ *
+ * 之所以不无脑等裁决：裁决是纯加价，串在「用户说完 → AI 开口」的必经路上就是 1~6 秒。
+ * 本地先验把绝大多数完整问句直接放行，裁决只在用户确实没说完时出场——那段时间他本来
+ * 就在停顿，延迟不落到首字上。
  */
 class HandsFreeCallSession(
     private val context: Context,
@@ -46,13 +51,22 @@ class HandsFreeCallSession(
 
         /** 麦克风打不开等硬故障：调用方提示（通话还能挂断重进） */
         fun onBroken(message: String)
+
+        /**
+         * 这句话没能进对话（太弱 / 转写失败）：界面短时提示，别让用户干等。
+         * 回声与碎片词丢弃**不走这里**——那不是用户说的话，提示了反而莫名其妙。
+         */
+        fun onNotice(message: String) {}
     }
 
     private var engine: ContinuousConversation? = null
     private var ttsJob: Job? = null
 
-    /** 在途转写任务：新一来的段会取消它（最新一句话赢） */
+    /** 在途转写任务：串行排队，新段等旧段落地——绝不取消，否则那段话凭空消失 */
     private var asrJob: Job? = null
+
+    /** 语义裁决任务：本地判悬空才起，结果回来时若 pending 已变就作废 */
+    private var judgeJob: Job? = null
 
     /** 本轮已拼接但还没派发的转写文本（null=没有待发的话） */
     private var pendingText: String? = null
@@ -66,28 +80,33 @@ class HandsFreeCallSession(
             context,
             config = ContinuousConversation.Config(
                 silenceEndMs = 800L,        // 说完 0.8 秒收段（adaptiveSilence 会跟语速自动放宽）
-                adaptiveSilence = true,     // 收段门槛跟语速自动放宽；更长的思考停顿交给语义裁决
+                adaptiveSilence = true,     // 收段门槛跟语速自动放宽；更长的思考停顿交给完整性裁决
                 minSpeechMs = 300L,
                 peakDropDb = 16f,           // 电平掉到峰值以下 16dB 即收，嘈杂屋子不拖长句
-                // 半双工铁律：播报期间不收听、播完 1 秒静默期后才收——回答绝不可能变成问题。
+                // 半双工铁律：播报期间不收听、播完静默期后才收——回答绝不可能变成问题。
                 // 打断只认「插话打断」按钮；灵敏度设置只管待机唤醒，与通话无关
                 bargeInSensitivity = 0,
-                postTtsBlackoutMs = 1_000L,
+                // 混响尾音 300~500ms 就衰减完了，450ms 足够；更长的尾巴由 EchoGuard 内容比对兜底。
+                // （原来 1 秒：每轮白等一秒，AI 长回答时尤其像在对空气说话）
+                postTtsBlackoutMs = 450L,
                 // 通话里没有「待机」概念，退出只认挂断，空闲不收麦
                 idleTimeoutMs = 0L,
                 denoise = true,
             ),
             listener = object : ContinuousConversation.Listener {
                 override fun onSpeechStart() {
-                    // 轻量即时反馈；发送决策在候选段转写与语义裁决之后
+                    // 轻量即时反馈；发送决策在候选段转写与完整性裁决之后
                 }
 
                 override fun onUtterance(wav: File, snrDb: Float) {
                     // 引擎不会停（下一句接着听）。先停掉「等他说完」的等待，这段送转写后
-                    // 与 pending 拼接、重新裁决
+                    // 与 pending 拼接、重新裁决。
+                    // **不取消**上一段转写：transcribeFile 是阻塞的 OkHttp 调用，协程取消拦不住它，
+                    // 但结果会在 withContext 边界被丢弃——用户那句话就凭空消失了。改成串行排队。
                     turnWaitJob?.cancel()
-                    asrJob?.cancel()
+                    val prev = asrJob
                     asrJob = scope.launch {
+                        prev?.join()
                         val text = transcribe(wav, snrDb) ?: return@launch
                         onCandidate(text)
                     }
@@ -120,6 +139,8 @@ class HandsFreeCallSession(
     fun stop() {
         asrJob?.cancel()
         asrJob = null
+        judgeJob?.cancel()
+        judgeJob = null
         turnWaitJob?.cancel()
         turnWaitJob = null
         pendingText = null
@@ -129,24 +150,42 @@ class HandsFreeCallSession(
         engine = null
     }
 
-    /** 一段转写落地：拼进本轮 → 语义裁决 → 完整就派发，不完整就继续等后文 */
+    /** 一段转写落地：拼进本轮 → 判完整性 → 完整就派发，悬空就等后文 */
     private suspend fun onCandidate(text: String) {
         val prev = pendingText
         pendingText = if (prev.isNullOrBlank()) text else joinTurn(prev, text)
         val merged = pendingText ?: return
-        LogStore.log("call", "免按：待裁决「$merged」")
-        val complete = judgeCompleteness(merged)
-        if (complete == true) {
-            LogStore.log("call", "免按：语义完整，直接发")
+
+        judgeJob?.cancel()
+        judgeJob = null
+        turnWaitJob?.cancel()
+        turnWaitJob = null
+
+        // 本地先验：完整问句立刻走，一次网络往返都不加
+        if (!looksIncomplete(merged)) {
+            LogStore.log("call", "免按：本地判完整，直接发「$merged」")
             dispatchTurn(merged)
             return
         }
-        // 不完整（或判不了）：继续听后文；静默预算（从最后一次人声算）到了强制发，防卡死
-        LogStore.log("call", "免按：语义不完整/判不了，继续听（静默预算 ${TURN_SILENCE_BUDGET_MS / 1000}s）")
-        turnWaitJob?.cancel()
+
+        // 句尾悬空：此刻用户本来就在停顿思考，裁决的往返时间不落到首字延迟上
+        LogStore.log("call", "免按：句尾悬空，等裁决/后文「$merged」")
+        val target = merged
+        judgeJob = scope.launch {
+            val complete = judgeCompleteness(target)
+            // 裁决回来时 pending 若已被新段改写，这条结果作废（新段会重新起裁决）
+            if (pendingText != target) return@launch
+            if (complete == true) {
+                LogStore.log("call", "免按：裁决完整，直接发")
+                dispatchTurn(target)
+            } else {
+                LogStore.log("call", "免按：裁决${if (complete == null) "判不了" else "不完整"}，继续听")
+            }
+        }
+        // 兜底：静默预算（从最后一次人声算）到了强制发，绝不卡死
         turnWaitJob = scope.launch {
             while ((engine?.currentSilenceMs() ?: Long.MAX_VALUE) < TURN_SILENCE_BUDGET_MS) {
-                delay(300)
+                delay(250)
             }
             pendingText?.let {
                 LogStore.log("call", "免按：静默预算到，按现状发「$it」")
@@ -157,6 +196,8 @@ class HandsFreeCallSession(
 
     /** 派发一轮：播报还在放（按钮打断外的安全网）先停，再交给调用方纠错+发送 */
     private fun dispatchTurn(text: String) {
+        judgeJob?.cancel()
+        judgeJob = null
         turnWaitJob?.cancel()
         turnWaitJob = null
         pendingText = null
@@ -176,13 +217,14 @@ class HandsFreeCallSession(
         return tail + (if (needPunct) "，" else "") + head
     }
 
-    /** 转写一段：太弱/太碎/失败都静默丢弃（通话里不打扰），成功返回干净文本 */
+    /** 转写一段：太弱/太碎/失败都丢弃（用户话没进对话的两种要给提示），成功返回干净文本 */
     private suspend fun transcribe(wav: File, snrDb: Float): String? {
         // 近讲 25~40dB，隔房间/电视串音 <12dB（引擎注释里的实测口径）：
         // 免按通话允许稍微远一点喊，但隔屋人声坚决不进对话
         if (snrDb < 12f) {
             LogStore.log("call", "免按：本段太弱（${"%.0f".format(snrDb)}dB），丢弃")
             wav.delete()
+            listener.onNotice("声音有点小，没听清，再说一遍")
             return null
         }
         val recMs = ((wav.length() - 44).coerceAtLeast(0)) / 32
@@ -200,9 +242,10 @@ class HandsFreeCallSession(
             "call",
             "免按：录音 ${recMs}ms 转写 ${SystemClock.elapsedRealtime() - t0}ms「$text」",
         )
-        // 转写失败静默：网络抖一下就整句丢给用户重说，比弹错误更顺
+        // 转写失败：整句没了却什么都不说，用户只会觉得「它不响应」。给个提示让他重说
         if (res.isFailure) {
             LogStore.log("call", "免按：转写失败 ${res.exceptionOrNull()?.message}")
+            listener.onNotice("没听清，再说一遍")
             return null
         }
         // 极短碎片词（嗯/啊/单字）当没说，继续听下一句
@@ -218,7 +261,56 @@ class HandsFreeCallSession(
     }
 
     companion object {
-        /** 「等他说完」的静默预算：距最后一次人声这么多毫秒还没下文，就把已拼到的内容强制派发 */
-        const val TURN_SILENCE_BUDGET_MS = 8_000L
+        /**
+         * 「等他说完」的静默预算：距最后一次人声这么多毫秒还没下文，就把已拼到的内容强制派发。
+         * 8 秒是按「裁决超时 6s + 兜底」叠出来的；现在裁决只在句尾悬空分支里跑、且不阻塞派发，
+         * 兜底就不该再等那么久——2.5 秒足够用户把后半句接上。
+         */
+        const val TURN_SILENCE_BUDGET_MS = 2_500L
+
+        /** 句尾出现这些字符 = 话被停顿截断（顿号/逗号/冒号/分号收尾，后面必然还有） */
+        private val DANGLING_PUNCT = setOf('，', '、', '：', '；', ',', ';', ':')
+
+        /**
+         * 句尾悬空标志词（本地先验，0ms）：
+         * - 单字：介词/连词/助动词/系动词/及物动词收尾——「我想订一张」的「张」之前那类悬空点；
+         * - 多字：量词短语、连词、副词、疑问词收尾。
+         *
+         * 判定原则是**宁可多等不可腰斩**：误判悬空只多等裁决 1~2 秒（用户本来在停顿，无感），
+         * 误判完整则半句话直接发给模型，AI 答非所问。所以只收高置信的悬空点，
+         * 普通名词/形容词收尾一律当完整。
+         */
+        private val DANGLING_SUFFIXES = setOf(
+            // 单字：介词 / 连词
+            "的", "和", "跟", "与", "或", "及", "把", "被", "让", "给", "在", "从", "到", "对",
+            "向", "往", "比", "像", "着",
+            // 单字：系动词 / 助动词 / 副词
+            "是", "有", "会", "能", "要", "想", "得", "去", "来", "很", "太", "更", "最", "真",
+            "不", "没", "别", "再", "还", "就", "都", "也", "又", "才", "只", "共", "约",
+            // 单字：及物动词（缺宾语）
+            "说", "看", "听", "做", "用", "找", "买", "订", "查", "问", "帮", "请", "拿", "带",
+            "换", "算", "记", "写", "读", "学", "吃", "喝", "玩", "开", "关", "走", "跑",
+            // 多字：量词短语（宾语只给了一半）
+            "一张", "一个", "一次", "一点", "一些", "一下", "一段", "一件", "一台", "一辆", "一套",
+            "一支", "一条", "一场", "一顿", "一杯", "一位", "一名", "一句", "一首", "一部", "一本",
+            "一页", "一项", "一种", "一共", "一起",
+            // 多字：连词 / 副词 / 疑问词
+            "我想", "我要", "帮我", "麻烦", "请你", "我们", "你们", "他们", "然后", "还有", "另外",
+            "因为", "所以", "但是", "如果", "虽然", "就是", "这个", "那个", "什么", "怎么", "多少",
+            "不太", "非常", "特别", "真的", "其实", "而且", "或者", "以及", "关于", "对于", "按照",
+            "根据", "还是",
+        )
+
+        /**
+         * 本地先验：这句话是不是被停顿截断的半句？
+         * 只看句尾标志，纯 CPU、零延迟——它决定要不要为这句话付一次裁决往返。
+         */
+        internal fun looksIncomplete(text: String): Boolean {
+            val s = text.trim()
+            if (s.isEmpty()) return false
+            if (s.last() in DANGLING_PUNCT) return true
+            if (s.length == 1) return false
+            return DANGLING_SUFFIXES.any { s.endsWith(it) }
+        }
     }
 }

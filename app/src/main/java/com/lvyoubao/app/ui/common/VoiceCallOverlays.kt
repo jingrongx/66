@@ -85,6 +85,8 @@ data class HandsFreeUi(
     val onTranscript: (String) -> Unit,
     /** 「插话打断」按钮：调用方停 TTS 并取消在途回答 */
     val onInterrupt: () -> Unit,
+    /** 这句话没进对话（太弱/转写失败）：界面短时提示，别让用户干等以为没响应 */
+    val onNotice: (String) -> Unit = {},
 )
 
 /**
@@ -407,9 +409,18 @@ fun SerialCallOverlay(
 
     val hfSupported = handsFree != null && handsFree.supported
     var hfBrokenMsg by remember { mutableStateOf<String?>(null) }
+    // 「这句话没进对话」的短时提示（太弱/转写失败）：说完没反应是最像 bug 的体验，必须给反馈
+    var hfNoticeMsg by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(hfNoticeMsg) {
+        if (hfNoticeMsg != null) {
+            delay(2_600)
+            hfNoticeMsg = null
+        }
+    }
     // 免按引擎：整场挂在麦上（退出只认挂断），生命周期跟通话界面走
     DisposableEffect(handsFree?.asrKey, handsFree?.dialect) {
         hfBrokenMsg = null
+        hfNoticeMsg = null
         val session = if (hfSupported && handsFree != null) {
             HandsFreeCallSession(
                 context = context,
@@ -419,6 +430,7 @@ fun SerialCallOverlay(
                 judgeCompleteness = { text -> handsFree.onJudge(text) },
                 listener = object : HandsFreeCallSession.Listener {
                     override fun onTranscript(text: String) {
+                        hfNoticeMsg = null
                         handsFree.onTranscript(text)
                     }
 
@@ -429,6 +441,12 @@ fun SerialCallOverlay(
                     override fun onBroken(message: String) {
                         // 麦克风拿不回来这类硬故障：界面还能挂断，别静默装没事
                         hfBrokenMsg = message
+                    }
+
+                    override fun onNotice(message: String) {
+                        // 用户那句话被丢了（太弱/转写失败）：告诉他重说，别让他对着空气等
+                        hfNoticeMsg = message
+                        handsFree.onNotice(message)
                     }
                 },
             ).also { it.start() }
@@ -466,7 +484,7 @@ fun SerialCallOverlay(
         DoubaoCallOverlay(
             state = duplexState,
             turns = turns,
-            hint = ttsUnavailable ?: hfBrokenMsg,
+            hint = ttsUnavailable ?: hfBrokenMsg ?: hfNoticeMsg,
             photos = attachments,
             onPickCamera = onPickCamera,
             onPickGallery = onPickGallery,

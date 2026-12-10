@@ -200,6 +200,21 @@ object SparkChatStore {
         persistAppend(msg)
     }
 
+    /**
+     * 通话链路的异步纠错回填：AI 纠错结果回来时，就地改写最后一条 user 气泡。
+     * expected = 当时发出去的原稿；期间用户若又问了一句（最后一条 user 已不是那句），
+     * 这次纠错就作废，绝不盖到别人的气泡上。
+     */
+    @Synchronized
+    fun updateLastUser(expected: String, text: String) {
+        val list = messages.value.toMutableList()
+        val idx = list.indexOfLast { it.role == "user" }
+        if (idx < 0 || list[idx].text != expected) return
+        list[idx] = list[idx].copy(text = text)
+        messages.value = list
+        enqueuePersist { st, sid -> st.updateLastUser(sid, expected, text) }
+    }
+
     @Synchronized
     fun updateLastAssistant(text: String) {
         val list = messages.value.toMutableList()

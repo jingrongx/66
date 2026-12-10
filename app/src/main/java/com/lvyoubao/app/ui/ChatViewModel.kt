@@ -193,8 +193,11 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
     private var callTurnJob: Job? = null
 
     /**
-     * 免按通话一句话进来：热词纠错 → AI 智能纠错（与按住说话同一套提示词与护栏）→ 直接发送。
-     * 最新一句话赢：新一来的段取消上一段还在纠错/发送的链路。
+     * 免按通话一句话进来：热词纠错 → 直接发送，AI 智能纠错**异步回填**。
+     *
+     * 纠错是纯加价，串在「用户说完 → AI 开口」的必经路上就是 1~8 秒（慢时吃满超时）。
+     * 通话要的是首字延迟：先拿本地热词稿发出去让模型开口，AI 纠错结果回来再就地改
+     * 用户气泡——音频已经在播了，改气泡不影响听感。
      */
     fun sendCallTurn(context: Context, text: String) {
         callTurnJob?.cancel()
@@ -202,26 +205,31 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
             // 安全网：播报还在放（正常已在会话层停过）就再停一次，幂等
             stopAnswering()
             HotwordCorrector.buildIfNeeded(sessionList.value, quickNotes, memoryFacts)
-            var draft = HotwordCorrector.correct(text)
+            val draft = HotwordCorrector.correct(text)
             val settingsValue = repo.settings.firstOrNull() ?: AiSettings()
-            if (draft.length >= 4) {
-                val recent = currentSessionId.value
-                    ?.let { sessions.get(it) }
-                    ?.messages
-                    ?.takeLast(6)
-                    ?.joinToString("\n") { m ->
-                        (if (m.role == "user") "用户" else "助手") + "：" + m.text.take(80)
-                    }
-                    .orEmpty()
-                VoicePolish.correct(
-                    settingsValue,
-                    draft,
-                    recent,
-                    memory.profileFacts().take(8).joinToString("；"),
-                )?.let { draft = it }
-            }
             appendVoiceTranscript(draft, polish = false)
             send(context)
+            // 异步纠错：结果回来就地改气泡；期间用户若又问了一句则作废（updateLastUser 按原稿比对）
+            if (draft.length >= 4 && settingsValue.apiKey.isNotBlank()) {
+                launch {
+                    val recent = currentSessionId.value
+                        ?.let { sessions.get(it) }
+                        ?.messages
+                        ?.takeLast(6)
+                        ?.joinToString("\n") { m ->
+                            (if (m.role == "user") "用户" else "助手") + "：" + m.text.take(80)
+                        }
+                        .orEmpty()
+                    val polished = VoicePolish.correct(
+                        settingsValue,
+                        draft,
+                        recent,
+                        memory.profileFacts().take(8).joinToString("；"),
+                    ) ?: return@launch
+                    val sid = currentSessionId.value ?: return@launch
+                    sessions.updateLastUser(sid, draft, polished)
+                }
+            }
         }
     }
 

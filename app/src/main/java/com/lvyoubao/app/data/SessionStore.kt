@@ -238,6 +238,31 @@ class SessionStore(private val context: Context, private val repo: SettingsRepos
     }
 
 
+    /**
+     * 通话链路的异步纠错回填：AI 纠错结果回来时，就地改写最后一条 user 消息的正文。
+     *
+     * expected = 当时发出去的原稿。只有最后一条 user 的文本仍与之一致才改——期间用户若
+     * 已经又问了一句，最后一条早就不是那句了，绝不能把纠错结果盖到别人的气泡上。
+     */
+    suspend fun updateLastUser(sessionId: String, expected: String, text: String) = mutex.withLock {
+        var hit = false
+        _sessions.value = _sessions.value.map { s ->
+            if (s.id != sessionId) s
+            else {
+                val idx = s.messages.indexOfLast { it.role == "user" }
+                if (idx < 0 || s.messages[idx].text != expected) s
+                else {
+                    hit = true
+                    s.copy(
+                        messages = s.messages.toMutableList().also { it[idx] = it[idx].copy(text = text) },
+                        updatedAt = System.currentTimeMillis(),
+                    )
+                }
+            }
+        }
+        if (hit) persist()
+    }
+
     /** 给最后一条 assistant 挂地图卡（灵动模式的工具结果要和普通模式落到同一份数据里） */
     suspend fun attachMapCard(sessionId: String, card: MapCardData) = mutex.withLock {
         _sessions.value = _sessions.value.map { s ->
