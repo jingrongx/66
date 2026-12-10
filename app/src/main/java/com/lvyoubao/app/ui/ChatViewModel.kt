@@ -132,8 +132,7 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
     fun startDuplexCall(settings: AiSettings) {
         // 开始全双工实时通话前同步停止流式 TTS 与残余朗读状态，避免通话期间或挂断后重复出声
         liveSpeakEnabled = false
-        liveTts?.cancel()
-        liveTts = null
+        cancelLiveTts()
         _speech.value = Speech.NONE
         callController.start(
             settings = settings,
@@ -250,8 +249,7 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
     fun stopAnswering() {
         sendJob?.cancel()
         sendJob = null
-        liveTts?.cancel()
-        liveTts = null
+        cancelLiveTts()
         _speech.value = Speech.NONE
         _stream.value = null
         _ui.update { it.copy(sending = false) }
@@ -610,7 +608,37 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
     // ---------- 边生成边播（普通模式 / 大字模式）----------
     // 与灵动模式同一条流水线：AI 一开始吐字就按句切、首句流式秒播。
     // 开关（自动朗读 / 通话中）由界面告知，这里只管「什么时候开始出声」。
+    //
+    // 必须 @Volatile + 锁内创建：onAnswer 是 OkHttp 读线程回调的，`liveTts ?: LiveTtsSession()`
+    // 不是原子操作——两个线程都看到 null 各建一个，第二个的 startStreamSession() 会把第一个的
+    // 代次顶掉，两个会话全废（一个合成好了播不出去、一个没人喂 firstPiece），
+    // 最后 spoke=false 退化成「等全文完成再整段朗读」，白等 6 秒。
+    // 真机日志实证：LiveTts 三段全走了文件链、首句流式日志缺失、speak 启动与全文完成同毫秒。
+    @Volatile
     private var liveTts: LiveTtsSession? = null
+    private val liveTtsLock = Any()
+
+    /** 取当前播报会话，没有就在锁内建一个（保证同一轮只有一个会话、一个代次） */
+    private fun liveTtsOrCreate(): LiveTtsSession = synchronized(liveTtsLock) {
+        liveTts ?: LiveTtsSession(appContext).also {
+            // 第一声真的出来时立刻置位：极短回答可能在 AI 结束时还没起播，
+            // 界面那边靠这个状态判断「已接手」，别整段再读一遍
+            it.onFirstSound = { _speech.value = Speech.STREAMING }
+            liveTts = it
+            _speech.value = Speech.PENDING
+        }
+    }
+
+    /** 摘下当前播报会话（不取消，由调用方决定 cancel 还是 finish） */
+    private fun takeLiveTts(): LiveTtsSession? = synchronized(liveTtsLock) {
+        liveTts.also { liveTts = null }
+    }
+
+    /** 取消并清空当前播报会话（打断 / 重试 / 离开页面） */
+    private fun cancelLiveTts() {
+        val live = takeLiveTts()
+        live?.cancel()
+    }
 
     /**
      * 这一轮回答的播报状态，界面据此决定要不要整段兜底：
@@ -912,8 +940,7 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
             // 边生成边播：回答要不要出声由界面决定（自动朗读开关 / 通话中），
             // 但**什么时候开始出声**归这里管——老链路是「整段回答落地才开始整段合成」，
             // 普通模式和大字模式因此比灵动模式慢好几秒，同一个应用两套手感。
-            liveTts?.cancel()
-            liveTts = null
+            cancelLiveTts()
             _speech.value = Speech.NONE
             AiClient(settingsValue).chat(
                 messages = payload,
@@ -926,14 +953,7 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                     _stream.update { cur -> val s = cur ?: StreamState(); s.copy(answer = s.answer + d) }
                     // 要出声的话：这一段刚吐出来的字顺带喂给播报流水线，凑够一句就先开口
                     if (liveSpeakEnabled && d.isNotBlank()) {
-                        val live = liveTts ?: LiveTtsSession(appContext).also {
-                            // 第一声真的出来时立刻置位：极短回答可能在 AI 结束时还没起播，
-                            // 界面那边靠这个状态判断「已接手」，别整段再读一遍
-                            it.onFirstSound = { _speech.value = Speech.STREAMING }
-                            liveTts = it
-                            _speech.value = Speech.PENDING
-                        }
-                        live.feed(d)
+                        liveTtsOrCreate().feed(d)
                     }
                 },
                 // 思考链展示清洗：模型在 reasoning_content 里也会"演练"工具调用（XML 标签逐字到达），
@@ -947,8 +967,7 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                 // 退化输出自动重试时复位流式卡：重试的内容从头累积，不和上一轮的垃圾拼在一起
                 onRetry = {
                     _stream.value = StreamState()
-                    liveTts?.cancel()
-                    liveTts = null
+                    cancelLiveTts()
                     _speech.value = Speech.NONE
                 },
                 onTitle = { title ->
@@ -979,9 +998,8 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                     _ui.update { it.copy(sending = false, question = "", attachments = emptyList(), error = null) }
                     // 播报收尾：把最后半句也播掉，并告诉界面这次已经边生成边播过了，
                     // 别再整段朗读一遍（两套都放就是「话说两遍」）
-                    val live = liveTts
+                    val live = takeLiveTts()
                     live?.finish()
-                    liveTts = null
                     if (live == null) {
                         _speech.value = Speech.NONE
                     } else {
@@ -996,8 +1014,7 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                     refreshSessionSummary(sessionId, settingsValue)
                 },
                 onFailure = { e ->
-                    liveTts?.cancel()
-                    liveTts = null
+                    cancelLiveTts()
                     _speech.value = Speech.NONE
                     _stream.value = null
                     _ui.update { it.copy(sending = false, error = e.message ?: "请求失败") }
@@ -1291,8 +1308,7 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
         // 页面销毁（退出模式/换页）时别把播报或录音留在后台
         holdTalk.cancel()
         callController.destroy()
-        liveTts?.cancel()
-        liveTts = null
+        cancelLiveTts()
         super.onCleared()
     }
 
@@ -1344,8 +1360,7 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
         )
         if (liveSpeakEnabled) EdgeTts.warmUp()
         _stream.value = StreamState()
-        liveTts?.cancel()
-        liveTts = null
+        cancelLiveTts()
         _speech.value = Speech.NONE
         AiClient(settingsValue).chat(
             messages = payload,
@@ -1354,12 +1369,7 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
             onAnswer = { d ->
                 _stream.update { cur -> val s = cur ?: StreamState(); s.copy(answer = s.answer + d) }
                 if (liveSpeakEnabled && d.isNotBlank()) {
-                    val live = liveTts ?: LiveTtsSession(appContext).also {
-                        it.onFirstSound = { _speech.value = Speech.STREAMING }
-                        liveTts = it
-                        _speech.value = Speech.PENDING
-                    }
-                    live.feed(d)
+                    liveTtsOrCreate().feed(d)
                 }
             },
         ).fold(
@@ -1376,9 +1386,8 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                 )
                 _stream.value = null
                 _ui.update { it.copy(sending = false, question = "", attachments = emptyList(), error = null) }
-                val live = liveTts
+                val live = takeLiveTts()
                 live?.finish()
-                liveTts = null
                 if (live == null) _speech.value = Speech.NONE
                 else viewModelScope.launch {
                     val ok = live.awaitSpoken(4_000)
@@ -1386,8 +1395,7 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                 }
             },
             onFailure = { e ->
-                liveTts?.cancel()
-                liveTts = null
+                cancelLiveTts()
                 _speech.value = Speech.NONE
                 _stream.value = null
                 _ui.update { it.copy(sending = false, error = e.message ?: "识图请求失败") }

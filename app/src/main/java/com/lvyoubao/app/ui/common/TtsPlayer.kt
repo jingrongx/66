@@ -491,7 +491,10 @@ object TtsPlayer {
      * 没有流水线会话时（普通 speak() 链路）仍走单文件播放。
      */
     suspend fun playPrepared(file: File, gen: Int, text: String? = null): Boolean {
-        if (gen != generation) return false
+        if (gen != generation) {
+            ttsLog("预取文件播放：代次已失效（会话 $gen ≠ 当前 $generation），跳过")
+            return false
+        }
         markEchoRisk(text)
         val s = sink ?: return playFileAwait(file, gen)
         // 解码和阻塞写入都不能占主线程（AudioTrack 缓冲满时 write 会等）
@@ -543,7 +546,12 @@ object TtsPlayer {
      * 返回 false = 一帧都没解出来（连不上/协议失败），上层退回文件链补这一句。
      */
     suspend fun playStreamedPiece(text: String, gen: Int): Boolean {
-        if (gen != generation) return false
+        if (gen != generation) {
+            // 代次对不上 = 这个会话已经被别的会话顶掉了。以前这里静默 return false，
+            // 上层只会看到「合成好了却没播」，最后退化成整段朗读、白等 6 秒——留日志。
+            ttsLog("首句流式：代次已失效（会话 $gen ≠ 当前 $generation），跳过")
+            return false
+        }
         // 流式秒播是 Edge 专属能力；选了其它引擎时直接让位，上层退回文件链
         // （synthesizeOnly 会按首选引擎合成），否则 Edge 会抢先把首句读掉。
         if (activeEngine() != "edge") {
@@ -1942,23 +1950,37 @@ class LiveTtsSession(context: Context) {
         // 播放器：首句边收边播，之后严格按顺序播预取好的文件
         scope.launch {
             try {
+                ttsLog("LiveTts 会话启动（代次 $gen）")
                 val head = firstPiece.await()
+                if (head.isNullOrBlank()) {
+                    ttsLog("LiveTts 首句为空（全文没切出可播片段），直接放行裁决")
+                } else {
+                    ttsLog("LiveTts 首句到手（${head.length} 字），代次有效=${TtsPlayer.isActive(gen)}")
+                }
                 if (!head.isNullOrBlank() && TtsPlayer.isActive(gen)) {
                     val streamed = TtsPlayer.playStreamedPiece(head, gen)
+                    ttsLog("LiveTts 首句流式结果=$streamed")
                     if (streamed) {
                         markSpoke()
                     } else if (TtsPlayer.isActive(gen)) {
                         // 流式一帧都没出（连不上/协议失败）：这一句退回文件链，别把首句丢了
                         val f = TtsPlayer.synthesizeOnly(head, dir)
                         if (f != null) {
-                            if (TtsPlayer.playPrepared(f, gen, head)) markSpoke()
+                            val ok = TtsPlayer.playPrepared(f, gen, head)
+                            ttsLog("LiveTts 首句退文件链播放结果=$ok")
+                            if (ok) markSpoke()
                             runCatching { f.delete() }
+                        } else {
+                            ttsLog("LiveTts 首句文件链也合成失败")
                         }
                     }
                 }
                 // 首句这一轮已经定生死了：还没出声就赶紧告诉上层，让它整段兜底，
                 // 别一直等着后面那些还没合成的句子
-                if (!spoke) decision.complete(false)
+                if (!spoke) {
+                    ttsLog("LiveTts 首句没出声 → 裁决 false（上层将整段兜底朗读）")
+                    decision.complete(false)
+                }
                 for ((f, piece) in audio) {
                     if (!TtsPlayer.isActive(gen)) {
                         runCatching { f.delete() }
@@ -1971,9 +1993,14 @@ class LiveTtsSession(context: Context) {
                 TtsPlayer.awaitPlaybackDone(gen)
             } catch (_: CancellationException) {
                 TtsPlayer.stop()
+            } catch (e: Throwable) {
+                // 以前这里只 catch CancellationException：任何别的异常都会直接冲进 finally，
+                // 裁决按 spoke=false 收了，上层整段兜底——而真正的原因一行日志都没有。
+                ttsLog("LiveTts 播放协程异常：${e.javaClass.simpleName} ${e.message ?: ""}")
             } finally {
                 // 兜底：任何路径退出时都要给出裁决，否则调用方会一直等
                 if (!decision.isCompleted) decision.complete(spoke)
+                ttsLog("LiveTts 会话结束：出声=$spoke 裁决=${if (decision.isCompleted) "已给" else "未给"}")
                 TtsPlayer.endStreamSession(gen)
                 runCatching { onFinished?.invoke(spoke) }
                 // 这一轮结束：顺手把状态监听协程收掉，别留一个常驻 collect
@@ -2042,6 +2069,7 @@ class LiveTtsSession(context: Context) {
         if (spoke) return
         spoke = true
         decision.complete(true)
+        ttsLog("LiveTts 已出声（代次 $gen），裁决 true")
         runCatching { onFirstSound?.invoke() }
     }
 

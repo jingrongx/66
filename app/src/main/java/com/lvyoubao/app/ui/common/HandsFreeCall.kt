@@ -76,6 +76,9 @@ class HandsFreeCallSession(
 
     fun start() {
         if (engine != null) return
+        // 通话期间用不上唤醒词（半双工，bargeInSensitivity=0，播报中根本不收听），
+        // 但引擎每帧照样往 KWS 喂——真机实测白烧 67% 实时 CPU，把采集/转写/TTS 全挤在剩下的 33% 里。
+        LocalKws.pause()
         val session = ContinuousConversation(
             context,
             config = ContinuousConversation.Config(
@@ -86,9 +89,10 @@ class HandsFreeCallSession(
                 // 半双工铁律：播报期间不收听、播完静默期后才收——回答绝不可能变成问题。
                 // 打断只认「插话打断」按钮；灵敏度设置只管待机唤醒，与通话无关
                 bargeInSensitivity = 0,
-                // 混响尾音 300~500ms 就衰减完了，450ms 足够；更长的尾巴由 EchoGuard 内容比对兜底。
-                // （原来 1 秒：每轮白等一秒，AI 长回答时尤其像在对空气说话）
-                postTtsBlackoutMs = 450L,
+                // 播后静默期回到 1 秒。v0.9.105 试过压到 450ms 想省 0.55 秒，
+                // 真机日志实证会漏尾音：11:33:28.189 播报结束 → 11:33:29.017 识别出「能说通。」，
+                // 而用户根本没说过这句话。这台设备系统 AEC 不可用，450ms 收不住 Edge 语音的衰减尾音。
+                postTtsBlackoutMs = 1_000L,
                 // 通话里没有「待机」概念，退出只认挂断，空闲不收麦
                 idleTimeoutMs = 0L,
                 denoise = true,
@@ -148,6 +152,8 @@ class HandsFreeCallSession(
         ttsJob = null
         engine?.stop()
         engine = null
+        // 挂断后把耳朵还给待机唤醒（模型不卸载，只是恢复喂帧）
+        LocalKws.resume()
     }
 
     /** 一段转写落地：拼进本轮 → 判完整性 → 完整就派发，悬空就等后文 */

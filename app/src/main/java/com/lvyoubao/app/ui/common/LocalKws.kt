@@ -48,6 +48,17 @@ object LocalKws {
     @Volatile private var loading = false
     @Volatile private var failed = false
 
+    /**
+     * 暂停喂帧（模型不卸载，只是不再入队）。
+     * 用在经典串行通话：那条链路 `bargeInSensitivity=0`，播报中根本不收听，
+     * KWS 命中与否都改变不了任何行为——但解码线程照跑就白吃 67% 实时 CPU
+     * （真机日志：通话期间 `[kws] 解码开销：平均 54ms / 80ms 帧（占实时 67%）`），
+     * 在 Android 8.1 的机器人上把采集、转写、TTS 全挤在剩下的 33% 里。
+     *
+     * 只停喂不停模型：重新加载模型要 IO + 内存抖动，唤醒恢复时不该再付一次。
+     */
+    @Volatile private var paused = false
+
     private var queue: ArrayBlockingQueue<ShortArray>? = null
     private var worker: Thread? = null
     private var onHit: ((String) -> Unit)? = null
@@ -158,7 +169,7 @@ object LocalKws {
     private var droppedFrames = 0
 
     fun feed(frame: ShortArray) {
-        if (spotter == null) return
+        if (paused || spotter == null) return
         val q = queue ?: return
         if (!q.offer(frame)) {
             q.poll() // 落后了：丢最旧的，保证模型跟得上当下
@@ -169,6 +180,21 @@ object LocalKws {
                 LogStore.log("kws", "解码跟不上，丢帧（累计 $droppedFrames 帧断续）")
             }
         }
+    }
+
+    /** 暂停喂帧（通话期间）：队列清空，模型留着不动 */
+    fun pause() {
+        if (paused) return
+        paused = true
+        queue?.clear()
+        LogStore.log("kws", "暂停喂帧（通话期间用不上唤醒，省下解码开销）")
+    }
+
+    /** 恢复喂帧（挂断后）：队列已清空，从当前音频重新起算，不会拿旧帧去匹配 */
+    fun resume() {
+        if (!paused) return
+        paused = false
+        LogStore.log("kws", "恢复喂帧")
     }
 
     @Synchronized
