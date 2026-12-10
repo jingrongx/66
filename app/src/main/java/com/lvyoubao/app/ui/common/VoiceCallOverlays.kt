@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.LazyColumn
@@ -30,7 +31,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -93,93 +96,202 @@ data class HandsFreeUi(
 
 /**
  * 儿童边聊边学的答题卡片：题目大字上屏 + 两个大按钮，说话或点按都能作答。
- * 答错时卡片不消失，继续提示，直到答对才解锁后面的聊天。
+ * 答错时卡片不消失，继续提示；答对后显示完成态，由通话层延迟撤掉。
+ * 横屏小屏（如灵动模式 308×240）改成「左题目 / 右两个选项」的横向排布，别把挂断键顶出屏。
  */
 @Composable
 private fun KidQuizCard(quiz: KidQuizUi, onAnswer: (String) -> Unit) {
-    BoxWithConstraints(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
-    // 灵动模式是小屏设备（实测 308×240），按可用高度压缩字号和按钮，别把挂断键顶出屏
-    val compact = maxHeight < 420.dp
-    val promptSize = if (compact) 20.sp else 26.sp
-    val buttonHeight = if (compact) 48.dp else 68.dp
-    val padV = if (compact) 8.dp else 14.dp
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(20.dp),
-        color = MaterialTheme.colorScheme.primaryContainer,
-        border = BorderStroke(2.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)),
+    BoxWithConstraints(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
     ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 18.dp, vertical = padV),
-            verticalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 10.dp),
+        val landscape = maxWidth > maxHeight && maxHeight < 460.dp
+        val compact = maxHeight < 420.dp
+        val pad = if (landscape) 10.dp else if (compact) 12.dp else 16.dp
+        val onContainer = MaterialTheme.colorScheme.onPrimaryContainer
+
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(if (compact) 16.dp else 24.dp),
+            color = MaterialTheme.colorScheme.primaryContainer,
+            border = BorderStroke(2.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)),
+            shadowElevation = 6.dp,
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    "小考考你",
-                    fontSize = if (compact) 17.sp else 21.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                )
-                Spacer(Modifier.width(8.dp))
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f),
+            if (quiz.done) {
+                Row(
+                    modifier = Modifier.padding(horizontal = pad, vertical = pad),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Text(
-                        quiz.category,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                    Icon(
+                        Icons.Filled.CheckCircle,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(if (compact) 26.dp else 34.dp),
                     )
-                }
-                Spacer(Modifier.weight(1f))
-                Text(
-                    "已得 ${quiz.stars} 颗星",
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                )
-            }
-            Text(
-                quiz.prompt,
-                fontSize = promptSize,
-                fontWeight = FontWeight.Bold,
-                lineHeight = if (compact) 26.sp else 34.sp,
-                color = MaterialTheme.colorScheme.onPrimaryContainer,
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                quiz.options.forEachIndexed { idx, option ->
-                    Button(
-                        onClick = { onAnswer(option) },
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(buttonHeight),
-                        shape = RoundedCornerShape(16.dp),
-                    ) {
+                    Column {
                         Text(
-                            "${if (idx == 0) "第一个" else "第二个"}\n$option",
-                            fontSize = if (compact) 15.sp else 18.sp,
+                            "答对啦！得到一颗星",
+                            fontSize = if (compact) 17.sp else 21.sp,
                             fontWeight = FontWeight.Bold,
-                            maxLines = 2,
+                            color = onContainer,
+                        )
+                        Text(
+                            "现在一共有 ${quiz.stars} 颗星 · 我们接着聊",
+                            fontSize = if (compact) 12.sp else 14.sp,
+                            color = onContainer.copy(alpha = 0.8f),
                         )
                     }
                 }
+                return@Surface
             }
-            quiz.feedback?.let {
-                Text(
-                    it,
-                    fontSize = 16.sp,
-                    color = if (quiz.correct) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
-                )
+
+            if (landscape) {
+                Row(
+                    modifier = Modifier.padding(pad),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                Icons.Filled.Star,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(15.dp),
+                            )
+                            Text(
+                                "${quiz.category} · ${quiz.stars}★",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = onContainer.copy(alpha = 0.85f),
+                            )
+                        }
+                        Text(
+                            quiz.prompt,
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.Bold,
+                            lineHeight = 22.sp,
+                            maxLines = 3,
+                            color = onContainer,
+                        )
+                        quiz.feedback?.let {
+                            Text(
+                                it,
+                                fontSize = 12.sp,
+                                lineHeight = 15.sp,
+                                maxLines = 2,
+                                color = if (quiz.correct) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.error,
+                            )
+                        }
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        quiz.options.forEachIndexed { idx, option ->
+                            Button(
+                                onClick = { onAnswer(option) },
+                                modifier = Modifier.height(42.dp).widthIn(min = 104.dp),
+                                shape = RoundedCornerShape(12.dp),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            ) {
+                                Text(
+                                    "${if (idx == 0) "①" else "②"} $option",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                        Text(
+                            "说①②也行",
+                            fontSize = 11.sp,
+                            color = onContainer.copy(alpha = 0.7f),
+                            modifier = Modifier.align(Alignment.CenterHorizontally),
+                        )
+                    }
+                }
+            } else {
+                Column(
+                    modifier = Modifier.padding(horizontal = pad, vertical = pad),
+                    verticalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 10.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            Icons.Filled.Star,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(if (compact) 19.dp else 24.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            "小考考你",
+                            fontSize = if (compact) 17.sp else 21.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = onContainer,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f),
+                        ) {
+                            Text(
+                                quiz.category,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = onContainer,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                            )
+                        }
+                        Spacer(Modifier.weight(1f))
+                        Text(
+                            "★ ${quiz.stars} 颗星",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = onContainer,
+                        )
+                    }
+                    Text(
+                        quiz.prompt,
+                        fontSize = if (compact) 20.sp else 26.sp,
+                        fontWeight = FontWeight.Bold,
+                        lineHeight = if (compact) 26.sp else 34.sp,
+                        color = onContainer,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        quiz.options.forEachIndexed { idx, option ->
+                            Button(
+                                onClick = { onAnswer(option) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(if (compact) 48.dp else 66.dp),
+                                shape = RoundedCornerShape(16.dp),
+                            ) {
+                                Text(
+                                    "${if (idx == 0) "①" else "②"} $option",
+                                    fontSize = if (compact) 16.sp else 19.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                    quiz.feedback?.let {
+                        Text(
+                            it,
+                            fontSize = if (compact) 14.sp else 16.sp,
+                            color = if (quiz.correct) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.error,
+                        )
+                    }
+                    Text(
+                        "说出「第一个」或「第二个」也可以 · 答对才能继续聊天哦",
+                        fontSize = 12.sp,
+                        color = onContainer.copy(alpha = 0.75f),
+                    )
+                }
             }
-            Text(
-                "说出「第一个」或「第二个」也可以 · 答对才能继续聊天哦",
-                fontSize = 13.sp,
-                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.75f),
-            )
         }
-    }
     }
 }
 

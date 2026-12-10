@@ -10,6 +10,7 @@ import com.lvyoubao.app.data.OutMessage
 import com.lvyoubao.app.data.KidAnswerResult
 import com.lvyoubao.app.data.KidQuizEngine
 import com.lvyoubao.app.data.KidQuizUi
+import com.lvyoubao.app.data.kidSpeechDurationMs
 import com.lvyoubao.app.ui.ChatViewModel
 import com.lvyoubao.app.ui.common.NetKeep
 import com.lvyoubao.app.ui.common.ScreenAwake
@@ -118,6 +119,13 @@ class DuplexCallController(
     private var kidQuizEngine: KidQuizEngine? = null
     val kidQuiz: StateFlow<KidQuizUi?> get() = derivedKidQuiz
     private val derivedKidQuiz = MutableStateFlow<KidQuizUi?>(null)
+    /** 念题/念反馈的自述回声窗口：这段时间内麦克风收到的「第一个」是自己说的，不算作答 */
+    private var kidSpeechMuteUntilMs = 0L
+    /** 播报结束（服务端回到听）就立刻解除静默；时长只是状态没回来时的兜底 */
+    private var kidSpeechMuting = false
+    /** 最近一次念给孩子的原文，用来挡住念题尾音被 ASR 收进来的长回声 */
+    private var kidLastSpoken = ""
+    private var kidDismissJob: Job? = null
 
     init {
         scope.launch {
@@ -125,6 +133,11 @@ class DuplexCallController(
                 _ui.update { it.copy(duplexState = st) }
                 if (st == DoubaoDuplexClient.State.LISTENING) {
                     lastVoiceAt = System.currentTimeMillis()
+                    // 念题的播报真正播完了（回到听），立刻放行孩子的作答，不必等按时长估算的兜底
+                    if (kidSpeechMuting && kidQuizEngine?.awaiting == true) {
+                        kidSpeechMuting = false
+                        kidSpeechMuteUntilMs = 0L
+                    }
                 }
             }
         }
@@ -242,6 +255,7 @@ class DuplexCallController(
     fun answerKidQuiz(option: String) {
         val engine = kidQuizEngine ?: return
         if (!engine.awaiting) return
+        kidDismissJob?.cancel()
         client.cancelResponse()
         onKidAnswerInternal(option, engine)
     }
@@ -250,7 +264,21 @@ class DuplexCallController(
         val result: KidAnswerResult = engine.submit(text)
         derivedKidQuiz.value = result.ui
         _ui.update { it.copy(kidQuiz = result.ui) }
+        kidDismissJob?.cancel()
+        if (result.dismissAfterMs > 0) {
+            kidDismissJob = scope.launch {
+                delay(result.dismissAfterMs)
+                // 只有还是这张完成态卡片时才撤，避免误撤下一道题
+                if (derivedKidQuiz.value === result.ui) {
+                    derivedKidQuiz.value = null
+                    _ui.update { it.copy(kidQuiz = null) }
+                }
+            }
+        }
         client.speak(result.spoken)
+        kidLastSpoken = result.spoken
+        kidSpeechMuting = true
+        kidSpeechMuteUntilMs = System.currentTimeMillis() + kidSpeechDurationMs(result.spoken)
         LogStore.log(
             "kid-quiz",
             "作答：${text.take(30)} → ${if (result.correct) "答对" else "答错"}，星星 ${engine.stars}",
@@ -261,9 +289,14 @@ class DuplexCallController(
     private fun maybeStartKidQuiz() {
         val engine = kidQuizEngine ?: return
         val card = engine.onChatTurn() ?: return
+        kidDismissJob?.cancel()
         derivedKidQuiz.value = card
         _ui.update { it.copy(kidQuiz = card) }
-        client.speak(engine.currentQuestion?.spoken.orEmpty())
+        val spoken = engine.currentQuestion?.spoken.orEmpty()
+        client.speak(spoken)
+        kidLastSpoken = spoken
+        kidSpeechMuting = true
+        kidSpeechMuteUntilMs = System.currentTimeMillis() + kidSpeechDurationMs(spoken)
         LogStore.log("kid-quiz", "出题：${card.category} · ${card.prompt}")
     }
 
@@ -275,8 +308,12 @@ class DuplexCallController(
         tracker.reset()
         NetKeep.release("doubao-call")
         ScreenAwake.unpin("豆包通话")
+        kidDismissJob?.cancel()
         kidQuizEngine = null
         derivedKidQuiz.value = null
+        kidLastSpoken = ""
+        kidSpeechMuting = false
+        kidSpeechMuteUntilMs = 0L
         _ui.value = UiState(active = false, uiVisible = false)
         if (resumeWake) WakeHub.resumeStandby()
         onHangUpCallback?.invoke()
@@ -350,6 +387,31 @@ class DuplexCallController(
             is DoubaoDuplexClient.Event.Asr -> {
                 val now = System.currentTimeMillis()
                 lastVoiceAt = now
+                // 儿童闯关必须先于回声抑制：否则念题的尾音会被判成自述回声，孩子的回答整句被吞掉。
+                val quizEngine = kidQuizEngine
+                if (ev.isFinal && ev.text.isNotBlank() && quizEngine != null && quizEngine.awaiting) {
+                    // 念题/念反馈窗口内：豆包自己的声音被麦克风收回来，既不算作答，
+                    // 也绝不能漏给服务端当聊天（否则答错也能聊下去）。直接吞掉。
+                    if (now < kidSpeechMuteUntilMs) {
+                        client.cancelResponse()
+                        tracker.onAsrFailed()
+                        syncTurns()
+                        return
+                    }
+                    // 长尾回声（ASR 把整句题目都收进来了）同样不算作答
+                    val isQuizEcho = kidLastSpoken.isNotBlank() &&
+                        isLikelyEchoTranscript(ev.text, kidLastSpoken)
+                    if (!isQuizEcho) {
+                        kidDismissJob?.cancel()
+                        client.cancelResponse()
+                        onKidAnswerInternal(ev.text, quizEngine)
+                        tracker.onAsrFailed()
+                        syncTurns()
+                        localHandledAsr = ev.text
+                        localHandledAt = System.currentTimeMillis()
+                        return
+                    }
+                }
                 if (tracker.onAsr(ev.text, isFinal = ev.isFinal, nowMs = now)) {
                     LogStore.log("duplex", "拦截自述回声 ASR：${ev.text.take(40)}")
                     syncTurns()
@@ -359,17 +421,6 @@ class DuplexCallController(
                 syncTurns()
                 if (autoCollapseEnabled && !_ui.value.uiVisible && ev.text.isNotBlank()) {
                     _ui.update { it.copy(uiVisible = true) }
-                }
-                // 儿童闯关：答题期间孩子说的每句话都当答案本地裁决，服务端不许插嘴
-                if (ev.isFinal && ev.text.isNotBlank()) {
-                    val engine = kidQuizEngine
-                    if (engine != null && engine.awaiting) {
-                        client.cancelResponse()
-                        onKidAnswerInternal(ev.text, engine)
-                        localHandledAsr = ev.text
-                        localHandledAt = System.currentTimeMillis()
-                        return
-                    }
                 }
                 val handler = onLocalAsrCommand
                 if (handler != null && ev.isFinal && ev.text.isNotBlank()) {

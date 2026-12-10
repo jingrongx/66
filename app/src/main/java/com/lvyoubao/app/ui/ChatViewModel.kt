@@ -200,11 +200,13 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
     private var kidQuizEngine: KidQuizEngine? = null
     private val _kidQuiz = MutableStateFlow<KidQuizUi?>(null)
     val kidQuiz: StateFlow<KidQuizUi?> = _kidQuiz.asStateFlow()
+    private var kidDismissJob: Job? = null
 
     /** 经典通话界面挂载/卸载时告知，避免普通打字聊天也被出题 */
     fun setClassicCallActive(active: Boolean) {
         classicCallActive = active
         if (!active) {
+            kidDismissJob?.cancel()
             kidQuizEngine = null
             _kidQuiz.value = null
         }
@@ -229,6 +231,13 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
     private fun submitKidQuiz(context: Context, text: String, engine: KidQuizEngine) {
         val result: KidAnswerResult = engine.submit(text)
         _kidQuiz.value = result.ui
+        kidDismissJob?.cancel()
+        if (result.dismissAfterMs > 0) {
+            kidDismissJob = viewModelScope.launch {
+                delay(result.dismissAfterMs)
+                if (_kidQuiz.value === result.ui) _kidQuiz.value = null
+            }
+        }
         TtsPlayer.speak(context, result.spoken)
         LogStore.log(
             "kid-quiz",
@@ -241,8 +250,10 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
         ensureKidQuiz(settings)
         val engine = kidQuizEngine ?: return
         val card = engine.onChatTurn() ?: return
+        kidDismissJob?.cancel()
         _kidQuiz.value = card
-        TtsPlayer.speak(context, engine.currentQuestion?.spoken.orEmpty())
+        val spoken = engine.currentQuestion?.spoken.orEmpty()
+        TtsPlayer.speak(context, spoken)
         LogStore.log("kid-quiz", "经典通话出题：${card.category} · ${card.prompt}")
     }
 

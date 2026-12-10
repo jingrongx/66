@@ -33,6 +33,8 @@ data class KidQuizUi(
     val feedback: String? = null,
     val correct: Boolean = false,
     val tries: Int = 0,
+    /** 答对后的完成态：UI 显示祝贺卡片，[KidAnswerResult.dismissAfterMs] 后自动消失 */
+    val done: Boolean = false,
 )
 
 /** 一次作答的结果 */
@@ -41,7 +43,12 @@ data class KidAnswerResult(
     val correct: Boolean,
     /** 该说什么（播报给孩子的反馈） */
     val spoken: String,
+    /** 播报完成后延迟多少毫秒清除卡片；0 表示保留（答错要继续答题） */
+    val dismissAfterMs: Long = 0L,
 )
+
+/** 播报这句话大概要多久，用它圈出「自述回声窗口」，避免把自己的念题当成孩子的回答 */
+fun kidSpeechDurationMs(text: String): Long = 400L + text.length * 260L
 
 object KidQuizBank {
 
@@ -108,42 +115,105 @@ object KidQuizJudge {
 
     private val cnDigit = mapOf(
         '零' to '0', '〇' to '0', '一' to '1', '二' to '2', '两' to '2', '三' to '3',
-        '四' to '4', '五' to '5', '六' to '6', '七' to '7', '八' to '8', '九' to '9', '十' to '1',
+        '四' to '4', '五' to '5', '六' to '6', '七' to '7', '八' to '8', '九' to '9',
     )
 
+    /** 中文数字/大小写/口语标点都抹平；「十」按 10 处理 */
     private fun normalize(s: String): String = buildString {
         for (ch in s.lowercase()) {
             when {
+                ch == '十' -> append("10")
                 ch in cnDigit -> append(cnDigit[ch])
                 ch.isLetterOrDigit() -> append(ch)
             }
         }
     }
 
-    /** 选项序号优先：孩子说「第一个 / 一 / A / 前面那个」都能判 */
-    private fun optionIndex(text: String): Int? {
-        val s = text.trim().lowercase()
-        val first = listOf("第一个", "第一个选项", "第一", "前面那个", "前一个", "前面", "一", "1", "a", "甲")
-        // 不放「两」：数学题里孩子说「两」是数字 2，不能被当成「第二个」
-        val second = listOf("第二个", "第二个选项", "第二", "后面那个", "后一个", "后面", "二", "2", "b", "乙")
-        if (first.any { s == it || s.startsWith(it) && s.length <= it.length + 1 }) return 0
-        if (second.any { s == it || s.startsWith(it) && s.length <= it.length + 1 }) return 1
+    /**
+     * 强序号：必须带明确的「第 / 个 / 选 / 前 / 后 / A / B」标志，
+     * 单独的「一 / 二 / 1 / 2」不算（数学题里那是答案数字）。
+     * 真机 ASR 常把「第一个」听成「第1个」「第l个」，所以数字和 l 都认。
+     */
+    private fun strongOptionIndex(text: String): Int? {
+        val s = text.trim().lowercase().replace(Regex("\\s"), "")
+        val first = listOf(
+            "第一个", "第1个", "第l个", "第一选项", "第一个选项", "第1选项", "选第一个", "选第1个",
+            "选一", "选1", "第一", "第1", "前那个", "前面那个", "前一个", "前面", "上那个", "上面那个",
+        )
+        val second = listOf(
+            "第二个", "第2个", "第l二个", "第二项", "第二选项", "第二个选项", "第2选项", "选第二个", "选第2个",
+            "选二", "选两", "选2", "第二", "第2", "后那个", "后面那个", "后一个", "后面", "下那个", "下面那个",
+        )
+        if (first.any { s.contains(it) }) return 0
+        if (second.any { s.contains(it) }) return 1
+        // A / B 只能在整句很短时认，避免把英文单词里的字母当成序号
+        if (s.length <= 4 && (s == "a" || s == "选a" || s == "甲")) return 0
+        if (s.length <= 4 && (s == "b" || s == "选b" || s == "乙")) return 1
         return null
+    }
+
+    /** 弱序号：「一 / 二 / 1 / 2 / A / B」单独说；数学题禁用，防止把答案数字当选项 */
+    private fun weakOptionIndex(text: String): Int? = when (text.trim().lowercase()) {
+        "一", "1", "a", "甲" -> 0
+        "二", "两", "2", "b", "乙" -> 1
+        else -> null
+    }
+
+    /** 英文题 ASR 常出中文名或音译，按语义放行，别因为听不准就卡住孩子 */
+    private val englishAliases = mapOf(
+        "apple" to listOf("苹果", "阿剖", "艾泡"),
+        "banana" to listOf("香蕉"),
+        "cat" to listOf("猫", "凯特"),
+        "dog" to listOf("狗", "道格"),
+        "red" to listOf("红色", "瑞德"),
+        "blue" to listOf("蓝色", "布鲁"),
+        "car" to listOf("汽车", "小车", "卡"),
+        "bus" to listOf("公交", "巴士"),
+        "book" to listOf("书", "布克"),
+        "bag" to listOf("书包", "拜格"),
+        "hello" to listOf("你好", "哈喽"),
+        "bye" to listOf("再见", "拜拜"),
+        "milk" to listOf("牛奶", "迈克"),
+        "water" to listOf("水", "沃特"),
+    )
+
+    private fun aliasMatches(question: KidQuestion, raw: String): Boolean? {
+        if (question.category != "英语") return null
+        val answerHit = englishAliases[question.answer.lowercase()]?.any { raw.contains(it) } == true
+        val wrong = question.options[1 - question.answerIndex]
+        val wrongHit = englishAliases[wrong.lowercase()]?.any { raw.contains(it) } == true
+        return when {
+            answerHit && !wrongHit -> true
+            wrongHit && !answerHit -> false
+            else -> null
+        }
     }
 
     fun isCorrect(question: KidQuestion, spoken: String): Boolean {
         val raw = spoken.trim()
         if (raw.isBlank()) return false
+
+        // 1）显式序号最可靠：「第1个」「第二个」「A」「后面那个」——先判，避免数学题答案数字被当序号
+        strongOptionIndex(raw)?.let { return it == question.answerIndex }
+
         val said = normalize(raw)
         val answer = normalize(question.answer)
         if (said.isBlank() || answer.isBlank()) return false
-        // 先判「直接说答案」：中文数字/阿拉伯数字、英文大小写已归一化；允许「是五」「五啊」这类口语尾巴
+        // 2）直接说答案：中文数字/阿拉伯数字/英文大小写已抹平，允许「是五啊」「等于5」这类口语尾巴
         if (said == answer) return true
         if (said.length <= answer.length + 2 && said.contains(answer)) return true
-        // 数学题里「二」「2」是数字，不能误读成「第二个选项」
-        if (question.category == "数学" && raw.all { it.isDigit() || it in cnDigit }) return false
-        // 其余按「第一个 / 第二个 / A / B」判；英文识别不准时靠序号兜底
-        optionIndex(raw)?.let { return it == question.answerIndex }
+        aliasMatches(question, raw)?.let { return it }
+
+        // 3）数学题：从口语里抠出最后出现的数字，「等于五啊」也能对上
+        if (question.category == "数学") {
+            val numbers = Regex("\\d+").findAll(said).map { it.value }.toList()
+            if (numbers.isNotEmpty() && numbers.last() == answer) return true
+            // 纯数字回答不按弱序号判：「二」是数字 2，不是「第二个选项」
+            if (raw.all { it.isDigit() || it in cnDigit || it == '十' || it.isWhitespace() }) return false
+        }
+
+        // 4）其余按「一 / 二 / A / B」兜底
+        weakOptionIndex(raw)?.let { return it == question.answerIndex }
         return false
     }
 }
@@ -155,6 +225,8 @@ class KidQuizEngine(private val every: Int = 3) {
 
     private var rounds = 0
     private var question: KidQuestion? = null
+    /** 刚答完的那道题：完成态卡片仍显示它，而不是随机抽一道新题 */
+    private var lastQuestion: KidQuestion? = null
     private var lastPrompt: String? = null
     private var tries = 0
     private var starCount = 0
@@ -174,6 +246,7 @@ class KidQuizEngine(private val every: Int = 3) {
         val q = KidQuizBank.random(lastPrompt)
         lastPrompt = q.prompt
         question = q
+        lastQuestion = q
         return snapshot()
     }
 
@@ -189,7 +262,13 @@ class KidQuizEngine(private val every: Int = 3) {
             starCount++
             question = null
             val praise = "答对啦！真棒，得到一颗星。我们接着聊。"
-            return KidAnswerResult(snapshot(feedback = "答对啦！", correct = true), true, praise)
+            // 完成态卡片沿用刚答对的题，播报完表扬语后由通话层延迟撤掉
+            return KidAnswerResult(
+                snapshot(feedback = "答对啦，得到一颗星！", correct = true, done = true),
+                true,
+                praise,
+                dismissAfterMs = kidSpeechDurationMs(praise) + 600L,
+            )
         }
 
         tries++
@@ -208,6 +287,7 @@ class KidQuizEngine(private val every: Int = 3) {
     fun reset() {
         rounds = 0
         question = null
+        lastQuestion = null
         lastPrompt = null
         tries = 0
         starCount = 0
@@ -216,8 +296,9 @@ class KidQuizEngine(private val every: Int = 3) {
     private fun snapshot(
         feedback: String? = null,
         correct: Boolean = false,
+        done: Boolean = false,
     ): KidQuizUi {
-        val q = question ?: KidQuizBank.random()
+        val q = question ?: lastQuestion ?: KidQuizBank.random()
         return KidQuizUi(
             category = q.category,
             prompt = q.prompt,
@@ -226,6 +307,7 @@ class KidQuizEngine(private val every: Int = 3) {
             feedback = feedback,
             correct = correct,
             tries = tries,
+            done = done,
         )
     }
 

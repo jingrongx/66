@@ -48,6 +48,49 @@ class KidQuizTest {
     }
 
     @Test
+    fun judge_asrVariants_recognized() {
+        val q = mathQuestion() // 答案 5，在第一个
+        // ASR 常把「第一个」识别成「第1个」「选第一个」「前一个」
+        assertTrue(KidQuizJudge.isCorrect(q, "第1个"))
+        assertTrue(KidQuizJudge.isCorrect(q, "选第一个"))
+        assertTrue(KidQuizJudge.isCorrect(q, "前面那个"))
+        assertTrue(KidQuizJudge.isCorrect(q, "a"))
+        // 直接说答案的口语尾巴
+        assertTrue(KidQuizJudge.isCorrect(q, "等于五"))
+        assertTrue(KidQuizJudge.isCorrect(q, "等于5啊"))
+        assertTrue(KidQuizJudge.isCorrect(q, "五个"))
+        assertTrue(KidQuizJudge.isCorrect(q, "是五呀"))
+        // 答案在第二个时同理
+        val atSecond = q.copy(options = listOf("4", "5"), answerIndex = 1)
+        assertTrue(KidQuizJudge.isCorrect(atSecond, "第2个"))
+        assertTrue(KidQuizJudge.isCorrect(atSecond, "选第二个"))
+        assertTrue(KidQuizJudge.isCorrect(atSecond, "后面那个"))
+        assertFalse(KidQuizJudge.isCorrect(atSecond, "第1个"))
+        // 英文说中文名也算对
+        val en = KidQuizBank.random().copy(
+            category = "英语", prompt = "苹果的英语怎么说？",
+            options = listOf("apple", "banana"), answerIndex = 0,
+        )
+        assertTrue(KidQuizJudge.isCorrect(en, "苹果"))
+        assertFalse(KidQuizJudge.isCorrect(en, "香蕉"))
+    }
+
+    @Test
+    fun engine_correctCard_isDoneAndDismissible() {
+        val engine = KidQuizEngine(every = 1)
+        val card = engine.onChatTurn()!!
+        assertTrue(card.category.isNotBlank())
+        val result = engine.submit(correctOption(engine.currentQuestion!!))
+        assertTrue(result.correct)
+        assertTrue(result.ui.done)
+        // 完成态仍显示刚答过的那道题，不能再随机抽新题
+        assertTrue(result.ui.prompt == card.prompt)
+        assertTrue(result.ui.options == card.options)
+        assertTrue(result.dismissAfterMs > 0)
+        assertFalse(engine.awaiting)
+    }
+
+    @Test
     fun judge_englishCaseInsensitive() {
         val q = KidQuizBank.random().copy(
             category = "英语",
