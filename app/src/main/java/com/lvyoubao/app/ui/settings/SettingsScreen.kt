@@ -123,6 +123,8 @@ fun SettingsScreen(
     // 时间与时区
     var timeZoneDialog by remember { mutableStateOf(false) }
     var timeIntervalDialog by remember { mutableStateOf(false) }
+    // 儿童边聊边学
+    var kidQuizDialog by remember { mutableStateOf(false) }
     // 授权「修改系统设置」回来后补一次：否则改完超时值要重启才生效
     val writeSettingsLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult(),
@@ -498,6 +500,37 @@ fun SettingsScreen(
                         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                             TextCapabilityCard(state, vm)
                             VoiceConfigCard(state, vm)
+                        }
+                    }
+
+                    // ==================== 4.5 儿童边聊边学 ====================
+                    SettingsSectionTitle("儿童边聊边学", SectionAccent.Orange)
+                    SettingsCard {
+                        ToggleRowWide(
+                            title = "通话中边聊边学（6 岁）",
+                            subtitle = "聊几轮就出一道简单小题：组词 / 语文 / 数学 / 英语，答对才能继续聊",
+                            checked = state.draft.kidLearningEnabled,
+                            onCheckedChange = { checked ->
+                                vm.updateDraft { it.copy(kidLearningEnabled = checked) }
+                                vm.save(onSaved = {})
+                            },
+                        )
+                        if (state.draft.kidLearningEnabled) {
+                            Spacer(Modifier.height(12.dp))
+                            CardDivider()
+                            Spacer(Modifier.height(12.dp))
+                            PillRow(
+                                label = "出题节奏",
+                                value = "每聊 ${state.draft.kidQuizEvery} 轮出 1 题",
+                                onClick = { kidQuizDialog = true },
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                "题目两个选项，孩子说「第一个 / 第二个」或直接说答案都行；答错会提示再想，连错 3 次公布答案，复述对了才解锁继续聊。",
+                                color = p.muted,
+                                fontSize = 11.sp,
+                                lineHeight = 17.sp,
+                            )
                         }
                     }
 
@@ -1165,6 +1198,24 @@ fun SettingsScreen(
                     timeIntervalDialog = false
                 },
                 onDismiss = { timeIntervalDialog = false },
+            )
+        }
+
+        if (kidQuizDialog) {
+            ChoiceDialog(
+                title = "儿童出题节奏",
+                options = listOf(
+                    Triple("2", "每聊 2 轮", "练习更密，适合刚开始认字的小朋友"),
+                    Triple("3", "每聊 3 轮", "默认，聊天和答题节奏比较平衡"),
+                    Triple("5", "每聊 5 轮", "以聊天为主，偶尔考一题"),
+                ),
+                selected = state.draft.kidQuizEvery.toString(),
+                onPick = { v ->
+                    vm.updateDraft { it.copy(kidQuizEvery = v.toIntOrNull() ?: 3) }
+                    kidQuizDialog = false
+                    vm.save(onSaved = {})
+                },
+                onDismiss = { kidQuizDialog = false },
             )
         }
     }

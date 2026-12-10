@@ -7,6 +7,9 @@ import com.lvyoubao.app.data.DeviceTools
 import com.lvyoubao.app.data.LogStore
 import com.lvyoubao.app.data.MapCardData
 import com.lvyoubao.app.data.OutMessage
+import com.lvyoubao.app.data.KidAnswerResult
+import com.lvyoubao.app.data.KidQuizEngine
+import com.lvyoubao.app.data.KidQuizUi
 import com.lvyoubao.app.ui.ChatViewModel
 import com.lvyoubao.app.ui.common.NetKeep
 import com.lvyoubao.app.ui.common.ScreenAwake
@@ -53,6 +56,8 @@ class DuplexCallController(
         val startedAtMs: Long = 0L,
         val elapsedSec: Int = 0,
         val speakerphone: Boolean = true,
+        /** 儿童学习闯关卡片：非空时孩子正在答题，此时聊天被锁住 */
+        val kidQuiz: KidQuizUi? = null,
     )
 
     private val appContext = context.applicationContext
@@ -109,6 +114,11 @@ class DuplexCallController(
     private var collapseJob: Job? = null
     private var timerJob: Job? = null
 
+    /** 儿童边聊边学：本地闯关状态机（设置关闭时为 null，零开销） */
+    private var kidQuizEngine: KidQuizEngine? = null
+    val kidQuiz: StateFlow<KidQuizUi?> get() = derivedKidQuiz
+    private val derivedKidQuiz = MutableStateFlow<KidQuizUi?>(null)
+
     init {
         scope.launch {
             client.state.collect { st ->
@@ -132,6 +142,8 @@ class DuplexCallController(
     ) {
         currentSettings = settings
         autoCollapseEnabled = autoCollapse
+        kidQuizEngine = if (settings.kidLearningEnabled) KidQuizEngine(settings.kidQuizEvery) else null
+        derivedKidQuiz.value = null
         WakeHub.stopStandby()
         WakeHub.cancelOneShot()
         TtsPlayer.stop()
@@ -226,6 +238,35 @@ class DuplexCallController(
         _ui.update { it.copy(hint = msg) }
     }
 
+    /** 界面上点选答案按钮（适配不便说话的场景），与语音作答同一套判题 */
+    fun answerKidQuiz(option: String) {
+        val engine = kidQuizEngine ?: return
+        if (!engine.awaiting) return
+        client.cancelResponse()
+        onKidAnswerInternal(option, engine)
+    }
+
+    private fun onKidAnswerInternal(text: String, engine: KidQuizEngine) {
+        val result: KidAnswerResult = engine.submit(text)
+        derivedKidQuiz.value = result.ui
+        _ui.update { it.copy(kidQuiz = result.ui) }
+        client.speak(result.spoken)
+        LogStore.log(
+            "kid-quiz",
+            "作答：${text.take(30)} → ${if (result.correct) "答对" else "答错"}，星星 ${engine.stars}",
+        )
+    }
+
+    /** 一轮正常聊天完成后调用：到点插题，用豆包音色念题，卡片上屏 */
+    private fun maybeStartKidQuiz() {
+        val engine = kidQuizEngine ?: return
+        val card = engine.onChatTurn() ?: return
+        derivedKidQuiz.value = card
+        _ui.update { it.copy(kidQuiz = card) }
+        client.speak(engine.currentQuestion?.spoken.orEmpty())
+        LogStore.log("kid-quiz", "出题：${card.category} · ${card.prompt}")
+    }
+
     fun hangUp(resumeWake: Boolean = true) {
         if (!_ui.value.active) return
         collapseJob?.cancel()
@@ -234,6 +275,8 @@ class DuplexCallController(
         tracker.reset()
         NetKeep.release("doubao-call")
         ScreenAwake.unpin("豆包通话")
+        kidQuizEngine = null
+        derivedKidQuiz.value = null
         _ui.value = UiState(active = false, uiVisible = false)
         if (resumeWake) WakeHub.resumeStandby()
         onHangUpCallback?.invoke()
@@ -317,6 +360,17 @@ class DuplexCallController(
                 if (autoCollapseEnabled && !_ui.value.uiVisible && ev.text.isNotBlank()) {
                     _ui.update { it.copy(uiVisible = true) }
                 }
+                // 儿童闯关：答题期间孩子说的每句话都当答案本地裁决，服务端不许插嘴
+                if (ev.isFinal && ev.text.isNotBlank()) {
+                    val engine = kidQuizEngine
+                    if (engine != null && engine.awaiting) {
+                        client.cancelResponse()
+                        onKidAnswerInternal(ev.text, engine)
+                        localHandledAsr = ev.text
+                        localHandledAt = System.currentTimeMillis()
+                        return
+                    }
+                }
                 val handler = onLocalAsrCommand
                 if (handler != null && ev.isFinal && ev.text.isNotBlank()) {
                     val said = ev.text
@@ -393,6 +447,7 @@ class DuplexCallController(
                             val paths = _ui.value.photos.mapNotNull { it.localPath }
                             onCommitTurn(ev.asr, ev.answer, paths)
                             _ui.update { it.copy(photos = emptyList()) }
+                            maybeStartKidQuiz()
                         }
                     }
                 }

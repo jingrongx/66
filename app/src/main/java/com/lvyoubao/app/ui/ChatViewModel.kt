@@ -15,6 +15,9 @@ import com.lvyoubao.app.data.AmapClient
 import com.lvyoubao.app.data.AppTools
 import com.lvyoubao.app.data.CalendarContext
 import com.lvyoubao.app.data.HotwordCorrector
+import com.lvyoubao.app.data.KidAnswerResult
+import com.lvyoubao.app.data.KidQuizEngine
+import com.lvyoubao.app.data.KidQuizUi
 import com.lvyoubao.app.data.LocalCommandRouter
 import com.lvyoubao.app.data.LocationContext
 import com.lvyoubao.app.data.LogStore
@@ -192,6 +195,57 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
 
     private var callTurnJob: Job? = null
 
+    // ---------- 经典串行通话的儿童闯关 ----------
+    private var classicCallActive = false
+    private var kidQuizEngine: KidQuizEngine? = null
+    private val _kidQuiz = MutableStateFlow<KidQuizUi?>(null)
+    val kidQuiz: StateFlow<KidQuizUi?> = _kidQuiz.asStateFlow()
+
+    /** 经典通话界面挂载/卸载时告知，避免普通打字聊天也被出题 */
+    fun setClassicCallActive(active: Boolean) {
+        classicCallActive = active
+        if (!active) {
+            kidQuizEngine = null
+            _kidQuiz.value = null
+        }
+    }
+
+    private fun ensureKidQuiz(settings: AiSettings) {
+        if (!classicCallActive || !settings.kidLearningEnabled) {
+            kidQuizEngine = null
+            _kidQuiz.value = null
+            return
+        }
+        if (kidQuizEngine == null) kidQuizEngine = KidQuizEngine(settings.kidQuizEvery)
+    }
+
+    /** 点选题卡上的选项：与语音作答走同一套本地判题，答错不解锁 */
+    fun answerKidQuiz(context: Context, text: String) {
+        val engine = kidQuizEngine ?: return
+        if (!engine.awaiting) return
+        submitKidQuiz(context, text, engine)
+    }
+
+    private fun submitKidQuiz(context: Context, text: String, engine: KidQuizEngine) {
+        val result: KidAnswerResult = engine.submit(text)
+        _kidQuiz.value = result.ui
+        TtsPlayer.speak(context, result.spoken)
+        LogStore.log(
+            "kid-quiz",
+            "经典通话作答：${text.take(30)} → ${if (result.correct) "答对" else "答错"}，星星 ${engine.stars}",
+        )
+    }
+
+    /** 一轮正常聊天回答播完后调用：到点出题并念题 */
+    private fun maybeStartKidQuiz(context: Context, settings: AiSettings) {
+        ensureKidQuiz(settings)
+        val engine = kidQuizEngine ?: return
+        val card = engine.onChatTurn() ?: return
+        _kidQuiz.value = card
+        TtsPlayer.speak(context, engine.currentQuestion?.spoken.orEmpty())
+        LogStore.log("kid-quiz", "经典通话出题：${card.category} · ${card.prompt}")
+    }
+
     /**
      * 免按通话一句话进来：热词纠错 → 发送，AI 智能纠错按句长分流。
      *
@@ -208,9 +262,16 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
         callTurnJob = viewModelScope.launch {
             // 安全网：播报还在放（正常已在会话层停过）就再停一次，幂等
             stopAnswering()
+            val settingsValue = repo.settings.firstOrNull() ?: AiSettings()
+            // 儿童闯关：答题期间这句话只当答案，绝不发给模型（「答不对就不能聊」）
+            ensureKidQuiz(settingsValue)
+            val quiz = kidQuizEngine
+            if (quiz != null && quiz.awaiting) {
+                submitKidQuiz(context, text, quiz)
+                return@launch
+            }
             HotwordCorrector.buildIfNeeded(sessionList.value, quickNotes, memoryFacts)
             val draft = HotwordCorrector.correct(text)
-            val settingsValue = repo.settings.firstOrNull() ?: AiSettings()
             val canPolish = draft.length >= 4 && settingsValue.apiKey.isNotBlank()
             val recent = if (canPolish) recentDialogue() else ""
             val facts = if (canPolish) memory.profileFacts().take(8).joinToString("；") else ""
@@ -1016,9 +1077,12 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                     // 播报收尾：把最后半句也播掉，并告诉界面这次已经边生成边播过了，
                     // 别再整段朗读一遍（两套都放就是「话说两遍」）
                     val live = takeLiveTts()
+                    // 儿童出题等整段回答播完再念，避免 TtsPlayer.speak 掐掉半截回答
+                    live?.onFinished = { maybeStartKidQuiz(context, settingsValue) }
                     live?.finish()
                     if (live == null) {
                         _speech.value = Speech.NONE
+                        maybeStartKidQuiz(context, settingsValue)
                     } else {
                         // 等首句自己给结论（最多 4 秒）：流式接上了就 STREAMING，
                         // 彻底没出声才让界面整段兜底——不用固定计时器猜

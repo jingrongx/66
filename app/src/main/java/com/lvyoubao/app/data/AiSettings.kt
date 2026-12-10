@@ -67,4 +67,8 @@ data class AiSettings(
     // 报时区制：auto=与北京同钟面只报一个，不同则北京+当地都报；beijing=只报北京；local=只报设备当地；both=永远两个都报
     val timeZoneMode: String = "auto",
     val timeSyncIntervalMin: Int = 10, // 校时空闲间隔（分钟）：问时间时距上次校时超过就异步补校
+
+    // ===== 儿童边聊边学 =====
+    val kidLearningEnabled: Boolean = false, // 通话中每聊几轮插一道 6 岁难度小题，答对才继续聊
+    val kidQuizEvery: Int = 3, // 每隔几轮普通聊天出一道题：2 / 3 / 5
 )

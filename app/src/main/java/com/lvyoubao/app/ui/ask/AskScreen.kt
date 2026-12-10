@@ -164,6 +164,7 @@ fun AskScreen(
 
     val holdState by vm.holdTalk.state.collectAsState()
     val duplexUi by vm.callController.ui.collectAsState()
+    val classicKidQuiz by vm.kidQuiz.collectAsState()
     var showClassicCall by remember { mutableStateOf(false) }
     val standbyAllowed by WakeHub.standbyAllowed.collectAsState()
     val wakeOneShot by WakeHub.listeningOneShot.collectAsState()
@@ -846,6 +847,8 @@ fun AskScreen(
             startedAtMs = duplexUi.startedAtMs,
             speakerphone = duplexUi.speakerphone,
             onToggleSpeakerphone = { vm.callController.toggleSpeakerphone() },
+            kidQuiz = duplexUi.kidQuiz,
+            onKidAnswer = { vm.callController.answerKidQuiz(it) },
         )
     } else if (showClassicCall) {
         SerialCallOverlay(
@@ -889,6 +892,9 @@ fun AskScreen(
             },
             showPhotoActions = true,
             defaultSpeakerphone = settings.callSpeakerphone,
+            kidQuiz = classicKidQuiz,
+            onKidAnswer = { vm.answerKidQuiz(context, it) },
+            onCallActiveChange = { vm.setClassicCallActive(it) },
         )
     } else {
         HoldTalkFullScreenOverlay(state = holdState, releaseLabel = "记下来")

@@ -75,6 +75,8 @@ class SettingsRepository(private val context: Context) {
         val timeAutoSync = booleanPreferencesKey("time_auto_sync")
         val timeZoneMode = stringPreferencesKey("time_zone_mode")
         val timeSyncIntervalMin = intPreferencesKey("time_sync_interval_min")
+        val kidLearningEnabled = booleanPreferencesKey("kid_learning_enabled")
+        val kidQuizEvery = intPreferencesKey("kid_quiz_every")
     }
 
     val settings: Flow<AiSettings> = context.dataStore.data.map { p ->
@@ -140,6 +142,8 @@ class SettingsRepository(private val context: Context) {
             timeAutoSync = p[Keys.timeAutoSync] ?: defaults.timeAutoSync,
             timeZoneMode = p[Keys.timeZoneMode] ?: defaults.timeZoneMode,
             timeSyncIntervalMin = p[Keys.timeSyncIntervalMin] ?: defaults.timeSyncIntervalMin,
+            kidLearningEnabled = p[Keys.kidLearningEnabled] ?: defaults.kidLearningEnabled,
+            kidQuizEvery = p[Keys.kidQuizEvery] ?: defaults.kidQuizEvery,
         )
     }
 
@@ -201,6 +205,8 @@ class SettingsRepository(private val context: Context) {
             p[Keys.timeAutoSync] = settings.timeAutoSync
             p[Keys.timeZoneMode] = settings.timeZoneMode
             p[Keys.timeSyncIntervalMin] = settings.timeSyncIntervalMin
+            p[Keys.kidLearningEnabled] = settings.kidLearningEnabled
+            p[Keys.kidQuizEvery] = settings.kidQuizEvery
         }
         // 时间配置即时生效：不要让校时/报时等下一轮读取设置
         TimeSync.applySettings(settings)

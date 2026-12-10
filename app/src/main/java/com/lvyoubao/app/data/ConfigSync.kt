@@ -65,6 +65,9 @@ data class SyncableConfig(
     val timeAutoSync: Boolean? = null,
     val timeZoneMode: String = "",
     val timeSyncIntervalMin: Int? = null,
+    // 儿童边聊边学（可空：旧二维码没有则保留接收端原值）
+    val kidLearningEnabled: Boolean? = null,
+    val kidQuizEvery: Int? = null,
 )
 
 object ConfigSyncCodec {
@@ -121,6 +124,8 @@ object ConfigSyncCodec {
         timeAutoSync = s.timeAutoSync,
         timeZoneMode = s.timeZoneMode,
         timeSyncIntervalMin = s.timeSyncIntervalMin,
+        kidLearningEnabled = s.kidLearningEnabled,
+        kidQuizEvery = s.kidQuizEvery,
     )
 
     /** 把配置合并回 AiSettings（只覆盖载荷里非空的字段） */
@@ -177,6 +182,8 @@ object ConfigSyncCodec {
         timeAutoSync = c.timeAutoSync ?: s.timeAutoSync,
         timeZoneMode = c.timeZoneMode.ifEmpty { s.timeZoneMode },
         timeSyncIntervalMin = c.timeSyncIntervalMin ?: s.timeSyncIntervalMin,
+        kidLearningEnabled = c.kidLearningEnabled ?: s.kidLearningEnabled,
+        kidQuizEvery = c.kidQuizEvery ?: s.kidQuizEvery,
     )
 
     fun encodeJson(c: SyncableConfig): String = json.encodeToString(c)

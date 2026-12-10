@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -59,6 +60,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lvyoubao.app.R
+import com.lvyoubao.app.data.KidQuizUi
 import com.lvyoubao.app.data.SessionMessage
 import com.lvyoubao.app.data.duplex.DoubaoDuplexClient
 import com.lvyoubao.app.ui.ChatViewModel
@@ -90,6 +92,98 @@ data class HandsFreeUi(
 )
 
 /**
+ * 儿童边聊边学的答题卡片：题目大字上屏 + 两个大按钮，说话或点按都能作答。
+ * 答错时卡片不消失，继续提示，直到答对才解锁后面的聊天。
+ */
+@Composable
+private fun KidQuizCard(quiz: KidQuizUi, onAnswer: (String) -> Unit) {
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
+    // 灵动模式是小屏设备（实测 308×240），按可用高度压缩字号和按钮，别把挂断键顶出屏
+    val compact = maxHeight < 420.dp
+    val promptSize = if (compact) 20.sp else 26.sp
+    val buttonHeight = if (compact) 48.dp else 68.dp
+    val padV = if (compact) 8.dp else 14.dp
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.primaryContainer,
+        border = BorderStroke(2.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 18.dp, vertical = padV),
+            verticalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 10.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "小考考你",
+                    fontSize = if (compact) 17.sp else 21.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                )
+                Spacer(Modifier.width(8.dp))
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f),
+                ) {
+                    Text(
+                        quiz.category,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                    )
+                }
+                Spacer(Modifier.weight(1f))
+                Text(
+                    "已得 ${quiz.stars} 颗星",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                )
+            }
+            Text(
+                quiz.prompt,
+                fontSize = promptSize,
+                fontWeight = FontWeight.Bold,
+                lineHeight = if (compact) 26.sp else 34.sp,
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                quiz.options.forEachIndexed { idx, option ->
+                    Button(
+                        onClick = { onAnswer(option) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(buttonHeight),
+                        shape = RoundedCornerShape(16.dp),
+                    ) {
+                        Text(
+                            "${if (idx == 0) "第一个" else "第二个"}\n$option",
+                            fontSize = if (compact) 15.sp else 18.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 2,
+                        )
+                    }
+                }
+            }
+            quiz.feedback?.let {
+                Text(
+                    it,
+                    fontSize = 16.sp,
+                    color = if (quiz.correct) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                )
+            }
+            Text(
+                "说出「第一个」或「第二个」也可以 · 答对才能继续聊天哦",
+                fontSize = 13.sp,
+                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.75f),
+            )
+        }
+    }
+    }
+}
+
+/**
  * 全应用共用的豆包全双工通话界面（端到端 S2S）：
  * 普通 / 大字 / 灵动模式统一渲染，按需通过 [showPhotoActions] 控制是否露出拍照挂图栏。
  */
@@ -108,6 +202,8 @@ fun DoubaoCallOverlay(
     startedAtMs: Long = 0L,
     speakerphone: Boolean = true,
     onToggleSpeakerphone: () -> Unit = {},
+    kidQuiz: KidQuizUi? = null,
+    onKidAnswer: (String) -> Unit = {},
 ) {
     val baseMs = remember(startedAtMs) {
         if (startedAtMs > 0L) startedAtMs else System.currentTimeMillis()
@@ -263,6 +359,10 @@ fun DoubaoCallOverlay(
                 }
             }
 
+            if (kidQuiz != null) {
+                KidQuizCard(quiz = kidQuiz, onAnswer = onKidAnswer)
+            }
+
             if (photos.isNotEmpty()) {
                 LazyRow(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 4.dp),
@@ -356,7 +456,8 @@ fun DoubaoCallOverlay(
                 }
                 Button(
                     onClick = onBargeIn,
-                    enabled = state == DoubaoDuplexClient.State.SPEAKING || state == DoubaoDuplexClient.State.LISTENING,
+                    enabled = kidQuiz == null &&
+                        (state == DoubaoDuplexClient.State.SPEAKING || state == DoubaoDuplexClient.State.LISTENING),
                     modifier = Modifier.height(64.dp).weight(1f),
                     shape = RoundedCornerShape(22.dp),
                 ) { Text("插话打断", fontSize = 19.sp, fontWeight = FontWeight.Bold) }
@@ -394,6 +495,9 @@ fun SerialCallOverlay(
     onHangUp: () -> Unit,
     showPhotoActions: Boolean = true,
     defaultSpeakerphone: Boolean = true,
+    kidQuiz: KidQuizUi? = null,
+    onKidAnswer: (String) -> Unit = {},
+    onCallActiveChange: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -401,9 +505,11 @@ fun SerialCallOverlay(
     DisposableEffect(Unit) {
         TtsPlayer.setCallMode(true, context, speakerphone)
         WakeHub.stopStandby()
+        onCallActiveChange(true)
         onDispose {
             TtsPlayer.setCallMode(false)
             WakeHub.resumeStandby()
+            onCallActiveChange(false)
         }
     }
 
@@ -499,6 +605,8 @@ fun SerialCallOverlay(
                 speakerphone = next
                 TtsPlayer.setCallSpeakerphone(context, next)
             },
+            kidQuiz = kidQuiz,
+            onKidAnswer = onKidAnswer,
         )
     } else {
         // ---------- 降级：没配云端 ASR，按住说话旧界面 ----------
@@ -548,6 +656,8 @@ fun VoiceCallOverlay(
     showPhotoActions: Boolean = true,
     holdState: HoldTalkController.State? = null,
     defaultSpeakerphone: Boolean = true,
+    kidQuiz: KidQuizUi? = null,
+    onKidAnswer: (String) -> Unit = {},
 ) {
     val context = LocalContext.current
     var speakerphone by remember(defaultSpeakerphone) { mutableStateOf(defaultSpeakerphone) }
@@ -708,6 +818,10 @@ fun VoiceCallOverlay(
                         }
                     }
                 }
+            }
+
+            if (kidQuiz != null) {
+                KidQuizCard(quiz = kidQuiz, onAnswer = onKidAnswer)
             }
 
             Surface(

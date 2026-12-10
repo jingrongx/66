@@ -1,0 +1,231 @@
+package com.lvyoubao.app.data
+
+import kotlin.math.min
+
+/**
+ * 儿童边聊边学（6 岁档）：本地题库 + 闯关状态机。
+ *
+ * 设计取舍：
+ * - 题目固定 2 选 1，孩子说「第一个 / 第二个」或选项本身都算，识别错一两个字也能过；
+ * - 出题、判题、鼓励全在本机完成，不额外烧模型 token，也不被大模型「忘掉规则」影响；
+ * - 答错不解锁：继续问同一题给提示，连错 3 次公布答案并要求孩子复述一遍，才算过关。
+ */
+data class KidQuestion(
+    val category: String,
+    val prompt: String,
+    val options: List<String>,
+    val answerIndex: Int,
+    val hint: String,
+) {
+    val answer: String get() = options[answerIndex]
+
+    /** 语音播报全文：题目 + 两个选项 + 作答方式（孩子不用记规则） */
+    val spoken: String
+        get() = "小考考你。$prompt 第一个，${options[0]}；第二个，${options[1]}。说第一个或者第二个。"
+}
+
+/** 界面卡片快照 */
+data class KidQuizUi(
+    val category: String,
+    val prompt: String,
+    val options: List<String>,
+    val stars: Int,
+    val feedback: String? = null,
+    val correct: Boolean = false,
+    val tries: Int = 0,
+)
+
+/** 一次作答的结果 */
+data class KidAnswerResult(
+    val ui: KidQuizUi,
+    val correct: Boolean,
+    /** 该说什么（播报给孩子的反馈） */
+    val spoken: String,
+)
+
+object KidQuizBank {
+
+    private val questions = listOf(
+        // ---------- 组词 ----------
+        KidQuestion("组词", "「大」可以组成哪个词？", listOf("大象", "天空"), 0, "大加象，就是大象呀"),
+        KidQuestion("组词", "「日」和「月」合起来是什么字？", listOf("明", "朋"), 0, "太阳加月亮，亮堂堂的明"),
+        KidQuestion("组词", "两个「木」合起来是什么字？", listOf("林", "森"), 0, "两棵树是树林的林"),
+        KidQuestion("组词", "「小」可以组成哪个词？", listOf("小草", "火车"), 0, "小小的草，就是小草"),
+        KidQuestion("组词", "「水」可以组成哪个词？", listOf("水果", "书包"), 0, "水加果，就是水果"),
+        KidQuestion("组词", "「花」可以组成哪个词？", listOf("花朵", "汽车"), 0, "花开出来的是花朵"),
+        KidQuestion("组词", "「火」可以组成哪个词？", listOf("火车", "月亮"), 0, "火加车，就是火车"),
+        KidQuestion("组词", "三个「木」合起来是什么字？", listOf("森", "林"), 0, "三棵树是森林的森"),
+
+        // ---------- 语文 ----------
+        KidQuestion("语文", "「大」的反义词是哪个？", listOf("小", "多"), 0, "大大的反义词是小小的"),
+        KidQuestion("语文", "「上」的反义词是哪个？", listOf("下", "左"), 0, "上面对着下面"),
+        KidQuestion("语文", "「白」的反义词是哪个？", listOf("黑", "红"), 0, "白天和黑夜的白对黑"),
+        KidQuestion("语文", "「多」的反义词是哪个？", listOf("少", "高"), 0, "多对少，少的那个"),
+        KidQuestion("语文", "「前」的反义词是哪个？", listOf("后", "右"), 0, "前面后面，一对反义词"),
+        KidQuestion("语文", "一头什么？", listOf("牛", "鱼"), 0, "牛用「头」来数：一头牛"),
+        KidQuestion("语文", "一只什么？", listOf("小鸟", "大树"), 0, "小鸟用「只」来数：一只小鸟"),
+        KidQuestion("语文", "「人」字有几笔？", listOf("两笔", "三笔"), 0, "先撇后捺，一共两笔"),
+        KidQuestion("语文", "「口」字有几笔？", listOf("三笔", "四笔"), 0, "左边一竖，上面一横折，下面一横，三笔"),
+
+        // ---------- 数学（10 以内） ----------
+        KidQuestion("数学", "1 加 1 等于几？", listOf("2", "3"), 0, "一个加一个，一共两个"),
+        KidQuestion("数学", "2 加 3 等于几？", listOf("5", "4"), 0, "数一数：三、四、五"),
+        KidQuestion("数学", "3 加 4 等于几？", listOf("7", "6"), 0, "三加四，数到七"),
+        KidQuestion("数学", "5 加 2 等于几？", listOf("7", "8"), 0, "五个再加两个，是七个"),
+        KidQuestion("数学", "6 加 2 等于几？", listOf("8", "7"), 0, "六后面数两个：七、八"),
+        KidQuestion("数学", "4 加 4 等于几？", listOf("8", "9"), 0, "四个加四个，一共八个"),
+        KidQuestion("数学", "5 减 2 等于几？", listOf("3", "4"), 0, "五个拿走两个，剩三个"),
+        KidQuestion("数学", "7 减 3 等于几？", listOf("4", "5"), 0, "七减三，数回来是四"),
+        KidQuestion("数学", "10 减 4 等于几？", listOf("6", "7"), 0, "十个分走四个，还剩六个"),
+        KidQuestion("数学", "9 减 1 等于几？", listOf("8", "7"), 0, "九个拿走一个，剩八个"),
+        KidQuestion("数学", "数一数：1、2、3、4，一共几个？", listOf("4", "5"), 0, "数到四是四个"),
+        KidQuestion("数学", "一只手有几根手指？", listOf("5", "4"), 0, "一根大拇指加四根，一共五根"),
+
+        // ---------- 英语 ----------
+        KidQuestion("英语", "苹果的英语怎么说？", listOf("apple", "banana"), 0, "苹果是 apple，香蕉是 banana"),
+        KidQuestion("英语", "猫的英语怎么说？", listOf("cat", "dog"), 0, "小猫是 cat，小狗是 dog"),
+        KidQuestion("英语", "红色的英语怎么说？", listOf("red", "blue"), 0, "红色 red，蓝色 blue"),
+        KidQuestion("英语", "汽车的英语怎么说？", listOf("car", "bus"), 0, "小汽车是 car，公交车是 bus"),
+        KidQuestion("英语", "书的英语怎么说？", listOf("book", "bag"), 0, "书是 book，书包是 bag"),
+        KidQuestion("英语", "你好用英语怎么说？", listOf("hello", "bye"), 0, "见面说 hello，再见说 bye"),
+        KidQuestion("英语", "香蕉的英语怎么说？", listOf("banana", "apple"), 0, "香蕉是 banana"),
+        KidQuestion("英语", "小狗的英语怎么说？", listOf("dog", "cat"), 0, "小狗是 dog"),
+        KidQuestion("英语", "蓝色的英语怎么说？", listOf("blue", "red"), 0, "蓝色 blue，红色 red"),
+        KidQuestion("英语", "牛奶的英语怎么说？", listOf("milk", "water"), 0, "牛奶是 milk，水是 water"),
+    )
+
+    fun random(avoidPrompt: String? = null): KidQuestion {
+        val pool = questions.filterNot { it.prompt == avoidPrompt }.ifEmpty { questions }
+        val q = pool.random()
+        // 一半概率颠倒选项，避免孩子发现「永远选第一个」的捷径
+        return if (Math.random() < 0.5) {
+            q.copy(options = q.options.reversed(), answerIndex = 1 - q.answerIndex)
+        } else q
+    }
+}
+
+object KidQuizJudge {
+
+    private val cnDigit = mapOf(
+        '零' to '0', '〇' to '0', '一' to '1', '二' to '2', '两' to '2', '三' to '3',
+        '四' to '4', '五' to '5', '六' to '6', '七' to '7', '八' to '8', '九' to '9', '十' to '1',
+    )
+
+    private fun normalize(s: String): String = buildString {
+        for (ch in s.lowercase()) {
+            when {
+                ch in cnDigit -> append(cnDigit[ch])
+                ch.isLetterOrDigit() -> append(ch)
+            }
+        }
+    }
+
+    /** 选项序号优先：孩子说「第一个 / 一 / A / 前面那个」都能判 */
+    private fun optionIndex(text: String): Int? {
+        val s = text.trim().lowercase()
+        val first = listOf("第一个", "第一个选项", "第一", "前面那个", "前一个", "前面", "一", "1", "a", "甲")
+        val second = listOf("第二个", "第二个选项", "第二", "后面那个", "后一个", "后面", "二", "两", "2", "b", "乙")
+        if (first.any { s == it || s.startsWith(it) && s.length <= it.length + 1 }) return 0
+        if (second.any { s == it || s.startsWith(it) && s.length <= it.length + 1 }) return 1
+        return null
+    }
+
+    fun isCorrect(question: KidQuestion, spoken: String): Boolean {
+        val raw = spoken.trim()
+        if (raw.isBlank()) return false
+        optionIndex(raw)?.let { return it == question.answerIndex }
+
+        val said = normalize(raw)
+        val answer = normalize(question.answer)
+        if (said.isBlank() || answer.isBlank()) return false
+        // 直接说答案：中文数字/阿拉伯数字、英文大小写已归一化；允许「是五」「五啊」这类口语尾巴
+        if (said == answer) return true
+        if (said.length <= answer.length + 2 && said.contains(answer)) return true
+        // 英文单词识别常把 apple 听成「阿剖」这种中文，机内无音素比对，靠选项序号兜底即可
+        return false
+    }
+}
+
+/**
+ * 闯关状态机。每 [every] 轮正常聊天插一题；答题期间 [awaiting]=true，调用方必须拦住聊天。
+ */
+class KidQuizEngine(private val every: Int = 3) {
+
+    private var rounds = 0
+    private var question: KidQuestion? = null
+    private var lastPrompt: String? = null
+    private var tries = 0
+    private var starCount = 0
+
+    val awaiting: Boolean get() = question != null
+    val stars: Int get() = starCount
+    /** 仅供本地测试断言用；界面只拿 [KidQuizUi]，看不到答案 */
+    internal val currentQuestion: KidQuestion? get() = question
+
+    /** 一轮正常聊天结束后调用：到点出题并返回卡片，否则 null */
+    fun onChatTurn(): KidQuizUi? {
+        if (awaiting) return null
+        rounds++
+        if (rounds < every.coerceAtLeast(1)) return null
+        rounds = 0
+        tries = 0
+        val q = KidQuizBank.random(lastPrompt)
+        lastPrompt = q.prompt
+        question = q
+        return snapshot()
+    }
+
+    fun current(): KidQuizUi? = question?.let { snapshot() }
+
+    /**
+     * 孩子作答。答错保持锁聊并给提示；连错 3 次公布答案，仍要孩子说出来才算过。
+     */
+    fun submit(text: String): KidAnswerResult {
+        val q = question ?: return KidAnswerResult(snapshotSafe(), false, "现在没有题目，我们继续聊天吧。")
+        val correct = KidQuizJudge.isCorrect(q, text)
+        if (correct) {
+            starCount++
+            question = null
+            val praise = "答对啦！真棒，得到一颗星。我们接着聊。"
+            return KidAnswerResult(snapshot(feedback = "答对啦！", correct = true), true, praise)
+        }
+
+        tries++
+        val spoken = if (tries >= 3) {
+            "正确答案是${q.answer}。跟我说一遍：${q.answer}。"
+        } else {
+            "${q.hint}。再想想，${q.spoken}"
+        }
+        return KidAnswerResult(
+            snapshot(feedback = if (tries >= 3) "正确答案是：${q.answer}，跟我说一遍" else q.hint),
+            false,
+            spoken,
+        )
+    }
+
+    fun reset() {
+        rounds = 0
+        question = null
+        lastPrompt = null
+        tries = 0
+        starCount = 0
+    }
+
+    private fun snapshot(
+        feedback: String? = null,
+        correct: Boolean = false,
+    ): KidQuizUi {
+        val q = question ?: KidQuizBank.random()
+        return KidQuizUi(
+            category = q.category,
+            prompt = q.prompt,
+            options = q.options,
+            stars = starCount,
+            feedback = feedback,
+            correct = correct,
+            tries = tries,
+        )
+    }
+
+    private fun snapshotSafe(): KidQuizUi = KidQuizUi("学习", "继续聊天吧", listOf(), starCount)
+}

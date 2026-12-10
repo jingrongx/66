@@ -314,6 +314,7 @@ fun LargeTextScreen(
     val savedEvidenceTitles by vm.savedEvidenceTitles.collectAsState()
     val holdState by vm.holdTalk.state.collectAsState()
     val duplexUi by vm.callController.ui.collectAsState()
+    val classicKidQuiz by vm.kidQuiz.collectAsState()
     val standbyAllowed by WakeHub.standbyAllowed.collectAsState()
     val wakeOneShot by WakeHub.listeningOneShot.collectAsState()
     val timerState by CallTimer.state.collectAsState()
@@ -656,6 +657,8 @@ fun LargeTextScreen(
             startedAtMs = duplexUi.startedAtMs,
             speakerphone = duplexUi.speakerphone,
             onToggleSpeakerphone = { vm.callController.toggleSpeakerphone() },
+            kidQuiz = duplexUi.kidQuiz,
+            onKidAnswer = { vm.callController.answerKidQuiz(it) },
         )
     } else if (showClassicCall) {
         SerialCallOverlay(
@@ -699,6 +702,9 @@ fun LargeTextScreen(
             },
             showPhotoActions = true,
             defaultSpeakerphone = settings.callSpeakerphone,
+            kidQuiz = classicKidQuiz,
+            onKidAnswer = { vm.answerKidQuiz(context, it) },
+            onCallActiveChange = { vm.setClassicCallActive(it) },
         )
     } else if (!showHistory && !showSettings && !showUpdate) {
         // 按住说话全屏动态声波与上滑取消浮层
