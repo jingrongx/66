@@ -104,8 +104,9 @@ def api_json(method: str, path: str, token: str,
     url = GITEE_API + path
     data = None
     headers = {"User-Agent": "lvyoubao-release-sync"}
-    if method == "GET":
-        url += "?" + urllib.parse.urlencode({"access_token": token})
+    if method in ("GET", "DELETE"):
+        sep = "&" if "?" in url else "?"
+        url += sep + urllib.parse.urlencode({"access_token": token})
     elif payload is not None:
         body = dict(payload)
         body["access_token"] = token
@@ -223,7 +224,8 @@ def sync(tag_arg: str | None, token_file: Path, apk_dir: Path, force: bool) -> N
     if release_id:
         log(f"Gitee 已有 {tag}（ID={release_id}），更新说明")
         api_json("PATCH", f"/releases/{release_id}", token,
-                 {"name": title, "body": body, "draft": False, "prerelease": False})
+                 {"tag_name": tag, "name": title, "body": body,
+                  "draft": False, "prerelease": False})
     else:
         log(f"Gitee 上创建 {tag}")
         created = api_json("POST", "/releases", token, {
