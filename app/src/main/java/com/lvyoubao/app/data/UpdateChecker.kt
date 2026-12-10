@@ -13,19 +13,24 @@ import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 /**
- * 应用内更新：检查 GitHub Releases + 下载 APK。
- * 国内网络下代理优先，且优先走【最快的】线路：并发探测所有候选的首包延迟，
- * 可用的按延迟升序排，探测失败的保持原顺序垫底，下载/检查都先打最快的线路（见 [fastFirst]）。
+ * 应用内更新：优先 Gitee Releases，失败才回退 GitHub Releases。
  *
- * 检查策略（两层，都是匿名可读）：
- *  1) API：api.github.com/repos/<repo>/releases/latest
- *     —— 注意多数加速镜像不转发 api.github.com，镜像线路上的 404 视为线路失败而非“无版本”；
- *        只有直连线路返回 404 才判定“仓库不可读/没有 Release”。
- *  2) 兜底：releases.atom + expanded_assets（github.com 路径，镜像均支持）。
+ * 线路策略：
+ *  1) 首选 Gitee：https://gitee.com/api/v5/repos/xujingrong/66-releases/releases/latest
+ *     —— 国内直连，APK 附件也在 Gitee，下载不再绕 GitHub 代理；
+ *  2) 回退 GitHub：API（api.github.com）+ atom/expanded_assets 兜底，
+ *     并按 [fastFirst] 并发探测加速线路的首包延迟，快的排前面。
+ *
+ * 下载策略：Gitee 资产直连（CDN 约 2MB/s、20 秒下完，但不认 Range，重试会从头下，
+ * 不会再套 GitHub 代理换源）；GitHub 资产才走多线路探测 + 断点续传。
  */
-class UpdateChecker(private val repo: String = "jingrongx/66") {
+class UpdateChecker(
+    private val repo: String = "jingrongx/66",
+    private val giteeRepo: String = "xujingrong/66-releases",
+) {
 
     private val json = Json { ignoreUnknownKeys = true }
+    private val giteeApi = "https://gitee.com/api/v5/repos/$giteeRepo"
 
     // 线路表按 2026-11 实测（对真实 APK 的 256KB Range 探测）筛选：ghfast/gh-proxy ~60-80KB/s 可用，
     // ghproxy.net 慢但通，llkk/ghproxy.cc/ghfile.top 已死，直连国内基本不通垫底
@@ -86,12 +91,25 @@ class UpdateChecker(private val repo: String = "jingrongx/66") {
 
     suspend fun latestRelease(): Result<ReleaseInfo> = withContext(Dispatchers.IO) {
         guard {
+            // Gitee 优先：国内直连、附件同源，只有它不可用时才走 GitHub 的多线路探测
+            val viaGitee = runCatching { checkViaGitee() }.getOrNull()
+            if (viaGitee != null) return@withContext Result.success(viaGitee)
             val viaApi = runCatching { checkViaApi() }.getOrNull()
             if (viaApi != null) return@withContext Result.success(viaApi)
             val viaAtom = runCatching { checkViaAtom() }.getOrNull()
             if (viaAtom != null) return@withContext Result.success(viaAtom)
-            throw ApiException("连接不上更新服务（代理与直连均失败），请检查网络")
+            throw ApiException("连接不上更新服务（Gitee 与 GitHub 均失败），请检查网络")
         }
+    }
+
+    /** 首选源：Gitee Release API，结构可直接复用 ReleaseInfo（assets[].browser_download_url） */
+    private fun checkViaGitee(): ReleaseInfo {
+        val text = fetchText("$giteeApi/releases/latest")
+        val info = json.decodeFromString<ReleaseInfo>(text)
+        if (info.tag_name.isBlank() || info.apkAsset == null) {
+            throw IOException("Gitee 最新版本没有 APK 附件")
+        }
+        return info
     }
 
     private suspend fun checkViaApi(): ReleaseInfo {
@@ -224,11 +242,15 @@ class UpdateChecker(private val repo: String = "jingrongx/66") {
             destDir.mkdirs()
             val dest = File(destDir, asset.name)
             val part = File(destDir, asset.name + ".part")
-            // 断点续传：.part 保留已下字节，换线路时带 Range 接着传（镜像实测都支持 206）；
-            // 每条线路给两次机会（全量+续传），全部失败才放弃并保留断点
+            // 断点续传：.part 保留已下字节；每次失败后都按磁盘真实长度重算断点，
+            // 避免「下到一半失败 → 下一条线路从 0 重来」把已下的几十 MB 全废掉（v0.9.112 修复）
             var resumedFrom = if (part.exists() && part.length() > 0) part.length() else 0L
-            val ordered = fastFirst(asset.browser_download_url, range = true)
-            val attempts = (ordered + ordered).distinct()
+            val giteeDirect = runCatching {
+                java.net.URI(asset.browser_download_url).host.equals("gitee.com", ignoreCase = true)
+            }.getOrDefault(false)
+            // Gitee 附件直连，不套 GitHub 加速代理前缀；GitHub 资产才做多线路探测
+            val ordered = if (giteeDirect) listOf("") else fastFirst(asset.browser_download_url, range = true)
+            val attempts = if (giteeDirect) List(3) { "" } else (ordered + ordered).distinct()
             var lastError: IOException? = null
             for (proxy in attempts) {
                 val url = if (proxy.isEmpty()) asset.browser_download_url else "$proxy/${asset.browser_download_url}"
@@ -267,19 +289,24 @@ class UpdateChecker(private val repo: String = "jingrongx/66") {
                                 }
                             }
                         }
+                        // 完整性校验：长度与 Release 声明不符就不转正，保留断点等下次续传
+                        if (asset.size > 0 && part.length() != asset.size) {
+                            throw IOException("下载不完整（${part.length()}/${asset.size} 字节）")
+                        }
                         // 下完了：part 转正
                         dest.delete()
-                        if (!part.renameTo(dest)) throw IOException("地图保存失败")
+                        if (!part.renameTo(dest)) throw IOException("APK 保存失败")
                         resumedFrom = 0
                         return@withContext Result.success(dest)
                     }
                 } catch (e: IOException) {
                     lastError = e
-                    // 保留 .part 断点，换下一条线路接着传
+                    // 关键：按磁盘上真实字节数更新断点，下次从已下到的位置继续，不再从头重来
+                    resumedFrom = if (part.exists()) part.length() else 0L
                 }
             }
             throw ApiException(
-                "下载失败（所有线路均失败），已保留进度，稍后重试会接着传" +
+                "下载失败（所有尝试均失败），稍后重试" +
                     (lastError?.message?.let { "：$it" } ?: ""),
             )
         }
