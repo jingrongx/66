@@ -258,13 +258,21 @@ class KidQuizEngine(
     private val explain: suspend (question: KidQuestion) -> String = { q ->
         "正确答案是${q.answer}。${q.hint}"
     },
+    /** 答错后的升级引导（第 2 次错起）：只引导思考，绝不许说出答案；返回 null 走本地提示 */
+    private val guide: suspend (question: KidQuestion, tries: Int) -> String? = { _, _ -> null },
 ) {
     companion object {
-        /** 说出这些就是放弃作答、请老师讲解；「答案是5」不算求助 */
+        /** 说出这些是明确放弃、请老师解答（不得分，AI 会公布答案）；「答案是5」不算 */
         private val HELP_PHRASES = listOf(
             "我不知道", "不知道", "我不会", "不会做", "答不出来", "想不出来", "实在想不出",
             "告诉我答案", "你告诉我", "你说答案", "答案是什么", "求助", "帮帮我", "跳过",
-            "不懂", "没头绪", "想不起来", "老师你回答",
+            "没头绪", "想不起来", "老师你回答",
+        )
+
+        /** 「看不懂题目」不是放弃，是没听懂题：重念一遍并引导，不算答错、绝不公布答案 */
+        private val QUESTION_HELP_PHRASES = listOf(
+            "看不懂", "没看懂", "没听懂", "听不懂", "不明白", "什么意思", "题目是什么",
+            "再念一遍", "再说一遍", "再说一次", "再读一遍", "没听清", "没看清",
         )
     }
 
@@ -272,6 +280,12 @@ class KidQuizEngine(
     fun isHelpRequest(text: String): Boolean {
         val s = text.trim()
         return s.isNotBlank() && HELP_PHRASES.any { s.contains(it) }
+    }
+
+    /** 「看不懂题目 / 再念一遍」识别：走重念引导，不消耗答题机会 */
+    fun isQuestionHelp(text: String): Boolean {
+        val s = text.trim()
+        return s.isNotBlank() && QUESTION_HELP_PHRASES.any { s.contains(it) }
     }
 
     private var rounds = 0
@@ -304,10 +318,16 @@ class KidQuizEngine(
     fun current(): KidQuizUi? = question?.let { snapshot() }
 
     /**
-     * 孩子作答。答错保持锁聊并给提示；连错 3 次公布答案，仍要孩子说出来才算过。
+     * 孩子作答。答错保持锁聊并给引导提示（不说答案）；
+     * 说「看不懂题目」则重念一遍题并引导；只有明确求助才由老师公布答案（不得分）。
      */
     suspend fun submit(text: String): KidAnswerResult {
         val q = question ?: return KidAnswerResult(snapshotSafe(), false, "现在没有题目，我们继续聊天吧。")
+        // 「看不懂 / 没听懂 / 再念一遍」：重念题目并给引导，不算答错、不公布答案、不加 tries
+        if (isQuestionHelp(text)) {
+            val spoken = "没关系，老师再说一遍。${q.spoken} ${q.hint}。"
+            return KidAnswerResult(snapshot(feedback = q.hint), false, spoken)
+        }
         val correct = runCatching { judge(q, text) }.getOrDefault(KidQuizJudge.isCorrect(q, text))
         if (correct) {
             starCount++
@@ -322,14 +342,16 @@ class KidQuizEngine(
             )
         }
 
+        // 答错：永远只引导、不公布答案。第 2 次错起交给 AI 升级引导（更具体但仍不漏答案）
         tries++
-        val spoken = if (tries >= 3) {
-            "正确答案是${q.answer}。跟我说一遍：${q.answer}。"
+        val guided = if (tries >= 2) runCatching { guide(q, tries) }.getOrNull() else null
+        val spoken = if (guided != null) {
+            " $guided 说第一个或者第二个。"
         } else {
             "${q.hint}。再想想，${q.spoken}"
         }
         return KidAnswerResult(
-            snapshot(feedback = if (tries >= 3) "正确答案是：${q.answer}，跟我说一遍" else q.hint),
+            snapshot(feedback = guided ?: q.hint),
             false,
             spoken,
         )

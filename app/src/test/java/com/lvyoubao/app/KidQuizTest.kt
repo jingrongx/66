@@ -127,14 +127,24 @@ class KidQuizTest {
         assertTrue(engine.awaiting)
         assertTrue(wrong.ui.tries == 1)
 
-        val stillWrong = engine.submit("不知道")
+        // 连错也只引导、不公布答案（答案只有明确求助才给，且不得分）
+        val stillWrong = engine.submit(wrongOption(question))
         assertFalse(stillWrong.correct)
         assertTrue(engine.awaiting)
+        assertFalse(stillWrong.spoken.contains("正确答案是"))
 
-        val revealed = engine.submit("不会")
-        assertFalse(revealed.correct)
-        assertTrue(revealed.spoken.contains("正确答案是"))
+        val thirdWrong = engine.submit(wrongOption(question))
+        assertFalse(thirdWrong.correct)
         assertTrue(engine.awaiting)
+        assertFalse(thirdWrong.spoken.contains("正确答案是"))
+
+        // 「看不懂题目」= 重念引导：不算答错（tries 不变）、不公布答案、题目继续
+        val confused = engine.submit("我看不懂题目")
+        assertFalse(confused.correct)
+        assertTrue(engine.awaiting)
+        assertFalse(confused.spoken.contains("正确答案是"))
+        assertTrue(confused.spoken.contains(question.prompt))
+        assertTrue(confused.ui.tries == thirdWrong.ui.tries)
 
         val right = engine.submit(correctOption(question))
         assertTrue(right.correct)
@@ -224,6 +234,36 @@ class KidQuizTest {
         assertTrue(engine.isHelpRequest("跳过这题"))
         assertFalse(engine.isHelpRequest("答案是5"))
         assertFalse(engine.isHelpRequest("第一个"))
+        // 「看不懂题目」是没听懂题，不是放弃求助
+        assertFalse(engine.isHelpRequest("我看不懂题目"))
+        assertTrue(engine.isQuestionHelp("我看不懂题目"))
+        assertTrue(engine.isQuestionHelp("什么意思呀"))
+        assertTrue(engine.isQuestionHelp("再说一遍"))
+        assertFalse(engine.isQuestionHelp("第一个"))
+    }
+
+    @Test
+    fun wrongAnswer_escalatesToGuideBrain_neverRevealsAnswer() = runBlocking {
+        val guided = mutableListOf<String>()
+        val engine = KidQuizEngine(
+            every = 1,
+            guide = { q, tries ->
+                guided.add("第${tries}次引导：${q.hint}")
+                "彩虹糖引导：${q.hint}"
+            },
+        )
+        engine.onChatTurn()
+        val question = engine.currentQuestion!!
+        val first = engine.submit(wrongOption(question))
+        // 第 1 次答错用本地提示，第 2 次起走引导大脑
+        assertFalse(first.spoken.contains("彩虹糖"))
+        val second = engine.submit(wrongOption(question))
+        assertTrue(second.spoken.contains("彩虹糖"))
+        assertTrue(guided.size == 1)
+        // 引导里不许出现答案文字
+        val leaked = KidQuizTutor.guideHintLeaked("答案是${question.answer}哦", question)
+        assertTrue(leaked)
+        assertFalse(KidQuizTutor.guideHintLeaked("回忆一下课堂上学过的内容", question))
     }
 
     @Test

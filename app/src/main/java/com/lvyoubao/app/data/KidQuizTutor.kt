@@ -38,6 +38,9 @@ object KidQuizTutor {
         explain = { q ->
             explainAnswer(settings, q) ?: "正确答案是${q.answer}。${q.hint}"
         },
+        guide = { q, tries ->
+            guideHint(settings, q, tries)
+        },
     )
 
     /** 出题：返回 null 表示这条 AI 没成（调用方降级到本地题库） */
@@ -114,6 +117,36 @@ object KidQuizTutor {
         } ?: return null
         return reply.trim().trim('`').takeIf { it.isNotBlank() }?.take(160)
     }
+
+    /**
+     * 答错后的升级引导：AI 只给思考方向的提示，绝对不许说出答案。
+     * 返回 null 表示这条没成（模型不可用 / 泄漏了答案），调用方退回本地提示。
+     */
+    suspend fun guideHint(settings: AiSettings, question: KidQuestion, tries: Int): String? {
+        if (settings.apiKey.isBlank()) return null
+        val stage = KidQuizCatalog.stage(settings.kidAgeStage)
+        val system = "你是${stage.label}的老师。孩子答错了题，你给一句引导提示帮他自己想出来。只输出 1~2 句口语化提示，不要 JSON、不要代码块、不要 markdown。"
+        val user = buildString {
+            appendLine("题目：${question.prompt}")
+            appendLine("选项1：${question.options[0]}；选项2：${question.options[1]}")
+            appendLine("已有的提示方向：${question.hint}（可以在它基础上更具体一点）")
+            appendLine("孩子已经答错 $tries 次，有点泄气，语气要鼓励。")
+            appendLine("硬性要求：绝对不能说出正确答案是哪个选项，不能把答案文字复述出来，也不能说「答案是XX」；只能引导他自己想。")
+        }
+        val reply = withTimeoutOrNull(EXPLAIN_TIMEOUT_MS) {
+            AiClient(settings).chatPlain(
+                listOf(OutMessage("system", system), OutMessage("user", user)),
+                thinking = false,
+            ).getOrNull()
+        } ?: return null
+        val text = reply.trim().trim('`').takeIf { it.isNotBlank() } ?: return null
+        // 兜底：模型不听话把答案说漏了，就整条丢弃退回本地提示
+        return if (guideHintLeaked(text, question)) null else text.take(120)
+    }
+
+    /** 引导提示是否泄漏了答案（说了答案文字或「答案是XX」句式）；纯函数，单独可测 */
+    internal fun guideHintLeaked(hint: String, question: KidQuestion): Boolean =
+        hint.contains(question.answer) || hint.contains(Regex("答案是|答案就是|选第[一二12]个"))
 
     /** 把模型回复里第一段 {...} 抠出来；容忍 ```json 代码块和前后废话 */
     internal fun extractJsonObject(reply: String?): String? {

@@ -26,9 +26,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * 全应用统一的「豆包端到端全双工通话」控制器（普通 / 大字 / 灵动三模式共用）。
@@ -312,6 +314,16 @@ class DuplexCallController(
     /** 一轮正常聊天完成后调用：到点插题（大模型出题），用豆包音色念题，卡片上屏 */
     private suspend fun maybeStartKidQuiz() {
         val engine = kidQuizEngine ?: return
+        // TurnDone 只代表服务端这一轮生成完了，音频经常还在播。
+        // 卡片和念题必须严格等上一段回答真正播完（状态回到 LISTENING）才出现，否则会抢话。
+        if (client.state.value != DoubaoDuplexClient.State.LISTENING) {
+            val listening = withTimeoutOrNull(15_000L) {
+                client.state.first { it == DoubaoDuplexClient.State.LISTENING }
+            }
+            // 播报迟迟没结束（挂断中/链路异常）：放弃这次出题，别在错误时机插话
+            if (listening == null) return
+        }
+        if (kidQuizEngine !== engine) return
         val card = engine.onChatTurn() ?: return
         kidDismissJob?.cancel()
         derivedKidQuiz.value = card
