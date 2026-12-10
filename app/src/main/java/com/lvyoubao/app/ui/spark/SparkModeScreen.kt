@@ -140,6 +140,7 @@ fun SparkModeScreen(
     val isStreaming by vm.isStreaming.collectAsState()
     val classicMessages by vm.classicCallMessages.collectAsState()
     val classicStream by vm.classicCallStream.collectAsState()
+    val classicKidQuiz by vm.kidQuiz.collectAsState()
     val ttsState by TtsPlayer.state.collectAsState()
     var showClassicCall by remember { mutableStateOf(false) }
 
@@ -853,6 +854,9 @@ fun SparkModeScreen(
                 },
                 showPhotoActions = false,
                 defaultSpeakerphone = settings.callSpeakerphone,
+                kidQuiz = classicKidQuiz,
+                onKidAnswer = { vm.answerKidQuiz(it) },
+                onCallActiveChange = { vm.setClassicCallActive(it) },
             )
         }
 

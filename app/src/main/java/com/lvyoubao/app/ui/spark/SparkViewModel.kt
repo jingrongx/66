@@ -17,6 +17,10 @@ import com.lvyoubao.app.data.CalendarContext
 import com.lvyoubao.app.data.CallTimer
 import com.lvyoubao.app.data.HanziCardData
 import com.lvyoubao.app.data.HotwordCorrector
+import com.lvyoubao.app.data.KidAnswerResult
+import com.lvyoubao.app.data.KidQuizEngine
+import com.lvyoubao.app.data.KidQuizTutor
+import com.lvyoubao.app.data.KidQuizUi
 import com.lvyoubao.app.data.LocalCommandRouter
 import com.lvyoubao.app.data.LocationContext
 import com.lvyoubao.app.data.LogStore
@@ -178,6 +182,14 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
     @Volatile private var sparkActive = false
     @Volatile private var classicCallActive = false
     @Volatile private var wakeHitAt = 0L
+
+    // 灵动模式的经典串行通话同样支持「儿童边聊边学」：与 ChatViewModel 共用一套
+    // 大模型出题/判题大脑，只是这里的会话、TTS 和状态都归 SparkViewModel 管。
+    private var kidQuizEngine: KidQuizEngine? = null
+    private val _kidQuiz = MutableStateFlow<KidQuizUi?>(null)
+    val kidQuiz: StateFlow<KidQuizUi?> = _kidQuiz.asStateFlow()
+    private var kidDismissJob: Job? = null
+    @Volatile private var kidJudging = false
     private var duplexReplySink: ((String) -> Unit)? = null
 
     // 主动提醒（电量低/充满）
@@ -258,8 +270,72 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
             WakeHub.stopStandby()
             WakeHub.cancelOneShot()
         } else {
+            kidDismissJob?.cancel()
+            kidQuizEngine = null
+            _kidQuiz.value = null
             syncWakeEngine()
         }
+    }
+
+    private fun ensureKidQuiz(settings: AiSettings) {
+        if (!classicCallActive || !settings.kidLearningEnabled) {
+            kidQuizEngine = null
+            _kidQuiz.value = null
+            return
+        }
+        if (kidQuizEngine == null) {
+            kidQuizEngine = KidQuizTutor.engine(settings, settings.kidQuizEvery)
+        }
+    }
+
+    /** 点选题卡上的选项：与语音作答走同一套大模型判题，答错不解锁 */
+    fun answerKidQuiz(text: String) {
+        val engine = kidQuizEngine ?: return
+        if (!engine.awaiting || kidJudging) return
+        viewModelScope.launch { submitKidQuiz(appContext, text, engine) }
+    }
+
+    /** 答题期间吞掉这句话并返回 true；调用方必须立即停止后续纠错/问答流程 */
+    private suspend fun consumeKidAnswer(text: String): Boolean {
+        if (!classicCallActive) return false
+        ensureKidQuiz(settings.value)
+        val quiz = kidQuizEngine ?: return false
+        if (!quiz.awaiting) return false
+        submitKidQuiz(appContext, text, quiz)
+        return true
+    }
+
+    private suspend fun submitKidQuiz(context: Context, text: String, engine: KidQuizEngine) {
+        if (kidJudging) return
+        kidJudging = true
+        engine.current()?.copy(thinking = true, feedback = "老师想想…")?.let { _kidQuiz.value = it }
+        val result: KidAnswerResult = engine.submit(text)
+        kidJudging = false
+        _kidQuiz.value = result.ui
+        kidDismissJob?.cancel()
+        if (result.dismissAfterMs > 0) {
+            kidDismissJob = viewModelScope.launch {
+                delay(result.dismissAfterMs)
+                if (_kidQuiz.value === result.ui) _kidQuiz.value = null
+            }
+        }
+        TtsPlayer.speak(context, result.spoken)
+        LogStore.log(
+            "kid-quiz",
+            "灵动经典通话作答：${text.take(30)} → ${if (result.correct) "答对" else "答错"}，星星 ${engine.stars}",
+        )
+    }
+
+    /** 一轮正常聊天回答播完后调用：到点出题（大模型出题）并念题 */
+    private suspend fun maybeStartKidQuiz(context: Context, settings: AiSettings) {
+        ensureKidQuiz(settings)
+        val engine = kidQuizEngine ?: return
+        val card = engine.onChatTurn() ?: return
+        kidDismissJob?.cancel()
+        _kidQuiz.value = card
+        val spoken = engine.currentQuestion?.spoken.orEmpty()
+        TtsPlayer.speak(context, spoken)
+        LogStore.log("kid-quiz", "灵动经典通话出题：${card.category} · ${card.prompt}")
     }
 
     fun stopAlarm() = CallTimer.stopAlarm()
@@ -415,6 +491,8 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
         callTurnJob = viewModelScope.launch {
             // 安全网：播报还在放（正常已在会话层停过）就再停一次，幂等
             stopAnswering()
+            // 儿童闯关必须先于纠错：ASR 稿「第一个」被 VoicePolish 改写就判不准了
+            if (consumeKidAnswer(text.trim())) return@launch
             val draft = HotwordCorrector.correct(text.trim())
             val cur = settings.value
             val canPolish = draft.length >= 4 && cur.apiKey.isNotBlank()
@@ -529,6 +607,8 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
 
     /** 统一问答与本地指令入口 */
     suspend fun answerVoiceQuestion(clean: String, photos: List<PendingPhoto> = emptyList()) {
+        // 儿童闯关：答题期间这句话只当答案，绝不发给模型（答不对就不能聊）
+        if (consumeKidAnswer(clean)) return
         if (LocalCommandRouter.matchByeFast(clean) || RobotIntent.matchEndFast(clean)) {
             TtsPlayer.stop()
             WakeHub.cancelOneShot()
@@ -759,6 +839,8 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
                         if (_eyeState.value == SparkEyeState.SPEAKING && TtsPlayer.state.value is TtsPlayer.State.Idle) {
                             finishSpeaking()
                         }
+                        // 等整句回答播完再念题，避免出题播报掐掉半截回答
+                        maybeStartKidQuiz(appContext, curSettings)
                     }
                 }
                 liveTts = session
