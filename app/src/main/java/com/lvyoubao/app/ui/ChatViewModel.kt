@@ -18,6 +18,7 @@ import com.lvyoubao.app.data.HotwordCorrector
 import com.lvyoubao.app.data.KidAnswerResult
 import com.lvyoubao.app.data.KidQuizEngine
 import com.lvyoubao.app.data.KidQuizUi
+import com.lvyoubao.app.data.KidQuizTutor
 import com.lvyoubao.app.data.LocalCommandRouter
 import com.lvyoubao.app.data.LocationContext
 import com.lvyoubao.app.data.LogStore
@@ -218,18 +219,28 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
             _kidQuiz.value = null
             return
         }
-        if (kidQuizEngine == null) kidQuizEngine = KidQuizEngine(settings.kidQuizEvery)
+        if (kidQuizEngine == null) {
+            kidQuizEngine = KidQuizTutor.engine(settings, settings.kidQuizEvery)
+        }
     }
 
-    /** 点选题卡上的选项：与语音作答走同一套本地判题，答错不解锁 */
+    /** 点选题卡上的选项：与语音作答走同一套（大模型）判题，答错不解锁 */
     fun answerKidQuiz(context: Context, text: String) {
         val engine = kidQuizEngine ?: return
-        if (!engine.awaiting) return
-        submitKidQuiz(context, text, engine)
+        if (!engine.awaiting || kidJudging) return
+        viewModelScope.launch { submitKidQuiz(context, text, engine) }
     }
 
-    private fun submitKidQuiz(context: Context, text: String, engine: KidQuizEngine) {
+    /** 大模型判题中：挡住重复提交 */
+    private var kidJudging = false
+
+    private suspend fun submitKidQuiz(context: Context, text: String, engine: KidQuizEngine) {
+        if (kidJudging) return
+        kidJudging = true
+        engine.current()?.copy(thinking = true, feedback = "老师想想…")?.let { _kidQuiz.value = it }
         val result: KidAnswerResult = engine.submit(text)
+        kidJudging = false
+        _kidQuiz.value = result.ui
         _kidQuiz.value = result.ui
         kidDismissJob?.cancel()
         if (result.dismissAfterMs > 0) {
@@ -245,8 +256,8 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
         )
     }
 
-    /** 一轮正常聊天回答播完后调用：到点出题并念题 */
-    private fun maybeStartKidQuiz(context: Context, settings: AiSettings) {
+    /** 一轮正常聊天回答播完后调用：到点出题（大模型出题）并念题 */
+    private suspend fun maybeStartKidQuiz(context: Context, settings: AiSettings) {
         ensureKidQuiz(settings)
         val engine = kidQuizEngine ?: return
         val card = engine.onChatTurn() ?: return
@@ -1089,7 +1100,7 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                     // 别再整段朗读一遍（两套都放就是「话说两遍」）
                     val live = takeLiveTts()
                     // 儿童出题等整段回答播完再念，避免 TtsPlayer.speak 掐掉半截回答
-                    live?.onFinished = { maybeStartKidQuiz(context, settingsValue) }
+                    live?.onFinished = { viewModelScope.launch { maybeStartKidQuiz(context, settingsValue) } }
                     live?.finish()
                     if (live == null) {
                         _speech.value = Speech.NONE

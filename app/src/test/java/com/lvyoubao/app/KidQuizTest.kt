@@ -1,9 +1,15 @@
 package com.lvyoubao.app
 
+import com.lvyoubao.app.data.KidQuestion
 import com.lvyoubao.app.data.KidQuizBank
 import com.lvyoubao.app.data.KidQuizEngine
 import com.lvyoubao.app.data.KidQuizJudge
+import com.lvyoubao.app.data.KidQuizTutor
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -76,7 +82,7 @@ class KidQuizTest {
     }
 
     @Test
-    fun engine_correctCard_isDoneAndDismissible() {
+    fun engine_correctCard_isDoneAndDismissible() = runBlocking {
         val engine = KidQuizEngine(every = 1)
         val card = engine.onChatTurn()!!
         assertTrue(card.category.isNotBlank())
@@ -106,7 +112,7 @@ class KidQuizTest {
     }
 
     @Test
-    fun engine_triggersAfterN_turnsAndLocksUntilCorrect() {
+    fun engine_triggersAfterN_turnsAndLocksUntilCorrect() = runBlocking {
         val engine = KidQuizEngine(every = 2)
         assertFalse(engine.awaiting)
         assertTrue(engine.onChatTurn() == null)
@@ -136,7 +142,7 @@ class KidQuizTest {
     }
 
     @Test
-    fun engine_doesNotRetriggerWhileLocked() {
+    fun engine_doesNotRetriggerWhileLocked() = runBlocking {
         val engine = KidQuizEngine(every = 1)
         engine.onChatTurn()
         assertTrue(engine.awaiting)
@@ -147,5 +153,78 @@ class KidQuizTest {
     fun bank_randomizesOptionOrder() {
         val seen = (0 until 20).map { KidQuizBank.random().answerIndex }.toSet()
         assertTrue("选项顺序应随机，避免总选第一个", seen.size == 2)
+    }
+
+    // ---------- 大模型大脑：解析纯函数 + 注入状态机 ----------
+
+    @Test
+    fun tutor_parsesQuestionJson_andFallsBackOnGarbage() {
+        val q = KidQuizTutor.parseQuestion(
+            "好的：{\"category\":\"数学\",\"prompt\":\"3加4等于几？\",\"options\":[\"7\",\"6\"],\"answer\":\"7\",\"hint\":\"数一数\"}"
+        )
+        assertNotNull(q)
+        assertEquals("3加4等于几？", q!!.prompt)
+        assertEquals(0, q.answerIndex)
+
+        // answer 填序号也认
+        val byIndex = KidQuizTutor.parseQuestion(
+            "{\"category\":\"语文\",\"prompt\":\"选择\",\"option1\":\"小\",\"option2\":\"大\",\"answer\":\"2\"}"
+        )
+        assertEquals(1, byIndex!!.answerIndex)
+        assertEquals("大", byIndex.answer)
+
+        // ```json 代码块 + 答案不在选项里 → 判失败交给降级
+        assertNull(KidQuizTutor.parseQuestion("```json\n{\"prompt\":\"x\",\"options\":[\"a\",\"b\"],\"answer\":\"c\"}\n```"))
+        assertNull(KidQuizTutor.parseQuestion("模型抽风了，没输出 JSON"))
+    }
+
+    @Test
+    fun tutor_parsesVerdictVariants() {
+        assertTrue(KidQuizTutor.parseVerdict("{\"correct\": true}")!!)
+        assertFalse(KidQuizTutor.parseVerdict("```json{\"correct\":false}```")!!)
+        assertTrue(KidQuizTutor.parseVerdict("对")!!)
+        assertFalse(KidQuizTutor.parseVerdict("错误。")!!)
+        assertNull(KidQuizTutor.parseVerdict("我不确定"))
+    }
+
+    @Test
+    fun engine_usesInjectedBrain_forQuestionAndJudge() = runBlocking {
+        val custom = KidQuestion("数学", "1+1=?", listOf("二", "三"), 0, "数一数")
+        var generated = 0
+        var judged = 0
+        val engine = KidQuizEngine(
+            every = 1,
+            newQuestion = { generated++; custom },
+            judge = { _, spoken -> judged++; spoken.contains("对") },
+        )
+        val card = engine.onChatTurn()!!
+        assertEquals("1+1=?", card.prompt)
+        assertEquals(1, generated)
+
+        val fail = engine.submit("错")
+        assertFalse(fail.correct)
+        assertEquals(1, judged)
+        // 大模型判错时保持锁聊并给提示
+        assertTrue(engine.awaiting)
+        assertTrue(fail.spoken.contains("数一数"))
+
+        val pass = engine.submit("对，是二")
+        assertTrue(pass.correct)
+        assertEquals(2, judged)
+        assertFalse(engine.awaiting)
+    }
+
+    @Test
+    fun engine_fallsBackToLocal_whenBrainThrows() = runBlocking {
+        val engine = KidQuizEngine(
+            every = 1,
+            newQuestion = { throw IllegalStateException("AI 挂了") },
+            judge = { _, _ -> throw IllegalStateException("AI 挂了") },
+        )
+        val card = engine.onChatTurn()
+        assertNotNull(card)
+        val question = engine.currentQuestion!!
+        // 判题器抛异常时退回本地规则，仍可用「第一个/第二个」作答
+        assertTrue(engine.submit(correctOption(question)).correct)
     }
 }

@@ -108,6 +108,8 @@ private fun KidQuizCard(quiz: KidQuizUi, onAnswer: (String) -> Unit) {
         val compact = maxHeight < 420.dp
         val pad = if (landscape) 10.dp else if (compact) 12.dp else 16.dp
         val onContainer = MaterialTheme.colorScheme.onPrimaryContainer
+        // 大模型判题期间：题目保留，只把提示换成「老师想想…」，按钮禁用防重复提交
+        val visibleFeedback = if (quiz.thinking) "老师想想…" else quiz.feedback
 
         Surface(
             modifier = Modifier.fillMaxWidth(),
@@ -176,13 +178,14 @@ private fun KidQuizCard(quiz: KidQuizUi, onAnswer: (String) -> Unit) {
                             maxLines = 3,
                             color = onContainer,
                         )
-                        quiz.feedback?.let {
+                        visibleFeedback?.let {
                             Text(
                                 it,
                                 fontSize = 12.sp,
                                 lineHeight = 15.sp,
                                 maxLines = 2,
-                                color = if (quiz.correct) MaterialTheme.colorScheme.primary
+                                color = if (quiz.thinking) onContainer.copy(alpha = 0.85f)
+                                else if (quiz.correct) MaterialTheme.colorScheme.primary
                                 else MaterialTheme.colorScheme.error,
                             )
                         }
@@ -190,7 +193,8 @@ private fun KidQuizCard(quiz: KidQuizUi, onAnswer: (String) -> Unit) {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         quiz.options.forEachIndexed { idx, option ->
                             Button(
-                                onClick = { onAnswer(option) },
+                                onClick = { if (!quiz.thinking) onAnswer(option) },
+                                enabled = !quiz.thinking,
                                 modifier = Modifier.height(42.dp).widthIn(min = 104.dp),
                                 shape = RoundedCornerShape(12.dp),
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
@@ -261,7 +265,8 @@ private fun KidQuizCard(quiz: KidQuizUi, onAnswer: (String) -> Unit) {
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         quiz.options.forEachIndexed { idx, option ->
                             Button(
-                                onClick = { onAnswer(option) },
+                                onClick = { if (!quiz.thinking) onAnswer(option) },
+                                enabled = !quiz.thinking,
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(if (compact) 48.dp else 66.dp),
@@ -276,11 +281,12 @@ private fun KidQuizCard(quiz: KidQuizUi, onAnswer: (String) -> Unit) {
                             }
                         }
                     }
-                    quiz.feedback?.let {
+                    visibleFeedback?.let {
                         Text(
                             it,
                             fontSize = if (compact) 14.sp else 16.sp,
-                            color = if (quiz.correct) MaterialTheme.colorScheme.primary
+                            color = if (quiz.thinking) onContainer.copy(alpha = 0.85f)
+                            else if (quiz.correct) MaterialTheme.colorScheme.primary
                             else MaterialTheme.colorScheme.error,
                         )
                     }

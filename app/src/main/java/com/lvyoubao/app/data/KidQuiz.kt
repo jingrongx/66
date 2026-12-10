@@ -35,6 +35,8 @@ data class KidQuizUi(
     val tries: Int = 0,
     /** 答对后的完成态：UI 显示祝贺卡片，[KidAnswerResult.dismissAfterMs] 后自动消失 */
     val done: Boolean = false,
+    /** 大模型判题中：UI 显示「老师想想…」，禁用按钮防重复提交 */
+    val thinking: Boolean = false,
 )
 
 /** 一次作答的结果 */
@@ -220,8 +222,16 @@ object KidQuizJudge {
 
 /**
  * 闯关状态机。每 [every] 轮正常聊天插一题；答题期间 [awaiting]=true，调用方必须拦住聊天。
+ *
+ * 出题 / 判题是可注入的「大脑」：默认本地题库 + 规则判题；通话层注入大模型版本，
+ * 状态机本身（轮次、星星、锁聊、连错公布答案）与大脑无关，换大脑不影响规则。
  */
-class KidQuizEngine(private val every: Int = 3) {
+class KidQuizEngine(
+    private val every: Int = 3,
+    private val newQuestion: suspend (avoidPrompt: String?) -> KidQuestion = { KidQuizBank.random(it) },
+    private val judge: suspend (question: KidQuestion, spoken: String) -> Boolean =
+        { q, s -> KidQuizJudge.isCorrect(q, s) },
+) {
 
     private var rounds = 0
     private var question: KidQuestion? = null
@@ -237,13 +247,13 @@ class KidQuizEngine(private val every: Int = 3) {
     internal val currentQuestion: KidQuestion? get() = question
 
     /** 一轮正常聊天结束后调用：到点出题并返回卡片，否则 null */
-    fun onChatTurn(): KidQuizUi? {
+    suspend fun onChatTurn(): KidQuizUi? {
         if (awaiting) return null
         rounds++
         if (rounds < every.coerceAtLeast(1)) return null
         rounds = 0
         tries = 0
-        val q = KidQuizBank.random(lastPrompt)
+        val q = runCatching { newQuestion(lastPrompt) }.getOrNull() ?: KidQuizBank.random(lastPrompt)
         lastPrompt = q.prompt
         question = q
         lastQuestion = q
@@ -255,9 +265,9 @@ class KidQuizEngine(private val every: Int = 3) {
     /**
      * 孩子作答。答错保持锁聊并给提示；连错 3 次公布答案，仍要孩子说出来才算过。
      */
-    fun submit(text: String): KidAnswerResult {
+    suspend fun submit(text: String): KidAnswerResult {
         val q = question ?: return KidAnswerResult(snapshotSafe(), false, "现在没有题目，我们继续聊天吧。")
-        val correct = KidQuizJudge.isCorrect(q, text)
+        val correct = runCatching { judge(q, text) }.getOrDefault(KidQuizJudge.isCorrect(q, text))
         if (correct) {
             starCount++
             question = null
@@ -297,6 +307,7 @@ class KidQuizEngine(private val every: Int = 3) {
         feedback: String? = null,
         correct: Boolean = false,
         done: Boolean = false,
+        thinking: Boolean = false,
     ): KidQuizUi {
         val q = question ?: lastQuestion ?: KidQuizBank.random()
         return KidQuizUi(
@@ -308,6 +319,7 @@ class KidQuizEngine(private val every: Int = 3) {
             correct = correct,
             tries = tries,
             done = done,
+            thinking = thinking,
         )
     }
 

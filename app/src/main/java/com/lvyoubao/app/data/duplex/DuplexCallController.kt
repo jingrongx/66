@@ -10,6 +10,7 @@ import com.lvyoubao.app.data.OutMessage
 import com.lvyoubao.app.data.KidAnswerResult
 import com.lvyoubao.app.data.KidQuizEngine
 import com.lvyoubao.app.data.KidQuizUi
+import com.lvyoubao.app.data.KidQuizTutor
 import com.lvyoubao.app.data.kidSpeechDurationMs
 import com.lvyoubao.app.ui.ChatViewModel
 import com.lvyoubao.app.ui.common.NetKeep
@@ -155,7 +156,9 @@ class DuplexCallController(
     ) {
         currentSettings = settings
         autoCollapseEnabled = autoCollapse
-        kidQuizEngine = if (settings.kidLearningEnabled) KidQuizEngine(settings.kidQuizEvery) else null
+        kidQuizEngine = if (settings.kidLearningEnabled) {
+            KidQuizTutor.engine(settings, settings.kidQuizEvery)
+        } else null
         derivedKidQuiz.value = null
         WakeHub.stopStandby()
         WakeHub.cancelOneShot()
@@ -254,14 +257,25 @@ class DuplexCallController(
     /** 界面上点选答案按钮（适配不便说话的场景），与语音作答同一套判题 */
     fun answerKidQuiz(option: String) {
         val engine = kidQuizEngine ?: return
-        if (!engine.awaiting) return
+        if (!engine.awaiting || kidJudging) return
         kidDismissJob?.cancel()
         client.cancelResponse()
-        onKidAnswerInternal(option, engine)
+        scope.launch { onKidAnswerInternal(option, engine) }
     }
 
-    private fun onKidAnswerInternal(text: String, engine: KidQuizEngine) {
+    /** 大模型判题中：挡住重复提交（语音/点按都不再收），避免一次回答被裁两遍 */
+    private var kidJudging = false
+
+    private suspend fun onKidAnswerInternal(text: String, engine: KidQuizEngine) {
+        if (kidJudging) return
+        kidJudging = true
+        // 先上思考态卡片，按钮禁用；判题 1~3 秒里孩子不会以为卡住了
+        engine.current()?.copy(thinking = true, feedback = "老师想想…")?.let {
+            derivedKidQuiz.value = it
+            _ui.update { st -> st.copy(kidQuiz = it) }
+        }
         val result: KidAnswerResult = engine.submit(text)
+        kidJudging = false
         derivedKidQuiz.value = result.ui
         _ui.update { it.copy(kidQuiz = result.ui) }
         kidDismissJob?.cancel()
@@ -285,8 +299,8 @@ class DuplexCallController(
         )
     }
 
-    /** 一轮正常聊天完成后调用：到点插题，用豆包音色念题，卡片上屏 */
-    private fun maybeStartKidQuiz() {
+    /** 一轮正常聊天完成后调用：到点插题（大模型出题），用豆包音色念题，卡片上屏 */
+    private suspend fun maybeStartKidQuiz() {
         val engine = kidQuizEngine ?: return
         val card = engine.onChatTurn() ?: return
         kidDismissJob?.cancel()
@@ -309,6 +323,7 @@ class DuplexCallController(
         NetKeep.release("doubao-call")
         ScreenAwake.unpin("豆包通话")
         kidDismissJob?.cancel()
+        kidJudging = false
         kidQuizEngine = null
         derivedKidQuiz.value = null
         kidLastSpoken = ""
@@ -374,7 +389,7 @@ class DuplexCallController(
         }
     }
 
-    internal fun handleEvent(ev: DoubaoDuplexClient.Event) {
+    internal suspend fun handleEvent(ev: DoubaoDuplexClient.Event) {
         when (ev) {
             is DoubaoDuplexClient.Event.AsrStarted -> {
                 tracker.onAsrStarted()
@@ -390,6 +405,13 @@ class DuplexCallController(
                 // 儿童闯关必须先于回声抑制：否则念题的尾音会被判成自述回声，孩子的回答整句被吞掉。
                 val quizEngine = kidQuizEngine
                 if (ev.isFinal && ev.text.isNotBlank() && quizEngine != null && quizEngine.awaiting) {
+                    // 大模型判题期间又说了话：吞掉，不等这次回答裁决完就塞进第二句
+                    if (kidJudging) {
+                        client.cancelResponse()
+                        tracker.onAsrFailed()
+                        syncTurns()
+                        return
+                    }
                     // 念题/念反馈窗口内：豆包自己的声音被麦克风收回来，既不算作答，
                     // 也绝不能漏给服务端当聊天（否则答错也能聊下去）。直接吞掉。
                     if (now < kidSpeechMuteUntilMs) {
@@ -498,7 +520,7 @@ class DuplexCallController(
                             val paths = _ui.value.photos.mapNotNull { it.localPath }
                             onCommitTurn(ev.asr, ev.answer, paths)
                             _ui.update { it.copy(photos = emptyList()) }
-                            maybeStartKidQuiz()
+                            scope.launch { maybeStartKidQuiz() }
                         }
                     }
                 }
