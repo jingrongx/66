@@ -17,6 +17,7 @@ import com.lvyoubao.app.data.CalendarContext
 import com.lvyoubao.app.data.HotwordCorrector
 import com.lvyoubao.app.data.LocalCommandRouter
 import com.lvyoubao.app.data.LocationContext
+import com.lvyoubao.app.data.LogStore
 import com.lvyoubao.app.data.OutMessage
 import com.lvyoubao.app.data.RichBlocks
 import com.lvyoubao.app.data.VoicePolish
@@ -192,11 +193,15 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
     private var callTurnJob: Job? = null
 
     /**
-     * 免按通话一句话进来：热词纠错 → 直接发送，AI 智能纠错**异步回填**。
+     * 免按通话一句话进来：热词纠错 → 发送，AI 智能纠错按句长分流。
      *
-     * 纠错是纯加价，串在「用户说完 → AI 开口」的必经路上就是 1~8 秒（慢时吃满超时）。
-     * 通话要的是首字延迟：先拿本地热词稿发出去让模型开口，AI 纠错结果回来再就地改
-     * 用户气泡——音频已经在播了，改气泡不影响听感。
+     * v0.9.105 把纠错整体挪到发送之后异步回填，省了 1~8 秒首字延迟——但真机暴露了代价：
+     * 异步回填**只改气泡文本，模型拿到的还是错字**。「啤酒浸膏」被识别成「啤酒敬高」，
+     * 照着错字回答自然跑偏。这类专有名词恰恰集中在短问句里，答错比慢 1~2 秒糟糕得多。
+     *
+     * 所以按句长分流：
+     * - 短问句（≤ [CALL_SYNC_POLISH_MAX] 字）→ **同步纠错**，纠错稿真正进模型；
+     * - 长句（叙述性的，识别错一两个字不影响主旨）→ 继续异步回填，保首字延迟。
      */
     fun sendCallTurn(context: Context, text: String) {
         callTurnJob?.cancel()
@@ -206,25 +211,27 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
             HotwordCorrector.buildIfNeeded(sessionList.value, quickNotes, memoryFacts)
             val draft = HotwordCorrector.correct(text)
             val settingsValue = repo.settings.firstOrNull() ?: AiSettings()
+            val canPolish = draft.length >= 4 && settingsValue.apiKey.isNotBlank()
+            val recent = if (canPolish) recentDialogue() else ""
+            val facts = if (canPolish) memory.profileFacts().take(8).joinToString("；") else ""
+
+            // 短问句：同步纠错，纠错稿进模型（代价 +1~2 秒，换专有名词不被答错）
+            if (canPolish && draft.length <= CALL_SYNC_POLISH_MAX) {
+                val polished = VoicePolish.correct(settingsValue, draft, recent, facts)
+                val finalText = polished ?: draft
+                LogStore.log("call", "短问句同步纠错：$draft → $finalText")
+                appendVoiceTranscript(finalText, polish = false)
+                send(context)
+                return@launch
+            }
+
             appendVoiceTranscript(draft, polish = false)
             send(context)
-            // 异步纠错：结果回来就地改气泡；期间用户若又问了一句则作废（updateLastUser 按原稿比对）
-            if (draft.length >= 4 && settingsValue.apiKey.isNotBlank()) {
+            // 长句异步纠错：结果回来就地改气泡；期间用户若又问了一句则作废（按原稿比对）
+            if (canPolish) {
                 launch {
-                    val recent = currentSessionId.value
-                        ?.let { sessions.get(it) }
-                        ?.messages
-                        ?.takeLast(6)
-                        ?.joinToString("\n") { m ->
-                            (if (m.role == "user") "用户" else "助手") + "：" + m.text.take(80)
-                        }
-                        .orEmpty()
-                    val polished = VoicePolish.correct(
-                        settingsValue,
-                        draft,
-                        recent,
-                        memory.profileFacts().take(8).joinToString("；"),
-                    ) ?: return@launch
+                    val polished = VoicePolish.correct(settingsValue, draft, recent, facts)
+                        ?: return@launch
                     val sid = currentSessionId.value ?: return@launch
                     sessions.updateLastUser(sid, draft, polished)
                 }
@@ -240,6 +247,16 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
         val settingsValue = repo.settings.firstOrNull() ?: return null
         return VoicePolish.judgeComplete(settingsValue, text)
     }
+
+    /** 最近几轮对话拼成纠错参考（专有名词写法的来源） */
+    private fun recentDialogue(): String = currentSessionId.value
+        ?.let { sessions.get(it) }
+        ?.messages
+        ?.takeLast(6)
+        ?.joinToString("\n") { m ->
+            (if (m.role == "user") "用户" else "助手") + "：" + m.text.take(80)
+        }
+        .orEmpty()
 
     /**
      * 免按通话的「开口即打断」：停播报、取消在途回答。半截答案不落库（用户已经不想要它了），
@@ -1407,6 +1424,16 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
     companion object {
         /** 相册一次最多选几张（发送时的真正上限由各供应商预设 maxImages 把控） */
         const val MAX_PICK_IMAGES = 4
+
+        /**
+         * 免按通话里「短问句」的长度上限：不超过它的转写稿走**同步** AI 纠错。
+         *
+         * 为什么短句要同步：v0.9.105 把纠错整体改成异步回填后，它只改气泡文本、模型拿到的
+         * 还是错字——「啤酒浸膏」识别成「啤酒敬高」照着答就跑偏。专有名词恰恰集中在短问句里
+         * （「X是什么」「X怎么用」），这类答错比慢 1~2 秒糟糕得多。
+         * 长句（叙述性的）错一两个字不影响主旨，继续异步，保首字延迟。
+         */
+        const val CALL_SYNC_POLISH_MAX = 20
 
         /**
          * 历史窗口字符预算：从最新往旧连续装入，超出部分由滚动摘要压缩兜底。

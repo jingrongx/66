@@ -81,6 +81,13 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
 
     private companion object {
         const val EYES_RETURN_AFTER_MS = 4_000L
+
+        /**
+         * 免按通话里「短问句」的长度上限：不超过它的转写稿走**同步** AI 纠错。
+         * 与 [com.lvyoubao.app.ui.ChatViewModel.CALL_SYNC_POLISH_MAX] 保持同值——
+         * 三种模式共用一条通话链路，两处口径漂移就是两种手感。
+         */
+        const val CALL_SYNC_POLISH_MAX = 20
     }
 
     private val repo = app.settingsRepository
@@ -394,21 +401,40 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
     private var callTurnJob: Job? = null
 
     /**
-     * 免按通话一句话进来：热词纠错 → 直接问答，AI 智能纠错**异步回填**。
+     * 免按通话一句话进来：热词纠错 → 问答，AI 智能纠错按句长分流。
      *
-     * 纠错串在首字延迟上就是 1~8 秒，通话里不划算：先拿本地热词稿让模型开口，
-     * AI 纠错结果回来再就地改用户气泡（音频已在播，改气泡不影响听感）。
+     * v0.9.105 把纠错整体挪到发送之后异步回填，省了首字延迟——但真机暴露了代价：
+     * 异步回填**只改气泡文本，模型拿到的还是错字**（「啤酒浸膏」识别成「啤酒敬高」，
+     * 照着错字回答就跑偏）。专有名词恰恰集中在短问句里，答错比慢 1~2 秒糟糕得多。
+     *
+     * 所以：短问句（≤ [CALL_SYNC_POLISH_MAX] 字）**同步纠错**，纠错稿真正进模型；
+     * 长句继续异步回填，保首字延迟。
      */
     fun handleCallTranscript(text: String) {
         callTurnJob?.cancel()
         callTurnJob = viewModelScope.launch {
             // 安全网：播报还在放（正常已在会话层停过）就再停一次，幂等
             stopAnswering()
-            // 与按住说话同源：先本地热词纠错，AI 纠错挪到发送之后异步回填
             val draft = HotwordCorrector.correct(text.trim())
             val cur = settings.value
+            val canPolish = draft.length >= 4 && cur.apiKey.isNotBlank()
+
+            if (canPolish && draft.length <= CALL_SYNC_POLISH_MAX) {
+                val facts = memory.profileFacts().take(8).joinToString("；")
+                val recent = SparkChatStore.historyBudget(4_000)
+                    .takeLast(6)
+                    .joinToString("\n") { m ->
+                        (if (m.role == "user") "用户" else "助手") + "：" + m.text.take(80)
+                    }
+                val polished = com.lvyoubao.app.data.VoicePolish.correct(cur, draft, recent, facts)
+                val finalText = polished ?: draft
+                LogStore.log("call", "短问句同步纠错：$draft → $finalText")
+                answerVoiceQuestion(finalText)
+                return@launch
+            }
+
             answerVoiceQuestion(draft)
-            if (draft.length >= 4 && cur.apiKey.isNotBlank()) {
+            if (canPolish) {
                 launch {
                     val facts = memory.profileFacts().take(8).joinToString("；")
                     val recent = SparkChatStore.historyBudget(4_000)
