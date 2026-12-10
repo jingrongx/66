@@ -100,7 +100,11 @@ data class HandsFreeUi(
  * 横屏小屏（如灵动模式 308×240）改成「左题目 / 右两个选项」的横向排布，别把挂断键顶出屏。
  */
 @Composable
-private fun KidQuizCard(quiz: KidQuizUi, onAnswer: (String) -> Unit) {
+private fun KidQuizCard(
+    quiz: KidQuizUi,
+    onAnswer: (String) -> Unit,
+    onHelp: (() -> Unit)? = null,
+) {
     BoxWithConstraints(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
     ) {
@@ -127,12 +131,13 @@ private fun KidQuizCard(quiz: KidQuizUi, onAnswer: (String) -> Unit) {
                     Icon(
                         Icons.Filled.CheckCircle,
                         contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
+                        tint = if (quiz.helped) onContainer.copy(alpha = 0.6f)
+                        else MaterialTheme.colorScheme.primary,
                         modifier = Modifier.size(if (compact) 26.dp else 34.dp),
                     )
                     Column {
                         Text(
-                            "答对啦！得到一颗星",
+                            if (quiz.helped) "老师已讲解 · 本次不得分" else "答对啦！得到一颗星",
                             fontSize = if (compact) 17.sp else 21.sp,
                             fontWeight = FontWeight.Bold,
                             color = onContainer,
@@ -213,6 +218,16 @@ private fun KidQuizCard(quiz: KidQuizUi, onAnswer: (String) -> Unit) {
                             color = onContainer.copy(alpha = 0.7f),
                             modifier = Modifier.align(Alignment.CenterHorizontally),
                         )
+                        if (onHelp != null) {
+                            Text(
+                                "求助 AI（不得分）",
+                                fontSize = 11.sp,
+                                color = onContainer.copy(alpha = 0.85f),
+                                modifier = Modifier
+                                    .align(Alignment.CenterHorizontally)
+                                    .clickable(enabled = !quiz.thinking) { onHelp() },
+                            )
+                        }
                     }
                 }
             } else {
@@ -291,10 +306,20 @@ private fun KidQuizCard(quiz: KidQuizUi, onAnswer: (String) -> Unit) {
                         )
                     }
                     Text(
-                        "说出「第一个」或「第二个」也可以 · 答对才能继续聊天哦",
+                        if (onHelp != null) "说「第一个 / 第二个」作答 · 说「我不知道」可求助（不得分）"
+                        else "说出「第一个」或「第二个」也可以 · 答对才能继续聊天哦",
                         fontSize = 12.sp,
                         color = onContainer.copy(alpha = 0.75f),
                     )
+                    if (onHelp != null) {
+                        Text(
+                            "点这里让 AI 讲解本题（不得分）",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = onContainer,
+                            modifier = Modifier.clickable(enabled = !quiz.thinking) { onHelp() },
+                        )
+                    }
                 }
             }
         }
@@ -322,6 +347,7 @@ fun DoubaoCallOverlay(
     onToggleSpeakerphone: () -> Unit = {},
     kidQuiz: KidQuizUi? = null,
     onKidAnswer: (String) -> Unit = {},
+    onKidHelp: (() -> Unit)? = null,
 ) {
     val baseMs = remember(startedAtMs) {
         if (startedAtMs > 0L) startedAtMs else System.currentTimeMillis()
@@ -478,7 +504,7 @@ fun DoubaoCallOverlay(
             }
 
             if (kidQuiz != null) {
-                KidQuizCard(quiz = kidQuiz, onAnswer = onKidAnswer)
+                KidQuizCard(quiz = kidQuiz, onAnswer = onKidAnswer, onHelp = onKidHelp)
             }
 
             if (photos.isNotEmpty()) {
@@ -615,6 +641,7 @@ fun SerialCallOverlay(
     defaultSpeakerphone: Boolean = true,
     kidQuiz: KidQuizUi? = null,
     onKidAnswer: (String) -> Unit = {},
+    onKidHelp: (() -> Unit)? = null,
     onCallActiveChange: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
@@ -725,6 +752,7 @@ fun SerialCallOverlay(
             },
             kidQuiz = kidQuiz,
             onKidAnswer = onKidAnswer,
+            onKidHelp = onKidHelp,
         )
     } else {
         // ---------- 降级：没配云端 ASR，按住说话旧界面 ----------
@@ -776,6 +804,7 @@ fun VoiceCallOverlay(
     defaultSpeakerphone: Boolean = true,
     kidQuiz: KidQuizUi? = null,
     onKidAnswer: (String) -> Unit = {},
+    onKidHelp: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     var speakerphone by remember(defaultSpeakerphone) { mutableStateOf(defaultSpeakerphone) }
@@ -939,7 +968,7 @@ fun VoiceCallOverlay(
             }
 
             if (kidQuiz != null) {
-                KidQuizCard(quiz = kidQuiz, onAnswer = onKidAnswer)
+                KidQuizCard(quiz = kidQuiz, onAnswer = onKidAnswer, onHelp = onKidHelp)
             }
 
             Surface(

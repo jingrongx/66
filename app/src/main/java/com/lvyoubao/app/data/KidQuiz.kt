@@ -2,8 +2,30 @@ package com.lvyoubao.app.data
 
 import kotlin.math.min
 
+/** 可选难度档与学科范围：出题提示词和设置界面共用同一份清单 */
+object KidQuizCatalog {
+    data class Stage(val id: String, val label: String, val desc: String, val prompt: String)
+
+    val stages = listOf(
+        Stage("preschool", "学龄前 4-6 岁", "认字、数数、常识，题目和选项都极短", "学龄前儿童（4-6岁），只考认字、组词、10以内数数和日常常识"),
+        Stage("lower", "小学低年级", "一年级到三年级，课本里的基础题", "小学低年级（1-3年级），课本基础难度"),
+        Stage("higher", "小学高年级", "四年级到六年级，开始有理解与推理", "小学高年级（4-6年级），需要有简单理解和推理"),
+        Stage("middle", "初中", "数学、物理、语文等初中知识点", "初中生，初中课程标准难度"),
+        Stage("high", "高中", "高考难度的知识题", "高中生，高考难度"),
+        Stage("college", "大学", "大学通识与专业基础课", "大学生，大学通识或专业基础课难度"),
+        Stage("pro", "专业 / 博士", "专业领域的深入问题，适合成人挑战", "研究生或专业从业者，博士级专业深度"),
+    )
+
+    fun stage(id: String): Stage = stages.find { it.id == id } ?: stages[0]
+
+    val subjects = listOf(
+        "语文", "数学", "英语", "科学常识", "历史", "地理", "艺术音乐", "生活常识",
+        "易经", "道家国学", "中医", "航空航天", "经济外贸", "语言学", "编程与人工智能", "体育",
+    )
+}
+
 /**
- * 儿童边聊边学（6 岁档）：本地题库 + 闯关状态机。
+ * 边聊边学：本地题库 + 闯关状态机（难度与学科由调用方注入提示词控制）。
  *
  * 设计取舍：
  * - 题目固定 2 选 1，孩子说「第一个 / 第二个」或选项本身都算，识别错一两个字也能过；
@@ -37,6 +59,8 @@ data class KidQuizUi(
     val done: Boolean = false,
     /** 大模型判题中：UI 显示「老师想想…」，禁用按钮防重复提交 */
     val thinking: Boolean = false,
+    /** 求助完成态：老师已讲解但本次不得分 */
+    val helped: Boolean = false,
 )
 
 /** 一次作答的结果 */
@@ -231,7 +255,24 @@ class KidQuizEngine(
     private val newQuestion: suspend (avoidPrompt: String?) -> KidQuestion = { KidQuizBank.random(it) },
     private val judge: suspend (question: KidQuestion, spoken: String) -> Boolean =
         { q, s -> KidQuizJudge.isCorrect(q, s) },
+    private val explain: suspend (question: KidQuestion) -> String = { q ->
+        "正确答案是${q.answer}。${q.hint}"
+    },
 ) {
+    companion object {
+        /** 说出这些就是放弃作答、请老师讲解；「答案是5」不算求助 */
+        private val HELP_PHRASES = listOf(
+            "我不知道", "不知道", "我不会", "不会做", "答不出来", "想不出来", "实在想不出",
+            "告诉我答案", "你告诉我", "你说答案", "答案是什么", "求助", "帮帮我", "跳过",
+            "不懂", "没头绪", "想不起来", "老师你回答",
+        )
+    }
+
+    /** 求助意图本地识别，口播和点按钮走同一条不得分的讲解通道 */
+    fun isHelpRequest(text: String): Boolean {
+        val s = text.trim()
+        return s.isNotBlank() && HELP_PHRASES.any { s.contains(it) }
+    }
 
     private var rounds = 0
     private var question: KidQuestion? = null
@@ -294,6 +335,20 @@ class KidQuizEngine(
         )
     }
 
+    /** 求助：老师讲解答案，本次不得星、直接解锁继续聊 */
+    suspend fun askHelp(): KidAnswerResult {
+        val q = question ?: return KidAnswerResult(snapshotSafe(), false, "现在没有题目，我们继续聊天吧。")
+        question = null
+        val explanation = runCatching { explain(q) }.getOrDefault("正确答案是${q.answer}。${q.hint}")
+        val spoken = "$explanation 这次由老师解答，不算分，我们接着聊。"
+        return KidAnswerResult(
+            snapshot(feedback = "老师已讲解 · 本次不得分", correct = false, done = true, helped = true),
+            false,
+            spoken,
+            dismissAfterMs = kidSpeechDurationMs(spoken) + 600L,
+        )
+    }
+
     fun reset() {
         rounds = 0
         question = null
@@ -308,6 +363,7 @@ class KidQuizEngine(
         correct: Boolean = false,
         done: Boolean = false,
         thinking: Boolean = false,
+        helped: Boolean = false,
     ): KidQuizUi {
         val q = question ?: lastQuestion ?: KidQuizBank.random()
         return KidQuizUi(
@@ -320,6 +376,7 @@ class KidQuizEngine(
             tries = tries,
             done = done,
             thinking = thinking,
+            helped = helped,
         )
     }
 

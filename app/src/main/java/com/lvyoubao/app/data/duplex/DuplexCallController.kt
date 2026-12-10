@@ -263,18 +263,27 @@ class DuplexCallController(
         scope.launch { onKidAnswerInternal(option, engine) }
     }
 
+    /** 点卡片「求助」：老师讲解但本次不得分 */
+    fun requestKidHelp() {
+        val engine = kidQuizEngine ?: return
+        if (!engine.awaiting || kidJudging || !currentSettings.kidHelpEnabled) return
+        kidDismissJob?.cancel()
+        client.cancelResponse()
+        scope.launch { onKidAnswerInternal("", engine, help = true) }
+    }
+
     /** 大模型判题中：挡住重复提交（语音/点按都不再收），避免一次回答被裁两遍 */
     private var kidJudging = false
 
-    private suspend fun onKidAnswerInternal(text: String, engine: KidQuizEngine) {
+    private suspend fun onKidAnswerInternal(text: String, engine: KidQuizEngine, help: Boolean = false) {
         if (kidJudging) return
         kidJudging = true
-        // 先上思考态卡片，按钮禁用；判题 1~3 秒里孩子不会以为卡住了
-        engine.current()?.copy(thinking = true, feedback = "老师想想…")?.let {
+        // 先上思考态卡片，按钮禁用；AI 判题/讲解 1~3 秒里孩子不会以为卡住了
+        engine.current()?.copy(thinking = true, feedback = if (help) "老师正在讲解…" else "老师想想…")?.let {
             derivedKidQuiz.value = it
             _ui.update { st -> st.copy(kidQuiz = it) }
         }
-        val result: KidAnswerResult = engine.submit(text)
+        val result: KidAnswerResult = if (help) engine.askHelp() else engine.submit(text)
         kidJudging = false
         derivedKidQuiz.value = result.ui
         _ui.update { it.copy(kidQuiz = result.ui) }
@@ -295,7 +304,8 @@ class DuplexCallController(
         kidSpeechMuteUntilMs = System.currentTimeMillis() + kidSpeechDurationMs(result.spoken)
         LogStore.log(
             "kid-quiz",
-            "作答：${text.take(30)} → ${if (result.correct) "答对" else "答错"}，星星 ${engine.stars}",
+            if (help) "求助老师讲解（不得分），星星 ${engine.stars}"
+            else "作答：${text.take(30)} → ${if (result.correct) "答对" else "答错"}，星星 ${engine.stars}",
         )
     }
 
@@ -426,7 +436,8 @@ class DuplexCallController(
                     if (!isQuizEcho) {
                         kidDismissJob?.cancel()
                         client.cancelResponse()
-                        onKidAnswerInternal(ev.text, quizEngine)
+                        val askHelp = currentSettings.kidHelpEnabled && quizEngine.isHelpRequest(ev.text)
+                        onKidAnswerInternal(ev.text, quizEngine, help = askHelp)
                         tracker.onAsrFailed()
                         syncTurns()
                         localHandledAsr = ev.text

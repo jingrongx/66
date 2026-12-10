@@ -65,9 +65,13 @@ data class SyncableConfig(
     val timeAutoSync: Boolean? = null,
     val timeZoneMode: String = "",
     val timeSyncIntervalMin: Int? = null,
-    // 儿童边聊边学（可空：旧二维码没有则保留接收端原值）
+    // 边聊边学（可空：旧二维码没有则保留接收端原值）
     val kidLearningEnabled: Boolean? = null,
     val kidQuizEvery: Int? = null,
+    val kidAgeStage: String = "",
+    val kidSubjects: List<String>? = null,
+    val kidCustomTopic: String = "",
+    val kidHelpEnabled: Boolean? = null,
 )
 
 object ConfigSyncCodec {
@@ -126,6 +130,10 @@ object ConfigSyncCodec {
         timeSyncIntervalMin = s.timeSyncIntervalMin,
         kidLearningEnabled = s.kidLearningEnabled,
         kidQuizEvery = s.kidQuizEvery,
+        kidAgeStage = s.kidAgeStage,
+        kidSubjects = s.kidSubjects.toList(),
+        kidCustomTopic = s.kidCustomTopic,
+        kidHelpEnabled = s.kidHelpEnabled,
     )
 
     /** 把配置合并回 AiSettings（只覆盖载荷里非空的字段） */
@@ -184,6 +192,10 @@ object ConfigSyncCodec {
         timeSyncIntervalMin = c.timeSyncIntervalMin ?: s.timeSyncIntervalMin,
         kidLearningEnabled = c.kidLearningEnabled ?: s.kidLearningEnabled,
         kidQuizEvery = c.kidQuizEvery ?: s.kidQuizEvery,
+        kidAgeStage = c.kidAgeStage.ifEmpty { s.kidAgeStage },
+        kidSubjects = c.kidSubjects?.toSet()?.ifEmpty { s.kidSubjects } ?: s.kidSubjects,
+        kidCustomTopic = c.kidCustomTopic.ifEmpty { s.kidCustomTopic },
+        kidHelpEnabled = c.kidHelpEnabled ?: s.kidHelpEnabled,
     )
 
     fun encodeJson(c: SyncableConfig): String = json.encodeToString(c)

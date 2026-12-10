@@ -849,6 +849,7 @@ fun AskScreen(
             onToggleSpeakerphone = { vm.callController.toggleSpeakerphone() },
             kidQuiz = duplexUi.kidQuiz,
             onKidAnswer = { vm.callController.answerKidQuiz(it) },
+            onKidHelp = if (settings.kidHelpEnabled) ({ vm.callController.requestKidHelp() }) else null,
         )
     } else if (showClassicCall) {
         SerialCallOverlay(
@@ -894,6 +895,7 @@ fun AskScreen(
             defaultSpeakerphone = settings.callSpeakerphone,
             kidQuiz = classicKidQuiz,
             onKidAnswer = { vm.answerKidQuiz(context, it) },
+            onKidHelp = if (settings.kidHelpEnabled) ({ vm.requestKidHelp(context) }) else null,
             onCallActiveChange = { vm.setClassicCallActive(it) },
         )
     } else {

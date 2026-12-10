@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -77,6 +78,10 @@ class SettingsRepository(private val context: Context) {
         val timeSyncIntervalMin = intPreferencesKey("time_sync_interval_min")
         val kidLearningEnabled = booleanPreferencesKey("kid_learning_enabled")
         val kidQuizEvery = intPreferencesKey("kid_quiz_every")
+        val kidAgeStage = stringPreferencesKey("kid_age_stage")
+        val kidSubjects = stringSetPreferencesKey("kid_subjects")
+        val kidCustomTopic = stringPreferencesKey("kid_custom_topic")
+        val kidHelpEnabled = booleanPreferencesKey("kid_help_enabled")
     }
 
     val settings: Flow<AiSettings> = context.dataStore.data.map { p ->
@@ -144,6 +149,10 @@ class SettingsRepository(private val context: Context) {
             timeSyncIntervalMin = p[Keys.timeSyncIntervalMin] ?: defaults.timeSyncIntervalMin,
             kidLearningEnabled = p[Keys.kidLearningEnabled] ?: defaults.kidLearningEnabled,
             kidQuizEvery = p[Keys.kidQuizEvery] ?: defaults.kidQuizEvery,
+            kidAgeStage = p[Keys.kidAgeStage] ?: defaults.kidAgeStage,
+            kidSubjects = p[Keys.kidSubjects]?.ifEmpty { defaults.kidSubjects } ?: defaults.kidSubjects,
+            kidCustomTopic = p[Keys.kidCustomTopic] ?: defaults.kidCustomTopic,
+            kidHelpEnabled = p[Keys.kidHelpEnabled] ?: defaults.kidHelpEnabled,
         )
     }
 
@@ -207,6 +216,10 @@ class SettingsRepository(private val context: Context) {
             p[Keys.timeSyncIntervalMin] = settings.timeSyncIntervalMin
             p[Keys.kidLearningEnabled] = settings.kidLearningEnabled
             p[Keys.kidQuizEvery] = settings.kidQuizEvery
+            p[Keys.kidAgeStage] = settings.kidAgeStage
+            p[Keys.kidSubjects] = settings.kidSubjects
+            p[Keys.kidCustomTopic] = settings.kidCustomTopic
+            p[Keys.kidHelpEnabled] = settings.kidHelpEnabled
         }
         // 时间配置即时生效：不要让校时/报时等下一轮读取设置
         TimeSync.applySettings(settings)

@@ -38,6 +38,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Icon
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
@@ -74,6 +76,7 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import com.lvyoubao.app.KeepAliveService
 import com.lvyoubao.app.TravelApp
 import com.lvyoubao.app.data.FullDiagnostics
+import com.lvyoubao.app.data.KidQuizCatalog
 import com.lvyoubao.app.data.LogStore
 import com.lvyoubao.app.data.RobotClient
 import com.lvyoubao.app.data.SavedAddress
@@ -123,8 +126,13 @@ fun SettingsScreen(
     // 时间与时区
     var timeZoneDialog by remember { mutableStateOf(false) }
     var timeIntervalDialog by remember { mutableStateOf(false) }
-    // 儿童边聊边学
+    // 边聊边学（难度、学科、主题、求助）
     var kidQuizDialog by remember { mutableStateOf(false) }
+    var kidAgeDialog by remember { mutableStateOf(false) }
+    var kidSubjectDialog by remember { mutableStateOf(false) }
+    var kidTopicDialog by remember { mutableStateOf(false) }
+    var draftSubjects by remember { mutableStateOf(state.draft.kidSubjects) }
+    var draftTopic by remember { mutableStateOf(state.draft.kidCustomTopic) }
     // 授权「修改系统设置」回来后补一次：否则改完超时值要重启才生效
     val writeSettingsLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult(),
@@ -503,12 +511,12 @@ fun SettingsScreen(
                         }
                     }
 
-                    // ==================== 4.5 儿童边聊边学 ====================
-                    SettingsSectionTitle("儿童边聊边学", SectionAccent.Orange)
+                    // ==================== 4.5 边聊边学（全年龄段）====================
+                    SettingsSectionTitle("边聊边学", SectionAccent.Orange)
                     SettingsCard {
                         ToggleRowWide(
-                            title = "通话中边聊边学（6 岁）",
-                            subtitle = "聊几轮就出一道简单小题：组词 / 语文 / 数学 / 英语，答对才能继续聊",
+                            title = "通话中边聊边学",
+                            subtitle = "聊几轮就出一道题，答对才能继续聊；难度和学科都可以调",
                             checked = state.draft.kidLearningEnabled,
                             onCheckedChange = { checked ->
                                 vm.updateDraft { it.copy(kidLearningEnabled = checked) }
@@ -525,8 +533,43 @@ fun SettingsScreen(
                                 onClick = { kidQuizDialog = true },
                             )
                             Spacer(Modifier.height(8.dp))
+                            PillRow(
+                                label = "难度年龄",
+                                value = KidQuizCatalog.stage(state.draft.kidAgeStage).label,
+                                onClick = { kidAgeDialog = true },
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            PillRow(
+                                label = "出题学科",
+                                value = state.draft.kidSubjects.joinToString("、") +
+                                    if (state.draft.kidCustomTopic.isBlank()) "" else "、${state.draft.kidCustomTopic}",
+                                onClick = {
+                                    draftSubjects = state.draft.kidSubjects
+                                    kidSubjectDialog = true
+                                },
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            PillRow(
+                                label = "额外主题",
+                                value = state.draft.kidCustomTopic.ifBlank { "点此填写，如恐龙、赛车（可不填）" },
+                                onClick = {
+                                    draftTopic = state.draft.kidCustomTopic
+                                    kidTopicDialog = true
+                                },
+                            )
+                            Spacer(Modifier.height(12.dp))
+                            ToggleRowWide(
+                                title = "允许求助 AI",
+                                subtitle = "说「我不知道 / 告诉我答案」或点卡片求助：AI 讲解，但本次不得分",
+                                checked = state.draft.kidHelpEnabled,
+                                onCheckedChange = { checked ->
+                                    vm.updateDraft { it.copy(kidHelpEnabled = checked) }
+                                    vm.save(onSaved = {})
+                                },
+                            )
+                            Spacer(Modifier.height(8.dp))
                             Text(
-                                "题目两个选项，孩子说「第一个 / 第二个」或直接说答案都行；答错会提示再想，连错 3 次公布答案，复述对了才解锁继续聊。",
+                                "题目两个选项，说「第一个 / 第二个」或直接说答案都行；答错会提示再想，连错 3 次公布答案。求助可以直接看讲解继续聊，但这题不给星。",
                                 color = p.muted,
                                 fontSize = 11.sp,
                                 lineHeight = 17.sp,
@@ -1216,6 +1259,95 @@ fun SettingsScreen(
                     vm.save(onSaved = {})
                 },
                 onDismiss = { kidQuizDialog = false },
+            )
+        }
+
+        if (kidAgeDialog) {
+            ChoiceDialog(
+                title = "出题难度",
+                options = KidQuizCatalog.stages.map { Triple(it.id, it.label, it.desc) },
+                selected = state.draft.kidAgeStage,
+                onPick = { v ->
+                    vm.updateDraft { it.copy(kidAgeStage = v) }
+                    kidAgeDialog = false
+                    vm.save(onSaved = {})
+                },
+                onDismiss = { kidAgeDialog = false },
+            )
+        }
+
+        if (kidSubjectDialog) {
+            AlertDialog(
+                onDismissRequest = { kidSubjectDialog = false },
+                title = { Text("出题学科", fontWeight = FontWeight.Bold) },
+                text = {
+                    Column(
+                        Modifier
+                            .heightIn(max = 200.dp)
+                            .verticalScroll(rememberScrollState()),
+                    ) {
+                        Text(
+                            "可多选，每次出题从选中的学科里随机挑一个",
+                            fontSize = 12.sp,
+                            color = androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        KidQuizCatalog.subjects.forEach { subject ->
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        draftSubjects = if (subject in draftSubjects) draftSubjects - subject
+                                        else draftSubjects + subject
+                                    }
+                                    .padding(vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Checkbox(
+                                    checked = subject in draftSubjects,
+                                    onCheckedChange = {
+                                        draftSubjects = if (subject in draftSubjects) draftSubjects - subject
+                                        else draftSubjects + subject
+                                    },
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(subject, fontSize = 14.sp)
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        val picked = draftSubjects.ifEmpty { setOf("语文") }
+                        vm.updateDraft { it.copy(kidSubjects = picked) }
+                        kidSubjectDialog = false
+                        vm.save(onSaved = {})
+                    }) { Text("完成") }
+                },
+                dismissButton = { TextButton(onClick = { kidSubjectDialog = false }) { Text("取消") } },
+            )
+        }
+
+        if (kidTopicDialog) {
+            AlertDialog(
+                onDismissRequest = { kidTopicDialog = false },
+                title = { Text("额外主题", fontWeight = FontWeight.Bold) },
+                text = {
+                    OutlinedTextField(
+                        value = draftTopic,
+                        onValueChange = { draftTopic = it },
+                        label = { Text("比如：恐龙、赛车、二十四节气") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        vm.updateDraft { it.copy(kidCustomTopic = draftTopic.trim()) }
+                        kidTopicDialog = false
+                        vm.save(onSaved = {})
+                    }) { Text("保存") }
+                },
+                dismissButton = { TextButton(onClick = { kidTopicDialog = false }) { Text("取消") } },
             )
         }
     }

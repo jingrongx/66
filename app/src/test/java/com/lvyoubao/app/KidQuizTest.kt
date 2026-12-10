@@ -2,6 +2,7 @@ package com.lvyoubao.app
 
 import com.lvyoubao.app.data.KidQuestion
 import com.lvyoubao.app.data.KidQuizBank
+import com.lvyoubao.app.data.KidQuizCatalog
 import com.lvyoubao.app.data.KidQuizEngine
 import com.lvyoubao.app.data.KidQuizJudge
 import com.lvyoubao.app.data.KidQuizTutor
@@ -212,6 +213,43 @@ class KidQuizTest {
         assertTrue(pass.correct)
         assertEquals(2, judged)
         assertFalse(engine.awaiting)
+    }
+
+    @Test
+    fun helpRequest_detectedWithoutTreatingAnswerAsHelp() {
+        val engine = KidQuizEngine()
+        assertTrue(engine.isHelpRequest("我不知道"))
+        assertTrue(engine.isHelpRequest("老师你告诉我答案吧"))
+        assertTrue(engine.isHelpRequest("求助"))
+        assertTrue(engine.isHelpRequest("跳过这题"))
+        assertFalse(engine.isHelpRequest("答案是5"))
+        assertFalse(engine.isHelpRequest("第一个"))
+    }
+
+    @Test
+    fun askHelp_unlocksWithoutStar_andUsesAiExplanation() = runBlocking {
+        val engine = KidQuizEngine(every = 1, explain = { "因为二加三等于五" })
+        engine.onChatTurn()
+        val before = engine.stars
+        val result = engine.askHelp()
+        assertFalse(result.correct)
+        assertTrue(result.ui.done)
+        assertTrue(result.ui.helped)
+        assertEquals(before, engine.stars)
+        assertFalse(engine.awaiting)
+        assertTrue(result.spoken.contains("因为二加三等于五"))
+        assertTrue(result.spoken.contains("不算分"))
+        assertTrue(result.dismissAfterMs > 0)
+    }
+
+    @Test
+    fun catalog_coversFullAgeRangeAndSubjects() {
+        assertEquals(7, KidQuizCatalog.stages.size)
+        assertEquals("preschool", KidQuizCatalog.stages.first().id)
+        assertEquals("pro", KidQuizCatalog.stages.last().id)
+        assertTrue(KidQuizCatalog.subjects.containsAll(
+            listOf("易经", "道家国学", "中医", "航空航天", "经济外贸", "语言学"),
+        ))
     }
 
     @Test

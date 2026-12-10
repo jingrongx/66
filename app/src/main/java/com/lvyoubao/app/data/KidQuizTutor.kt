@@ -21,6 +21,7 @@ object KidQuizTutor {
 
     private const val GENERATE_TIMEOUT_MS = 8_000L
     private const val JUDGE_TIMEOUT_MS = 6_000L
+    private const val EXPLAIN_TIMEOUT_MS = 8_000L
 
     /**
      * 组装一台「大模型当大脑」的闯关状态机：
@@ -34,17 +35,29 @@ object KidQuizTutor {
         judge = { q, spoken ->
             judgeAnswer(settings, q, spoken) ?: KidQuizJudge.isCorrect(q, spoken)
         },
+        explain = { q ->
+            explainAnswer(settings, q) ?: "正确答案是${q.answer}。${q.hint}"
+        },
     )
 
     /** 出题：返回 null 表示这条 AI 没成（调用方降级到本地题库） */
     suspend fun generateQuestion(settings: AiSettings, avoidPrompts: List<String>): KidQuestion? {
         if (settings.apiKey.isBlank()) return null
         val avoid = avoidPrompts.filter { it.isNotBlank() }.takeLast(6)
-        val system = "你是给6岁小朋友出题的启蒙老师。只输出一个 JSON 对象，不要任何解释、不要代码块标记。"
+        val stage = KidQuizCatalog.stage(settings.kidAgeStage)
+        val subjects = settings.kidSubjects.ifEmpty { setOf("语文") }.joinToString("、")
+        val young = settings.kidAgeStage in setOf("preschool", "lower")
+        val maxPrompt = if (young) 20 else 60
+        val maxOption = if (young) 6 else 20
+        val system = "你是${stage.label}阶段的出题老师。只输出一个 JSON 对象，不要任何解释、不要代码块标记。"
         val user = buildString {
-            appendLine("出一道适合6岁小朋友的超简单选择题，类别从【组词、语文、数学、英语】里选，尽量换着来。")
-            appendLine("要求：题目不超过20个字；只要两个选项，每个不超过6个字；两个选项明显不同、正确答案唯一；")
-            appendLine("hint 是一句给孩子的简单提示，不超过20个字。")
+            appendLine("出一道适合${stage.label}的选择题，学科从【$subjects】里选一个，尽量换着来。")
+            if (settings.kidCustomTopic.isNotBlank()) {
+                appendLine("这一题尽量围绕这个主题：${settings.kidCustomTopic.take(40)}")
+            }
+            appendLine("难度要求：${stage.prompt}。")
+            appendLine("要求：题目不超过${maxPrompt}个字；只要两个选项，每个不超过${maxOption}个字；两个选项明显不同、正确答案唯一；")
+            appendLine("category 字段必须填上面学科列表里的一个；hint 是一句简短提示，不超过30个字。")
             if (avoid.isNotEmpty()) appendLine("不要重复这些题目：${avoid.joinToString("；")}")
             appendLine("严格按这个格式只输出一行 JSON：")
             appendLine("{\"category\":\"数学\",\"prompt\":\"2加3等于几？\",\"options\":[\"5\",\"4\"],\"answer\":\"5\",\"hint\":\"数一数三四五\"}")
@@ -63,14 +76,15 @@ object KidQuizTutor {
     suspend fun judgeAnswer(settings: AiSettings, question: KidQuestion, spoken: String): Boolean? {
         if (settings.apiKey.isBlank()) return null
         if (spoken.isBlank()) return false
-        val system = "你是6岁小朋友答题的裁判。只输出一个 JSON 对象：{\"correct\":true} 或 {\"correct\":false}，不要解释、不要代码块。"
+        val stage = KidQuizCatalog.stage(settings.kidAgeStage)
+        val system = "你是${stage.label}阶段答题的裁判。只输出一个 JSON 对象：{\"correct\":true} 或 {\"correct\":false}，不要解释、不要代码块。"
         val user = buildString {
             appendLine("题目：${question.prompt}")
             appendLine("选项1：${question.options[0]}；选项2：${question.options[1]}")
             appendLine("正确答案：${question.answer}（第 ${question.answerIndex + 1} 个选项）")
             appendLine("孩子的回答（语音识别稿，可能有错字或口语）：「$spoken」")
             appendLine("孩子可能直接说答案、说「第一个/第二个/第1个/第2个/选A/选B」、带语气词、说同义词、拼音或方言，" +
-                "也可能有语音识别错字。只要意思对就算对；6岁孩子表达不标准也要宽容。只有答案确实错了才判错。")
+                "也可能有语音识别错字。只要意思对就算对；低龄孩子表达不标准要宽容，高龄专业题则按学术准确性判断。只有答案确实错了才判错。")
         }
         val reply = withTimeoutOrNull(JUDGE_TIMEOUT_MS) {
             AiClient(settings).chatPlain(
@@ -79,6 +93,26 @@ object KidQuizTutor {
             ).getOrNull()
         } ?: return null
         return parseVerdict(reply)
+    }
+
+    /** 求助讲解：AI 解释这道题为什么选这个答案；返回 null 表示降级到本地提示 */
+    suspend fun explainAnswer(settings: AiSettings, question: KidQuestion): String? {
+        if (settings.apiKey.isBlank()) return null
+        val stage = KidQuizCatalog.stage(settings.kidAgeStage)
+        val system = "你是${stage.label}的老师。只输出 1~3 句口语化讲解，直接说答案和理由，不要 JSON、不要代码块、不要 markdown。"
+        val user = buildString {
+            appendLine("题目：${question.prompt}")
+            appendLine("选项1：${question.options[0]}；选项2：${question.options[1]}")
+            appendLine("正确答案：${question.answer}")
+            appendLine("请用简短的话解释为什么选它，讲完就结束。")
+        }
+        val reply = withTimeoutOrNull(EXPLAIN_TIMEOUT_MS) {
+            AiClient(settings).chatPlain(
+                listOf(OutMessage("system", system), OutMessage("user", user)),
+                thinking = false,
+            ).getOrNull()
+        } ?: return null
+        return reply.trim().trim('`').takeIf { it.isNotBlank() }?.take(160)
     }
 
     /** 把模型回复里第一段 {...} 抠出来；容忍 ```json 代码块和前后废话 */
@@ -103,7 +137,7 @@ object KidQuizTutor {
     internal fun parseQuestion(reply: String?): KidQuestion? {
         val raw = extractJsonObject(reply) ?: return null
         val obj = runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull() ?: return null
-        val category = obj.str("category").ifBlank { "语文" }.take(6)
+        val category = obj.str("category").ifBlank { "语文" }.take(12)
         val prompt = obj.str("prompt")
         val opts = stringList(obj["options"])
         val option1 = obj.str("option1").ifBlank { opts.getOrNull(0).orEmpty() }

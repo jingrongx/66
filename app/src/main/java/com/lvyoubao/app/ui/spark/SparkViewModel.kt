@@ -295,21 +295,36 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
         viewModelScope.launch { submitKidQuiz(appContext, text, engine) }
     }
 
+    /** 点卡片「求助」：AI 讲解答案，本次不得分 */
+    fun requestKidHelp() {
+        val engine = kidQuizEngine ?: return
+        if (!engine.awaiting || kidJudging || !settings.value.kidHelpEnabled) return
+        viewModelScope.launch { submitKidQuiz(appContext, "", engine, help = true) }
+    }
+
     /** 答题期间吞掉这句话并返回 true；调用方必须立即停止后续纠错/问答流程 */
     private suspend fun consumeKidAnswer(text: String): Boolean {
         if (!classicCallActive) return false
-        ensureKidQuiz(settings.value)
+        val cur = settings.value
+        ensureKidQuiz(cur)
         val quiz = kidQuizEngine ?: return false
         if (!quiz.awaiting) return false
-        submitKidQuiz(appContext, text, quiz)
+        val askHelp = cur.kidHelpEnabled && quiz.isHelpRequest(text)
+        submitKidQuiz(appContext, text, quiz, help = askHelp)
         return true
     }
 
-    private suspend fun submitKidQuiz(context: Context, text: String, engine: KidQuizEngine) {
+    private suspend fun submitKidQuiz(
+        context: Context,
+        text: String,
+        engine: KidQuizEngine,
+        help: Boolean = false,
+    ) {
         if (kidJudging) return
         kidJudging = true
-        engine.current()?.copy(thinking = true, feedback = "老师想想…")?.let { _kidQuiz.value = it }
-        val result: KidAnswerResult = engine.submit(text)
+        engine.current()?.copy(thinking = true, feedback = if (help) "老师正在讲解…" else "老师想想…")
+            ?.let { _kidQuiz.value = it }
+        val result: KidAnswerResult = if (help) engine.askHelp() else engine.submit(text)
         kidJudging = false
         _kidQuiz.value = result.ui
         kidDismissJob?.cancel()
@@ -322,7 +337,8 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
         TtsPlayer.speak(context, result.spoken)
         LogStore.log(
             "kid-quiz",
-            "灵动经典通话作答：${text.take(30)} → ${if (result.correct) "答对" else "答错"}，星星 ${engine.stars}",
+            if (help) "灵动经典通话求助讲解（不得分），星星 ${engine.stars}"
+            else "灵动经典通话作答：${text.take(30)} → ${if (result.correct) "答对" else "答错"}，星星 ${engine.stars}",
         )
     }
 

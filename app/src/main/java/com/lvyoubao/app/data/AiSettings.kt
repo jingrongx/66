@@ -68,7 +68,11 @@ data class AiSettings(
     val timeZoneMode: String = "auto",
     val timeSyncIntervalMin: Int = 10, // 校时空闲间隔（分钟）：问时间时距上次校时超过就异步补校
 
-    // ===== 儿童边聊边学 =====
-    val kidLearningEnabled: Boolean = false, // 通话中每聊几轮插一道 6 岁难度小题，答对才继续聊
+    // ===== 边聊边学（全年龄段）=====
+    val kidLearningEnabled: Boolean = false, // 通话中每聊几轮插一道题，答对才继续聊
     val kidQuizEvery: Int = 3, // 每隔几轮普通聊天出一道题：2 / 3 / 5
+    val kidAgeStage: String = "preschool", // 难度档：preschool/lower/higher/middle/high/college/pro
+    val kidSubjects: Set<String> = setOf("语文", "数学", "英语"), // 出题学科范围（可多选）
+    val kidCustomTopic: String = "", // 额外主题，可留空
+    val kidHelpEnabled: Boolean = true, // 允许说「我不知道」或点求助按钮，由 AI 讲解但本次不得分
 )

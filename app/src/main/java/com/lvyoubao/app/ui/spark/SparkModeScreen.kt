@@ -810,6 +810,7 @@ fun SparkModeScreen(
                 onToggleSpeakerphone = { vm.callController.toggleSpeakerphone() },
                 kidQuiz = duplexUi.kidQuiz,
                 onKidAnswer = { vm.callController.answerKidQuiz(it) },
+                onKidHelp = if (settings.kidHelpEnabled) ({ vm.callController.requestKidHelp() }) else null,
             )
         } else if (showClassicCall) {
             SerialCallOverlay(
@@ -856,6 +857,7 @@ fun SparkModeScreen(
                 defaultSpeakerphone = settings.callSpeakerphone,
                 kidQuiz = classicKidQuiz,
                 onKidAnswer = { vm.answerKidQuiz(it) },
+                onKidHelp = if (settings.kidHelpEnabled) ({ vm.requestKidHelp() }) else null,
                 onCallActiveChange = { vm.setClassicCallActive(it) },
             )
         }

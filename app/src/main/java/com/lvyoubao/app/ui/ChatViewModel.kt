@@ -231,14 +231,30 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
         viewModelScope.launch { submitKidQuiz(context, text, engine) }
     }
 
+    /** 点卡片「求助」：AI 讲解答案，本次不得分 */
+    fun requestKidHelp(context: Context) {
+        val engine = kidQuizEngine ?: return
+        if (!engine.awaiting || kidJudging) return
+        viewModelScope.launch {
+            if (repo.settings.firstOrNull()?.kidHelpEnabled != true) return@launch
+            submitKidQuiz(context, "", engine, help = true)
+        }
+    }
+
     /** 大模型判题中：挡住重复提交 */
     private var kidJudging = false
 
-    private suspend fun submitKidQuiz(context: Context, text: String, engine: KidQuizEngine) {
+    private suspend fun submitKidQuiz(
+        context: Context,
+        text: String,
+        engine: KidQuizEngine,
+        help: Boolean = false,
+    ) {
         if (kidJudging) return
         kidJudging = true
-        engine.current()?.copy(thinking = true, feedback = "老师想想…")?.let { _kidQuiz.value = it }
-        val result: KidAnswerResult = engine.submit(text)
+        engine.current()?.copy(thinking = true, feedback = if (help) "老师正在讲解…" else "老师想想…")
+            ?.let { _kidQuiz.value = it }
+        val result: KidAnswerResult = if (help) engine.askHelp() else engine.submit(text)
         kidJudging = false
         _kidQuiz.value = result.ui
         _kidQuiz.value = result.ui
@@ -252,7 +268,8 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
         TtsPlayer.speak(context, result.spoken)
         LogStore.log(
             "kid-quiz",
-            "经典通话作答：${text.take(30)} → ${if (result.correct) "答对" else "答错"}，星星 ${engine.stars}",
+            if (help) "经典通话求助讲解（不得分），星星 ${engine.stars}"
+            else "经典通话作答：${text.take(30)} → ${if (result.correct) "答对" else "答错"}，星星 ${engine.stars}",
         )
     }
 
@@ -289,7 +306,8 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
             ensureKidQuiz(settingsValue)
             val quiz = kidQuizEngine
             if (quiz != null && quiz.awaiting) {
-                submitKidQuiz(context, text, quiz)
+                val askHelp = settingsValue.kidHelpEnabled && quiz.isHelpRequest(text)
+                submitKidQuiz(context, text, quiz, help = askHelp)
                 return@launch
             }
             HotwordCorrector.buildIfNeeded(sessionList.value, quickNotes, memoryFacts)
