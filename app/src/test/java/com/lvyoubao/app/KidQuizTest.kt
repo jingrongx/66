@@ -219,10 +219,66 @@ class KidQuizTest {
         assertTrue(engine.awaiting)
         assertTrue(fail.spoken.contains("数一数"))
 
-        val pass = engine.submit("对，是二")
-        assertTrue(pass.correct)
-        assertEquals(2, judged)
+        // 「对，是二」本地规则秒判（不等大模型）；只有本地判不出才问 AI
+        val instant = engine.submit("对，是二")
+        assertTrue(instant.correct)
+        assertEquals(1, judged)
         assertFalse(engine.awaiting)
+    }
+
+    @Test
+    fun engine_usesAiJudge_onlyWhenLocalUnclear() = runBlocking {
+        val custom = KidQuestion("数学", "1+1=?", listOf("二", "三"), 0, "数一数")
+        var judged = 0
+        val engine = KidQuizEngine(
+            every = 1,
+            newQuestion = { custom },
+            judge = { _, spoken -> judged++; spoken.contains("好的") },
+        )
+        engine.onChatTurn()
+        // 口语变体本地判不出 → 交给 AI 裁决
+        val pass = engine.submit("嗯，好的")
+        assertTrue(pass.correct)
+        assertEquals(1, judged)
+    }
+
+    @Test
+    fun engine_pregenerates_andStashesEarlyAnswer() = runBlocking {
+        var generated = 0
+        val q1 = KidQuestion("语文", "第一题", listOf("甲", "乙"), 0, "提示一")
+        val q2 = KidQuestion("语文", "第二题", listOf("丙", "丁"), 0, "提示二")
+        val engine = KidQuizEngine(
+            every = 2,
+            newQuestion = { generated++; if (generated == 1) q1 else q2 },
+        )
+        // 每聊 2 轮出题：rounds=0 时还不到点，不该烧 AI
+        engine.pregenerate()
+        assertEquals(0, generated)
+        assertTrue(engine.onChatTurn() == null)
+        // 第 1 轮聊完到点了：预生成 q1；触发时直接用缓存，不再调 AI
+        engine.pregenerate()
+        assertEquals(1, generated)
+        val card = engine.onChatTurn()
+        assertEquals("第一题", card?.prompt)
+        assertEquals(1, generated)
+        // 抢答缓存：存取后清空
+        engine.stashAnswer("第一个")
+        assertEquals("第一个", engine.takeStashedAnswer())
+        assertNull(engine.takeStashedAnswer())
+    }
+
+    @Test
+    fun engine_hintLeakNeverShownOnCard() = runBlocking {
+        // 本地题库一半的 hint 直接含答案文字；卡片上绝不能把答案印出来
+        val q = KidQuestion("组词", "「小」可以组成哪个词？", listOf("小草", "火车"), 0, "小小的草，就是小草")
+        val engine = KidQuizEngine(every = 1, newQuestion = { q })
+        engine.onChatTurn()
+        val wrong = engine.submit(wrongOption(q))
+        // 重念题会把两个选项念出来（答案必然在其中一项，这是必须的），
+        // 但提示句和卡片反馈都不许再出现答案文字
+        assertFalse(wrong.ui.feedback.orEmpty().contains("小草"))
+        assertTrue(wrong.spoken.startsWith("听老师把题目再念一遍") || wrong.spoken.contains("再想想"))
+        assertTrue(engine.awaiting)
     }
 
     @Test

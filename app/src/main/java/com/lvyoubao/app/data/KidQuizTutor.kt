@@ -4,6 +4,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -72,7 +73,10 @@ object KidQuizTutor {
                 thinking = false,
             ).getOrNull()
         } ?: return null
-        return parseQuestion(reply)
+        return parseQuestion(reply)?.let { q ->
+            // 模型给的 hint 若直接含答案文字，等于把答案印在卡片上——整条换掉
+            if (guideHintLeaked(q.hint, q)) q.copy(hint = "听老师把题目再念一遍，慢慢想") else q
+        }
     }
 
     /** 判题：返回 null 表示这条 AI 没成（调用方降级到本地规则） */
@@ -115,7 +119,8 @@ object KidQuizTutor {
                 thinking = false,
             ).getOrNull()
         } ?: return null
-        return reply.trim().trim('`').takeIf { it.isNotBlank() }?.take(160)
+        val text = reply.trim().trim('`').takeIf { it.isNotBlank() && !it.equals("null", true) } ?: return null
+        return text.take(160)
     }
 
     /**
@@ -160,8 +165,13 @@ object KidQuizTutor {
         return s.substring(start, end + 1)
     }
 
-    private fun JsonObject.str(key: String): String =
-        ((this[key] as? JsonPrimitive)?.content ?: "").trim()
+    private fun JsonObject.str(key: String): String {
+        val el = this[key]
+        // JsonNull 也是 JsonPrimitive，content 是字面量 "null"——必须显式排除，否则会出「null」题
+        if (el is JsonNull) return ""
+        val v = (el as? JsonPrimitive)?.content?.trim().orEmpty()
+        return if (v.equals("null", true)) "" else v
+    }
 
     private fun stringList(el: JsonElement?): List<String> =
         (el as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.content?.trim() } ?: emptyList()

@@ -276,10 +276,10 @@ class KidQuizEngine(
         )
     }
 
-    /** 求助意图本地识别，口播和点按钮走同一条不得分的讲解通道 */
+    /** 求助意图本地识别（限短句）：长句里偶现「不知道」不判求助，口播和点按钮走同一条不得分的讲解通道 */
     fun isHelpRequest(text: String): Boolean {
         val s = text.trim()
-        return s.isNotBlank() && HELP_PHRASES.any { s.contains(it) }
+        return s.isNotBlank() && s.length <= 10 && HELP_PHRASES.any { s.contains(it) }
     }
 
     /** 「看不懂题目 / 再念一遍」识别：走重念引导，不消耗答题机会 */
@@ -296,19 +296,55 @@ class KidQuizEngine(
     private var tries = 0
     private var starCount = 0
 
+    /** 预生成的下一题：AI 出题要 1~8 秒，提前备好才能在播报结束的瞬间出题 */
+    private var pregen: KidQuestion? = null
+    /** 出题生成中（1~8 秒窗口）：这期间孩子的语音先缓存，不许当聊天提问发出去 */
+    @Volatile private var pendingQuiz = false
+    /** 出题生成期间孩子抢说的话：题目就绪、念完题后自动当答案判 */
+    private var stashedAnswer: String? = null
+
     val awaiting: Boolean get() = question != null
+    /** 出题生成中：调用方必须拦截这段语音（既不当提问也不判题，先缓存） */
+    val pending: Boolean get() = pendingQuiz
     val stars: Int get() = starCount
     /** 仅供本地测试断言用；界面只拿 [KidQuizUi]，看不到答案 */
     internal val currentQuestion: KidQuestion? get() = question
 
+    /** 只读判断：下一轮普通聊天就该出题了吗？调用方据此提前预生成 */
+    fun quizDue(): Boolean = !awaiting && !pendingQuiz && rounds + 1 >= every.coerceAtLeast(1)
+
+    /** 通话空闲时预生成下一题（幂等，不到点不浪费）；触发点直接取用，零延迟 */
+    suspend fun pregenerate() {
+        if (pregen != null || awaiting || pendingQuiz || !quizDue()) return
+        pregen = runCatching { newQuestion(lastPrompt) }.getOrNull() ?: return
+        LogStore.log("kid-quiz", "预生成下一题就绪：${pregen?.category} · ${pregen?.prompt}")
+    }
+
+    /** 出题生成期间孩子抢说的话：缓存起来，题目念完后自动判 */
+    fun stashAnswer(text: String) {
+        stashedAnswer = text.trim().takeIf { it.isNotBlank() } ?: return
+    }
+
+    /** 取走抢答缓存（取出即清空）；null 表示没有 */
+    fun takeStashedAnswer(): String? = stashedAnswer.also { stashedAnswer = null }
+
     /** 一轮正常聊天结束后调用：到点出题并返回卡片，否则 null */
     suspend fun onChatTurn(): KidQuizUi? {
-        if (awaiting) return null
+        if (awaiting || pendingQuiz) return null
         rounds++
         if (rounds < every.coerceAtLeast(1)) return null
         rounds = 0
         tries = 0
-        val q = runCatching { newQuestion(lastPrompt) }.getOrNull() ?: KidQuizBank.random(lastPrompt)
+        // 从这一刻起锁住：生成期间（AI 出题 1~8 秒）孩子的语音不许漏给聊天链路
+        pendingQuiz = true
+        val q = try {
+            pregen ?: newQuestion(lastPrompt) ?: KidQuizBank.random(lastPrompt)
+        } catch (_: Exception) {
+            KidQuizBank.random(lastPrompt)
+        } finally {
+            pendingQuiz = false
+        }
+        pregen = null
         lastPrompt = q.prompt
         question = q
         lastQuestion = q
@@ -320,15 +356,19 @@ class KidQuizEngine(
     /**
      * 孩子作答。答错保持锁聊并给引导提示（不说答案）；
      * 说「看不懂题目」则重念一遍题并引导；只有明确求助才由老师公布答案（不得分）。
+     *
+     * 「第一个 / 第二个」这类强序号本地秒判，不等大模型（1~6 秒的等待就是「说第一个半天没反应」）。
      */
     suspend fun submit(text: String): KidAnswerResult {
         val q = question ?: return KidAnswerResult(snapshotSafe(), false, "现在没有题目，我们继续聊天吧。")
         // 「看不懂 / 没听懂 / 再念一遍」：重念题目并给引导，不算答错、不公布答案、不加 tries
         if (isQuestionHelp(text)) {
-            val spoken = "没关系，老师再说一遍。${q.spoken} ${q.hint}。"
-            return KidAnswerResult(snapshot(feedback = q.hint), false, spoken)
+            val spoken = "没关系，老师再说一遍。${q.spoken} ${hintForSpeech(q)}。"
+            return KidAnswerResult(snapshot(feedback = hintForCard(q)), false, spoken)
         }
-        val correct = runCatching { judge(q, text) }.getOrDefault(KidQuizJudge.isCorrect(q, text))
+        // 本地规则先判（强序号/答案直说，毫秒级）；没判出来才问大模型（口语宽容）
+        val correct = KidQuizJudge.isCorrect(q, text) ||
+            runCatching { judge(q, text) }.getOrDefault(false)
         if (correct) {
             starCount++
             question = null
@@ -348,14 +388,21 @@ class KidQuizEngine(
         val spoken = if (guided != null) {
             " $guided 说第一个或者第二个。"
         } else {
-            "${q.hint}。再想想，${q.spoken}"
+            "${hintForSpeech(q)}。再想想，${q.spoken}"
         }
         return KidAnswerResult(
-            snapshot(feedback = guided ?: q.hint),
+            snapshot(feedback = guided ?: hintForCard(q)),
             false,
             spoken,
         )
     }
+
+    /** 语音用的提示：hint 本身含答案（本地题库一半如此）时换成不含答案的引导 */
+    private fun hintForSpeech(q: KidQuestion): String =
+        if (KidQuizTutor.guideHintLeaked(q.hint, q)) "听老师把题目再念一遍，慢慢想" else q.hint
+
+    /** 卡片上显示的提示同理：绝不把答案文字印在屏幕上 */
+    private fun hintForCard(q: KidQuestion): String = hintForSpeech(q)
 
     /** 求助：老师讲解答案，本次不得星、直接解锁继续聊 */
     suspend fun askHelp(): KidAnswerResult {

@@ -157,6 +157,10 @@ class ContinuousConversation(
      */
     private fun captureOrder(): List<CaptureCfg> =
         if (!ttsActive) captureLadder else listOf(
+            // 播报中走通话模式（MODE_IN_COMMUNICATION），voip 源增益正常且自带系统回声消除：
+            // 念题/回答的外放声不再混进识别（这台机 MIC 源播报中起不来、asr 源无 AEC，实测识别差）。
+            // 全双工链路早已 voip 优先，同设备实测可用；启动失败会自动逐级降级，风险可控。
+            CaptureCfg(48_000, MediaRecorder.AudioSource.VOICE_COMMUNICATION, "48k/voip（播报中）"),
             CaptureCfg(48_000, MediaRecorder.AudioSource.VOICE_RECOGNITION, "48k/asr（播报中）"),
             CaptureCfg(48_000, MediaRecorder.AudioSource.MIC, "48k/mic"),
             CaptureCfg(16_000, MediaRecorder.AudioSource.MIC, "16k/mic"),

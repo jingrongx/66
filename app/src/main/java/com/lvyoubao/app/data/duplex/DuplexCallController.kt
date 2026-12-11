@@ -311,9 +311,11 @@ class DuplexCallController(
         )
     }
 
-    /** 一轮正常聊天完成后调用：到点插题（大模型出题），用豆包音色念题，卡片上屏 */
+    /** 一轮正常聊天完成后调用：到点插题（预生成缓存命中则瞬间上屏），用豆包音色念题，卡片上屏 */
     private suspend fun maybeStartKidQuiz() {
         val engine = kidQuizEngine ?: return
+        // 下一轮该出题了：趁回答还在播就预生成，别等播完才现算（AI 出题要 1~8 秒）
+        engine.pregenerate()
         // TurnDone 只代表服务端这一轮生成完了，音频经常还在播。
         // 卡片和念题必须严格等上一段回答真正播完（状态回到 LISTENING）才出现，否则会抢话。
         if (client.state.value != DoubaoDuplexClient.State.LISTENING) {
@@ -334,6 +336,17 @@ class DuplexCallController(
         kidSpeechMuting = true
         kidSpeechMuteUntilMs = System.currentTimeMillis() + kidSpeechDurationMs(spoken)
         LogStore.log("kid-quiz", "出题：${card.category} · ${card.prompt}")
+        // 生成题目那几秒里孩子抢说的话：念完题（回到 LISTENING）自动当答案判
+        val stash = engine.takeStashedAnswer()
+        if (!stash.isNullOrBlank() && !kidJudging) {
+            val ready = withTimeoutOrNull(20_000L) {
+                client.state.first { it == DoubaoDuplexClient.State.LISTENING }
+            }
+            if (ready != null && kidQuizEngine === engine && engine.awaiting) {
+                LogStore.log("kid-quiz", "全双工抢答自动判题：${stash.take(30)}")
+                onKidAnswerInternal(stash, engine)
+            }
+        }
     }
 
     fun hangUp(resumeWake: Boolean = true) {
@@ -426,9 +439,18 @@ class DuplexCallController(
                 lastVoiceAt = now
                 // 儿童闯关必须先于回声抑制：否则念题的尾音会被判成自述回声，孩子的回答整句被吞掉。
                 val quizEngine = kidQuizEngine
-                if (ev.isFinal && ev.text.isNotBlank() && quizEngine != null && quizEngine.awaiting) {
+                if (ev.isFinal && ev.text.isNotBlank() && quizEngine != null && (quizEngine.awaiting || quizEngine.pending)) {
                     // 大模型判题期间又说了话：吞掉，不等这次回答裁决完就塞进第二句
                     if (kidJudging) {
+                        client.cancelResponse()
+                        tracker.onAsrFailed()
+                        syncTurns()
+                        return
+                    }
+                    // 出题生成中（pending）：抢说的话先缓存，题目念完后自动判，不当聊天漏给服务端
+                    if (quizEngine.pending) {
+                        quizEngine.stashAnswer(ev.text)
+                        LogStore.log("kid-quiz", "全双工出题生成中，缓存抢答：${ev.text.take(30)}")
                         client.cancelResponse()
                         tracker.onAsrFailed()
                         syncTurns()

@@ -48,10 +48,12 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
 
 enum class SparkEyeState {
@@ -285,6 +287,8 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
         }
         if (kidQuizEngine == null) {
             kidQuizEngine = KidQuizTutor.engine(settings, settings.kidQuizEvery)
+            // 通话刚激活就预生成首题：播报结束的瞬间就能念题，不留 1~8 秒空窗
+            kidQuizEngine?.let { viewModelScope.launch { it.pregenerate() } }
         }
     }
 
@@ -302,16 +306,26 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
         viewModelScope.launch { submitKidQuiz(appContext, "", engine, help = true) }
     }
 
-    /** 答题期间吞掉这句话并返回 true；调用方必须立即停止后续纠错/问答流程 */
+    /**
+     * 答题期间吞掉这句话并返回 true；调用方必须立即停止后续纠错/问答流程。
+     * 出题生成中（pending）也吞：抢说的话先缓存，念完题自动判。
+     */
     private suspend fun consumeKidAnswer(text: String): Boolean {
         if (!classicCallActive) return false
         val cur = settings.value
         ensureKidQuiz(cur)
         val quiz = kidQuizEngine ?: return false
-        if (!quiz.awaiting) return false
-        val askHelp = cur.kidHelpEnabled && quiz.isHelpRequest(text)
-        submitKidQuiz(appContext, text, quiz, help = askHelp)
-        return true
+        if (quiz.awaiting) {
+            val askHelp = cur.kidHelpEnabled && quiz.isHelpRequest(text)
+            submitKidQuiz(appContext, text, quiz, help = askHelp)
+            return true
+        }
+        if (quiz.pending) {
+            quiz.stashAnswer(text)
+            LogStore.log("kid-quiz", "灵动出题生成中，缓存抢答：${text.take(30)}")
+            return true
+        }
+        return false
     }
 
     private suspend fun submitKidQuiz(
@@ -340,18 +354,33 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
             if (help) "灵动经典通话求助讲解（不得分），星星 ${engine.stars}"
             else "灵动经典通话作答：${text.take(30)} → ${if (result.correct) "答对" else "答错"}，星星 ${engine.stars}",
         )
+        // 这一题了结了：趁聊天继续的空档把下一题预生成好
+        viewModelScope.launch { engine.pregenerate() }
     }
 
-    /** 一轮正常聊天回答播完后调用：到点出题（大模型出题）并念题 */
+    /** 一轮正常聊天回答播完后调用：到点出题（预生成缓存命中则瞬间上屏）并念题 */
     private suspend fun maybeStartKidQuiz(context: Context, settings: AiSettings) {
         ensureKidQuiz(settings)
         val engine = kidQuizEngine ?: return
+        // 下一轮该出题了：趁现在预生成，别等触发点才现算
+        engine.pregenerate()
         val card = engine.onChatTurn() ?: return
         kidDismissJob?.cancel()
         _kidQuiz.value = card
         val spoken = engine.currentQuestion?.spoken.orEmpty()
         TtsPlayer.speak(context, spoken)
         LogStore.log("kid-quiz", "灵动经典通话出题：${card.category} · ${card.prompt}")
+        // 生成题目那 1~8 秒里孩子抢说的话：念完题自动当答案判，不能丢
+        val stash = engine.takeStashedAnswer()
+        if (!stash.isNullOrBlank() && !kidJudging) {
+            withTimeoutOrNull(20_000L) {
+                TtsPlayer.state.first { it is TtsPlayer.State.Idle }
+            } ?: return
+            if (kidQuizEngine === engine && engine.awaiting) {
+                LogStore.log("kid-quiz", "灵动抢答自动判题：${stash.take(30)}")
+                submitKidQuiz(appContext, stash, engine)
+            }
+        }
     }
 
     fun stopAlarm() = CallTimer.stopAlarm()

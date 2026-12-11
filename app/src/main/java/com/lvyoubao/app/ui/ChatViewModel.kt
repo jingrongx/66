@@ -58,6 +58,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -65,6 +66,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 
 class ChatViewModel(app: TravelApp) : ViewModel() {
 
@@ -221,6 +223,8 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
         }
         if (kidQuizEngine == null) {
             kidQuizEngine = KidQuizTutor.engine(settings, settings.kidQuizEvery)
+            // 通话刚激活就预生成首题：播报结束的瞬间就能念题，不留 1~8 秒空窗
+            kidQuizEngine?.let { viewModelScope.launch { it.pregenerate() } }
         }
     }
 
@@ -257,7 +261,6 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
         val result: KidAnswerResult = if (help) engine.askHelp() else engine.submit(text)
         kidJudging = false
         _kidQuiz.value = result.ui
-        _kidQuiz.value = result.ui
         kidDismissJob?.cancel()
         if (result.dismissAfterMs > 0) {
             kidDismissJob = viewModelScope.launch {
@@ -271,18 +274,34 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
             if (help) "经典通话求助讲解（不得分），星星 ${engine.stars}"
             else "经典通话作答：${text.take(30)} → ${if (result.correct) "答对" else "答错"}，星星 ${engine.stars}",
         )
+        // 这一题了结了：趁聊天继续的空档把下一题预生成好
+        viewModelScope.launch { engine.pregenerate() }
     }
 
-    /** 一轮正常聊天回答播完后调用：到点出题（大模型出题）并念题 */
+    /** 一轮正常聊天回答播完后调用：到点出题（预生成缓存命中则瞬间上屏）并念题 */
     private suspend fun maybeStartKidQuiz(context: Context, settings: AiSettings) {
         ensureKidQuiz(settings)
         val engine = kidQuizEngine ?: return
+        // 下一轮该出题了：趁现在预生成，别等触发点才现算
+        engine.pregenerate()
         val card = engine.onChatTurn() ?: return
         kidDismissJob?.cancel()
         _kidQuiz.value = card
         val spoken = engine.currentQuestion?.spoken.orEmpty()
         TtsPlayer.speak(context, spoken)
         LogStore.log("kid-quiz", "经典通话出题：${card.category} · ${card.prompt}")
+        // 生成题目那 1~8 秒里孩子抢说的话：念完题自动当答案判，不能丢
+        val stash = engine.takeStashedAnswer()
+        if (!stash.isNullOrBlank() && !kidJudging) {
+            // 等念题播完（状态回 Idle），最长 20 秒兜底
+            withTimeoutOrNull(20_000L) {
+                TtsPlayer.state.first { it is TtsPlayer.State.Idle }
+            } ?: return
+            if (kidQuizEngine === engine && engine.awaiting) {
+                LogStore.log("kid-quiz", "抢答自动判题：${stash.take(30)}")
+                submitKidQuiz(context, stash, engine)
+            }
+        }
     }
 
     /**
@@ -302,14 +321,24 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
             // 安全网：播报还在放（正常已在会话层停过）就再停一次，幂等
             stopAnswering()
             val settingsValue = repo.settings.firstOrNull() ?: AiSettings()
-            // 儿童闯关：答题期间这句话只当答案，绝不发给模型（「答不对就不能聊」）
+            // 儿童闯关：答题期间这句话只当答案，绝不发给模型（「答不对就不能聊」）；
+            // 出题生成中（pending）也锁住——这 1~8 秒里说的话先缓存，念完题自动判
             ensureKidQuiz(settingsValue)
             val quiz = kidQuizEngine
-            if (quiz != null && quiz.awaiting) {
-                val askHelp = settingsValue.kidHelpEnabled && quiz.isHelpRequest(text)
-                submitKidQuiz(context, text, quiz, help = askHelp)
-                return@launch
+            if (quiz != null) {
+                if (quiz.awaiting) {
+                    val askHelp = settingsValue.kidHelpEnabled && quiz.isHelpRequest(text)
+                    submitKidQuiz(context, text, quiz, help = askHelp)
+                    return@launch
+                }
+                if (quiz.pending) {
+                    quiz.stashAnswer(text)
+                    LogStore.log("kid-quiz", "出题生成中，缓存抢答：${text.take(30)}")
+                    return@launch
+                }
             }
+            // 这轮聊完就该出题了：现在就预生成，回答播完的瞬间题目已就绪
+            kidQuizEngine?.let { viewModelScope.launch { it.pregenerate() } }
             HotwordCorrector.buildIfNeeded(sessionList.value, quickNotes, memoryFacts)
             val draft = HotwordCorrector.correct(text)
             val canPolish = draft.length >= 4 && settingsValue.apiKey.isNotBlank()
