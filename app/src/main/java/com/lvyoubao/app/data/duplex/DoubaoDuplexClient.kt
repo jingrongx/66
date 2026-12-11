@@ -56,6 +56,12 @@ class DoubaoDuplexClient(private val context: Context) {
         data class Level(val value: Float) : Event
         data class Error(val code: String, val message: String) : Event
         data object SessionReady : Event
+        /**
+         * 本地话术（speak/greet）的播报周期收口。
+         * 这类 response 不走 TurnDone 落库，但上层的信息卡静默窗口必须等它结束才解除——
+         * 否则「说第一个没反应」就是自己念题的声音刚停、孩子开口仍被当回声吞掉。
+         */
+        data object LocalSpeechDone : Event
         /** 模型决定调工具（FC）：本地执行完用 sendToolResult 回传，模型再接着说 */
         data class ToolCall(val callId: String, val name: String, val arguments: String) : Event
         /**
@@ -332,9 +338,10 @@ class DoubaoDuplexClient(private val context: Context) {
     private fun finishTurn(interrupted: Boolean) {
         val text = turnText.toString()
         turnText.setLength(0)
-        // 本地话术（打招呼/干预回复）的合成周期：不走会话历史
+        // 本地话术（打招呼/干预回复）的合成周期：不走会话历史，但要通知上层播报已结束
         if (localSpeechCycles > 0) {
             localSpeechCycles--
+            _events.tryEmit(Event.LocalSpeechDone)
             return
         }
         // 正常路径在 response 起点已冻结；没经过起点（异常流）用当前识别稿兜底

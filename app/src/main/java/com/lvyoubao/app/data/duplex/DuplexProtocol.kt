@@ -56,6 +56,14 @@ internal object DuplexProtocol {
 
     private val json = Json { ignoreUnknownKeys = true }
 
+    /**
+     * 自定义判停：官方默认 1500ms，孩子说话中间停顿（想题目、数数）时服务端经常提前收句，
+     * 表现为「话没说完就被识别了」。开 enable_custom_vad 后把窗口拉到 2200ms，
+     * 说「第一个」这种短答仍不受影响（静音够长照样立即收句），只是不再抢话头。
+     * 官方约束：500ms ~ 50s；字段沿用旧版 asr 配置，按「接入必读」整体搬进 extension.asr.extra。
+     */
+    const val END_SMOOTH_WINDOW_MS = 2_200
+
     // ============ 上行事件 ============
 
     /**
@@ -116,7 +124,12 @@ internal object DuplexProtocol {
             }
         }
         putJsonObject("extension") {
-            putJsonObject("asr") { putJsonObject("extra") {} }
+            putJsonObject("asr") {
+                putJsonObject("extra") {
+                    put("enable_custom_vad", true)
+                    put("end_smooth_window_ms", END_SMOOTH_WINDOW_MS)
+                }
+            }
             putJsonObject("tts") {
                 putJsonObject("extra") {
                     // 方言：仅 4 个精品音色支持（东北/四川/陕西/粤语/北京/河南/天津/上海）

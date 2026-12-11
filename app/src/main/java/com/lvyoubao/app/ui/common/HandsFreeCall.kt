@@ -82,10 +82,10 @@ class HandsFreeCallSession(
         val session = ContinuousConversation(
             context,
             config = ContinuousConversation.Config(
-                silenceEndMs = 800L,        // 说完 0.8 秒收段（adaptiveSilence 会跟语速自动放宽）
+                silenceEndMs = 1_000L,      // 说完 1 秒才收段：真机上 800ms 会把慢速说话的后半句切出去
                 adaptiveSilence = true,     // 收段门槛跟语速自动放宽；更长的思考停顿交给完整性裁决
                 minSpeechMs = 300L,
-                peakDropDb = 16f,           // 电平掉到峰值以下 16dB 即收，嘈杂屋子不拖长句
+                peakDropDb = 20f,           // 16dB 太敏：轻声的字一掉就收段，用户听到的是「没说完就被截断」
                 // 半双工铁律：播报期间不收听、播完静默期后才收——回答绝不可能变成问题。
                 // 打断只认「插话打断」按钮；灵敏度设置只管待机唤醒，与通话无关
                 bargeInSensitivity = 0,
@@ -287,6 +287,8 @@ class HandsFreeCallSession(
          * 普通名词/形容词收尾一律当完整。
          */
         private val DANGLING_SUFFIXES = setOf(
+            // 单字：答题序号被 VAD 切断的半句（「第」「选」后面必然还有「一个/二个」）
+            "第", "选",
             // 单字：介词 / 连词
             "的", "和", "跟", "与", "或", "及", "把", "被", "让", "给", "在", "从", "到", "对",
             "向", "往", "比", "像", "着",

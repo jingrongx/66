@@ -29,6 +29,8 @@ class TravelApp : Application() {
         super.onCreate()
         // 运行日志：朗读链路等关键事件落本机文件，设置页可一键导出分享（排查「为什么不播」）
         LogStore.init(filesDir)
+        // 边聊边学的出题去重记忆：跨通话、跨模式记住最近出过的题，避免每次通话原题重来
+        com.lvyoubao.app.data.KidQuizHistory.init(this)
         // 校时 offset 从磁盘恢复：必须同步，异步校时那 1~5 秒里机器人会报出厂日期
         com.lvyoubao.app.data.TimeSync.init(this)
         // 时间口径（自动校时/报时区制/间隔）同步读一次：首句问时间就要按设置走，

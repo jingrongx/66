@@ -4,6 +4,7 @@ import com.lvyoubao.app.data.KidQuestion
 import com.lvyoubao.app.data.KidQuizBank
 import com.lvyoubao.app.data.KidQuizCatalog
 import com.lvyoubao.app.data.KidQuizEngine
+import com.lvyoubao.app.data.KidQuizHistory
 import com.lvyoubao.app.data.KidQuizJudge
 import com.lvyoubao.app.data.KidQuizTutor
 import kotlinx.coroutines.runBlocking
@@ -346,6 +347,49 @@ class KidQuizTest {
         assertTrue(KidQuizCatalog.subjects.containsAll(
             listOf("易经", "道家国学", "中医", "航空航天", "经济外贸", "语言学"),
         ))
+    }
+
+    @Test
+    fun correctAnswer_speaksAndShowsShortExplanation() = runBlocking {
+        val q = KidQuestion("数学", "2加3等于几？", listOf("5", "4"), 0, "先数两个，再往后数三个")
+        val engine = KidQuizEngine(every = 1, newQuestion = { q })
+        engine.onChatTurn()
+        val result = engine.submit("第一个")
+        assertTrue(result.correct)
+        // 播报和卡片都要带上「为什么」，而不只是一句「答对啦」
+        assertTrue(result.spoken.contains("先数两个，再往后数三个"))
+        assertTrue(result.ui.feedback.orEmpty().contains("先数两个"))
+        assertTrue(result.dismissAfterMs > 0)
+    }
+
+    @Test
+    fun recentQuestions_areAvoidedAcrossCalls() = runBlocking {
+        KidQuizHistory.clearForTest()
+        KidQuizHistory.remember("第一题")
+        KidQuizHistory.remember("第二题")
+        assertEquals(listOf("第一题", "第二题"), KidQuizHistory.recent())
+        KidQuizHistory.remember("第一题")
+        assertEquals(listOf("第二题", "第一题"), KidQuizHistory.recent())
+
+        // 换一台引擎（=下一次通话/另一个模式）时，历史仍然作为 avoid 传给出题大脑
+        var seenAvoid = ""
+        val q = KidQuestion("语文", "第三题", listOf("甲", "乙"), 0, "提示")
+        val engine = KidQuizEngine(every = 1, newQuestion = { avoid ->
+            seenAvoid = avoid.orEmpty()
+            q
+        })
+        engine.onChatTurn()
+        assertTrue(seenAvoid.contains("第一题"))
+        assertTrue(seenAvoid.contains("第二题"))
+        assertTrue(KidQuizHistory.recent().contains("第三题"))
+        KidQuizHistory.clearForTest()
+    }
+
+    @Test
+    fun bank_random_avoidsEveryRecentPrompt() {
+        val all = KidQuizBank.random(avoidPrompts = emptyList())
+        val many = (0 until 12).map { KidQuizBank.random(listOf(all.prompt)) }.map { it.prompt }.toSet()
+        assertFalse("排重名单生效时不该再抽到同一题", many.contains(all.prompt))
     }
 
     @Test

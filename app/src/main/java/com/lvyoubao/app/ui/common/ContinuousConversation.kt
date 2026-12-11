@@ -12,6 +12,7 @@ import com.lvyoubao.app.data.LogStore
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.util.ArrayDeque
 import kotlin.concurrent.thread
 import kotlin.math.log10
 import kotlin.math.sqrt
@@ -84,6 +85,13 @@ class ContinuousConversation(
          * 灵敏度 0 的半双工模式下，它兜住播报刚停那几百毫秒最容易漏进来的尾巴。
          */
         val postTtsBlackoutMs: Long = 1_000L,
+        /**
+         * 软静默：黑窗内不再「直接丢帧」，而是先把帧攒进前滚缓冲；一旦电平在回升（真人开口）
+         * 就带着黑窗开头的音频立刻起振。解决「播报刚停马上说话，头几个字被吞」——
+         * 硬黑窗下用户那 1 秒根本没进缓冲，再准的 ASR 也认不出不存在的字。
+         * 喇叭余音是单调衰减的，用「电平回升 + RNNoise 人声概率」跟真人开口分开。
+         */
+        val postTtsSoftListen: Boolean = true,
         // 待机唤醒用的起振灵敏度：相对底噪的余量越小、绝对阈值越低，越容易开口就触发。
         // 默认值沿用原行为（12dB / -45dBFS）；唤醒监听按设置里的灵敏度档位覆盖。
         val onsetMarginDb: Float = 12f,
@@ -217,6 +225,11 @@ class ContinuousConversation(
     /** 本句内出现过的最长停顿（毫秒）：说话人越慢，收段门槛自动越宽 */
     private var longestPauseMs = 0L
     private var segmentNoiseDb = -60f
+
+    /** 播后黑窗内攒的帧：真人一开口就整段带回，不再吞掉头几个字 */
+    private val blackoutFrames = ArrayDeque<ShortArray>()
+    private var lastBlackoutDb = -120f
+    private var lastClipLogAt = 0L
 
     // 100Hz 一阶高通的状态（去空调/桌面震动/手持低频轰鸣）
     private var hpPrevIn = 0f
@@ -450,6 +463,8 @@ class ContinuousConversation(
     fun setTtsActive(active: Boolean) {
         if (active) {
             ttsStartedAt = SystemClock.elapsedRealtime()
+            blackoutFrames.clear()
+            lastBlackoutDb = -120f
         } else {
             ttsEndedAt = SystemClock.elapsedRealtime()
         }
@@ -507,6 +522,7 @@ class ContinuousConversation(
                     continue
                 }
                 readErrors = 0
+                repairClipping(raw)
                 // 降噪必须在 48k 原始域上做（RNNoise 的模型就是按 48k/10ms 训练的），
                 // 处理完再降到 16k 给 VAD 与 WAV。降噪后的电平才是「人说话 vs 电视在响」
                 // 能分得开的依据——不降噪时底噪一抬到 -24dBFS，峰值回落判据就永远不成立。
@@ -535,6 +551,38 @@ class ContinuousConversation(
                 releaseAudioHandles(rec, aec, ns)
                 LogStore.log("conv", "采集线程退出自清理完成（mic 已让出）")
             }
+        }
+    }
+
+    /**
+     * 满量程削顶修复：这台 BSP 的 mic 增益偏高，日志里大量「峰0dBFS」——
+     * 削顶后方波谐波会把 SenseVoice 带偏，转写出「It is red / The letter add sound」这类胡话。
+     * 对连续 ±32767 的平顶段做线性插值，尽量还原包络；硬件增益仍建议调低，这里只是兜底。
+     */
+    private fun repairClipping(buf: ShortArray) {
+        var clipped = 0
+        var i = 0
+        while (i < buf.size) {
+            val v = buf[i].toInt()
+            if (v != 32767 && v != -32768) {
+                i++
+                continue
+            }
+            clipped++
+            val start = i
+            while (i < buf.size && (buf[i].toInt() == 32767 || buf[i].toInt() == -32768)) i++
+            val end = i
+            val left = if (start > 0) buf[start - 1].toInt() else if (end < buf.size) buf[end].toInt() else 0
+            val right = if (end < buf.size) buf[end].toInt() else left
+            for (k in start until end) {
+                val t = (k - start + 1).toFloat() / (end - start + 1)
+                buf[k] = (left + (right - left) * t).coerceIn(-32000f, 32000f).toInt().toShort()
+            }
+        }
+        val now = SystemClock.elapsedRealtime()
+        if (clipped > buf.size / 20 && now - lastClipLogAt > 5_000L) {
+            lastClipLogAt = now
+            LogStore.log("conv", "采集削顶：本帧 $clipped/${buf.size} 点满量程，已插值修复（ASR 错字多时请降低 mic 增益）")
         }
     }
 
@@ -619,8 +667,35 @@ class ContinuousConversation(
             return
         }
 
-        // 播报刚结束的静默期：混响/回声尾音还在衰减，采到的一律当回声丢（最后一道闸）
-        if (now - ttsEndedAt < config.postTtsBlackoutMs) return
+        // 播报刚结束的静默期：混响/回声尾音还在衰减。
+        // 旧版直接 return，用户播完立刻开口时头 1 秒根本没进缓冲——ASR 再好也认不出没录到的字。
+        // 现在把黑窗内的帧攒起来；只有「电平回升 + RNNoise 认为像人声」才提前起振并带回这些帧，
+        // 单调衰减的喇叭余音不会误触发；黑窗结束仍没人说话就整段丢弃。
+        val sinceTtsEnd = now - ttsEndedAt
+        if (!inSpeech && sinceTtsEnd < config.postTtsBlackoutMs) {
+            blackoutFrames.addLast(frame)
+            val keep = (config.postTtsBlackoutMs / FRAME_MS).toInt() + 2
+            while (blackoutFrames.size > keep) blackoutFrames.removeFirst()
+            val bargeOnset = maxOf(noiseFloorDb + config.onsetMarginDb, config.minOnsetDb)
+            val rising = db > lastBlackoutDb + 1.5f
+            val voiceLike = denoiseVad < 0f || denoiseVad >= config.standbyVadMin
+            if (config.postTtsSoftListen && sinceTtsEnd >= 160L &&
+                db >= bargeOnset && rising && voiceLike
+            ) {
+                LogStore.log("conv", "播报尾音未散但检测到真人起振（${sinceTtsEnd}ms），带前滚开听")
+                preroll.clear()
+                blackoutFrames.forEach { preroll.addLast(it) }
+                blackoutFrames.clear()
+                startSpeech(now, frame)
+                return
+            } else {
+                lastBlackoutDb = db
+            }
+        } else if (!inSpeech && blackoutFrames.isNotEmpty()) {
+            // 黑窗里全是余音/安静：整段丢掉，不让尾音混进下一句的前滚
+            blackoutFrames.clear()
+            lastBlackoutDb = -120f
+        }
 
         val onsetDb = maxOf(noiseFloorDb + config.onsetMarginDb, config.minOnsetDb) + standbyBoost()
         // 峰值回落：段内电平掉到峰值以下 peakDropDb，即便还高于绝对门槛也认为这句说完了。

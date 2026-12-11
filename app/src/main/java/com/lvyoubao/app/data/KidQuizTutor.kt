@@ -31,7 +31,10 @@ object KidQuizTutor {
     fun engine(settings: AiSettings, every: Int): KidQuizEngine = KidQuizEngine(
         every = every,
         newQuestion = { avoid ->
-            generateQuestion(settings, listOfNotNull(avoid)) ?: KidQuizBank.random(avoid)
+            // avoid 是调用方拼好的「本次上一题 + 跨通话历史」；AI 与本地兜底都按同一份名单排重
+            val avoidList = (avoid.orEmpty().split('\n').map { it.trim() } + KidQuizHistory.recent())
+                .filter { it.isNotBlank() }.distinct()
+            generateQuestion(settings, avoidList) ?: KidQuizBank.random(avoidList)
         },
         judge = { q, spoken ->
             judgeAnswer(settings, q, spoken) ?: KidQuizJudge.isCorrect(q, spoken)
@@ -61,7 +64,7 @@ object KidQuizTutor {
             }
             appendLine("难度要求：${stage.prompt}。")
             appendLine("要求：题目不超过${maxPrompt}个字；只要两个选项，每个不超过${maxOption}个字；两个选项明显不同、正确答案唯一；")
-            appendLine("category 字段必须填上面学科列表里的一个；hint 是一句简短提示，不超过30个字。")
+            appendLine("category 字段必须填上面学科列表里的一个；hint 是一句不超过30字的思考方向，讲清怎么想到答案，但不要直接写出正确选项的文字（答错时要拿它做提示）。")
             if (avoid.isNotEmpty()) appendLine("不要重复这些题目：${avoid.joinToString("；")}")
             appendLine("严格按这个格式只输出一行 JSON：")
             appendLine("{\"category\":\"数学\",\"prompt\":\"2加3等于几？\",\"options\":[\"5\",\"4\"],\"answer\":\"5\",\"hint\":\"数一数三四五\"}")
@@ -106,7 +109,7 @@ object KidQuizTutor {
     suspend fun explainAnswer(settings: AiSettings, question: KidQuestion): String? {
         if (settings.apiKey.isBlank()) return null
         val stage = KidQuizCatalog.stage(settings.kidAgeStage)
-        val system = "你是${stage.label}的老师。只输出 1~3 句口语化讲解，直接说答案和理由，不要 JSON、不要代码块、不要 markdown。"
+        val system = "你是${stage.label}的老师。只输出 1 句口语化讲解，总共不超过 50 个字，直接说答案和理由，不要 JSON、不要代码块、不要 markdown。"
         val user = buildString {
             appendLine("题目：${question.prompt}")
             appendLine("选项1：${question.options[0]}；选项2：${question.options[1]}")

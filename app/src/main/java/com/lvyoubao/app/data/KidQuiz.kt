@@ -1,5 +1,10 @@
 package com.lvyoubao.app.data
 
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.min
 
 /** 可选难度档与学科范围：出题提示词和设置界面共用同一份清单 */
@@ -127,8 +132,12 @@ object KidQuizBank {
         KidQuestion("英语", "牛奶的英语怎么说？", listOf("milk", "water"), 0, "牛奶是 milk，水是 water"),
     )
 
-    fun random(avoidPrompt: String? = null): KidQuestion {
-        val pool = questions.filterNot { it.prompt == avoidPrompt }.ifEmpty { questions }
+    fun random(avoidPrompt: String? = null): KidQuestion = random(listOfNotNull(avoidPrompt))
+
+    /** 多个已出过的题一起排除；全被排除时退回全库（题库比去重记忆小，不能无题可出） */
+    fun random(avoidPrompts: Collection<String?>): KidQuestion {
+        val avoid = avoidPrompts.filterNotNull().filter { it.isNotBlank() }.toSet()
+        val pool = questions.filterNot { it.prompt in avoid }.ifEmpty { questions }
         val q = pool.random()
         // 一半概率颠倒选项，避免孩子发现「永远选第一个」的捷径
         return if (Math.random() < 0.5) {
@@ -296,6 +305,10 @@ class KidQuizEngine(
     private var tries = 0
     private var starCount = 0
 
+    /** 后台预热下一题的讲解：出题时就让 AI 写好「为什么」，答对瞬间直接念，不再等 8 秒 */
+    private val explainScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val explanations = ConcurrentHashMap<String, String>()
+
     /** 预生成的下一题：AI 出题要 1~8 秒，提前备好才能在播报结束的瞬间出题 */
     private var pregen: KidQuestion? = null
     /** 出题生成中（1~8 秒窗口）：这期间孩子的语音先缓存，不许当聊天提问发出去 */
@@ -316,8 +329,20 @@ class KidQuizEngine(
     /** 通话空闲时预生成下一题（幂等，不到点不浪费）；触发点直接取用，零延迟 */
     suspend fun pregenerate() {
         if (pregen != null || awaiting || pendingQuiz || !quizDue()) return
-        pregen = runCatching { newQuestion(lastPrompt) }.getOrNull() ?: return
+        val avoid = (KidQuizHistory.recent() + listOfNotNull(lastPrompt)).distinct()
+        pregen = runCatching { newQuestion(avoid.joinToString("\n")) }.getOrNull() ?: return
         LogStore.log("kid-quiz", "预生成下一题就绪：${pregen?.category} · ${pregen?.prompt}")
+        pregen?.let { warmExplanation(it) }
+    }
+
+    /** 出题时就异步备好讲解，不占用出题/念题这条关键路径（AI 讲解失败也无妨，本地提示兜底） */
+    private fun warmExplanation(q: KidQuestion) {
+        if (q.prompt.isBlank() || explanations.containsKey(q.prompt)) return
+        explainScope.launch {
+            runCatching { explain(q) }.getOrNull()
+                ?.trim()?.takeIf { it.isNotBlank() && !it.equals("null", true) }
+                ?.let { explanations.putIfAbsent(q.prompt, shortenExplanation(it)) }
+        }
     }
 
     /** 出题生成期间孩子抢说的话：缓存起来，题目念完后自动判 */
@@ -337,15 +362,19 @@ class KidQuizEngine(
         tries = 0
         // 从这一刻起锁住：生成期间（AI 出题 1~8 秒）孩子的语音不许漏给聊天链路
         pendingQuiz = true
+        val avoid = (KidQuizHistory.recent() + listOfNotNull(lastPrompt)).distinct()
         val q = try {
-            pregen ?: newQuestion(lastPrompt) ?: KidQuizBank.random(lastPrompt)
+            pregen ?: newQuestion(avoid.joinToString("\n")) ?: KidQuizBank.random(avoid)
         } catch (_: Exception) {
-            KidQuizBank.random(lastPrompt)
+            KidQuizBank.random(avoid)
         } finally {
             pendingQuiz = false
         }
         pregen = null
         lastPrompt = q.prompt
+        // 落盘：下次通话、另一个模式都不再抽到这道题
+        KidQuizHistory.remember(q.prompt)
+        warmExplanation(q)
         question = q
         lastQuestion = q
         return snapshot()
@@ -372,10 +401,13 @@ class KidQuizEngine(
         if (correct) {
             starCount++
             question = null
-            val praise = "答对啦！真棒，得到一颗星。我们接着聊。"
-            // 完成态卡片沿用刚答对的题，播报完表扬语后由通话层延迟撤掉
+            // 答对要趁热讲一遍为什么，才叫「边聊边学」。讲解在出题时就预热好了，
+            // 零等待；AI 那条没回来就用本地提示，绝不让孩子对着空卡片干等。
+            val why = explanationFor(q)
+            val praise = "答对啦！真棒，得到一颗星。$why 我们接着聊。"
+            // 完成态卡片沿用刚答对的题，卡片上也把讲解写出来，耳朵+眼睛双通道加深印象
             return KidAnswerResult(
-                snapshot(feedback = "答对啦，得到一颗星！", correct = true, done = true),
+                snapshot(feedback = "答对啦，得到一颗星！$why", correct = true, done = true),
                 true,
                 praise,
                 dismissAfterMs = kidSpeechDurationMs(praise) + 600L,
@@ -395,6 +427,26 @@ class KidQuizEngine(
             false,
             spoken,
         )
+    }
+
+    /** 答对后的讲解：AI 预热的版本优先，否则用题目自带的理由，最后才用通用句式兜底 */
+    private fun explanationFor(q: KidQuestion): String {
+        explanations[q.prompt]?.let { if (it.isNotBlank()) return shortenExplanation(it) }
+        val hint = q.hint.trim()
+        if (hint.isNotBlank() &&
+            hint != "听老师把题目再念一遍，慢慢想" &&
+            hint != "再想想哦，你一定可以的"
+        ) return shortenExplanation(hint)
+        return "这道题问${q.prompt.trimEnd('？', '?', '。')}，答案就是${q.answer}"
+    }
+
+    /** 「简单解释」就别念成长篇：最多 50 字，尽量断在完整句子上 */
+    private fun shortenExplanation(text: String): String {
+        val t = text.trim().replace(Regex("\\s+"), "")
+        if (t.length <= 50) return t
+        val cut = t.take(50)
+        val end = maxOf(cut.lastIndexOf('。'), cut.lastIndexOf('！'), cut.lastIndexOf('？'))
+        return if (end >= 20) cut.substring(0, end + 1) else cut
     }
 
     /** 语音用的提示：hint 本身含答案（本地题库一半如此）时换成不含答案的引导 */

@@ -124,11 +124,18 @@ class DuplexCallController(
     private val derivedKidQuiz = MutableStateFlow<KidQuizUi?>(null)
     /** 念题/念反馈的自述回声窗口：这段时间内麦克风收到的「第一个」是自己说的，不算作答 */
     private var kidSpeechMuteUntilMs = 0L
+    /** 最近一次本地话术播完的时间：看门狗据此判断播完事件是否已经先到 */
+    private var kidSpeechDoneAt = 0L
     /** 播报结束（服务端回到听）就立刻解除静默；时长只是状态没回来时的兜底 */
     private var kidSpeechMuting = false
     /** 最近一次念给孩子的原文，用来挡住念题尾音被 ASR 收进来的长回声 */
     private var kidLastSpoken = ""
     private var kidDismissJob: Job? = null
+    /** 服务端播报看门狗：1.5 秒没进入 SPEAKING 就走本机 TTS，保证「说了必有声音」 */
+    private var kidSpeakWatch: Job? = null
+    /** 答题期的短 final 合并：服务端偶尔把「第一个」切成「第」+「一个」，先攒一下再判 */
+    private var kidAsrMergeJob: Job? = null
+    private val kidAsrBuffer = StringBuilder()
 
     init {
         scope.launch {
@@ -136,11 +143,10 @@ class DuplexCallController(
                 _ui.update { it.copy(duplexState = st) }
                 if (st == DoubaoDuplexClient.State.LISTENING) {
                     lastVoiceAt = System.currentTimeMillis()
-                    // 念题的播报真正播完了（回到听），立刻放行孩子的作答，不必等按时长估算的兜底
-                    if (kidSpeechMuting && kidQuizEngine?.awaiting == true) {
-                        kidSpeechMuting = false
-                        kidSpeechMuteUntilMs = 0L
-                    }
+                    // 念题/反馈的播报真正播完了（回到听），立刻放行孩子的作答。
+                    // 注意：答对后 question 已清空、awaiting=false，旧代码只在 awaiting 时解除，
+                    // 结果这层静默要等按时长估算的 10 秒才失效——下一句「第一个」直接被吞。
+                    if (kidSpeechMuting) clearKidSpeechMute()
                 }
             }
         }
@@ -256,6 +262,89 @@ class DuplexCallController(
         _ui.update { it.copy(hint = msg) }
     }
 
+    private fun clearKidSpeechMute() {
+        kidSpeechMuting = false
+        kidSpeechMuteUntilMs = 0L
+    }
+
+    /** 「第」「选一」「二」这类半句：真机 VAD 偶尔在字中间收句，攒一下再判 */
+    private fun isShortQuizAsrFragment(text: String): Boolean {
+        val s = text.trim()
+        if (s.length > 2 || s.isEmpty()) return false
+        return s.any { it == '第' || it == '选' || it in "一二两12aAbB甲乙" }
+    }
+
+    /** 一句最终识别稿 = 一次作答：回声、求助、判题、播报全部收口在这里 */
+    private suspend fun dispatchKidAsr(text: String, nowMs: Long) {
+        val engine = kidQuizEngine ?: return
+        if (kidJudging || !engine.awaiting) return
+        // 长尾回声（ASR 把整句题目都收进来了）不算作答
+        if (kidLastSpoken.isNotBlank() && isLikelyEchoTranscript(text, kidLastSpoken)) {
+            LogStore.log("kid-quiz", "吞掉念题回声：${text.take(30)}")
+            return
+        }
+        LogStore.log("kid-quiz", "收到作答：${text.take(30)}（星星 ${engine.stars}）")
+        kidDismissJob?.cancel()
+        client.cancelResponse()
+        val askHelp = currentSettings.kidHelpEnabled && engine.isHelpRequest(text)
+        onKidAnswerInternal(text, engine, help = askHelp)
+        tracker.onAsrFailed()
+        syncTurns()
+        localHandledAsr = text
+        localHandledAt = nowMs
+    }
+
+    /**
+     * 念题/念反馈统一出口：服务端豆包音色优先，1.5 秒没起来就切本机 TTS。
+     *
+     * 旧代码只发 speech_text 就不管了——网络抖一下、服务端正忙、连接自愈中，
+     * 这一句就永远消失（用户听到的是「说完没播报」）。现在有看门狗兜底：
+     * 本机 TTS 自带 Edge → 云端 → 系统多级降级，答错/答对/念题都必定出声。
+     */
+    private fun speakKidText(text: String) {
+        if (text.isBlank()) return
+        kidSpeakWatch?.cancel()
+        val sentAt = System.currentTimeMillis()
+        kidLastSpoken = text
+        kidSpeechMuting = true
+        kidSpeechMuteUntilMs = sentAt + kidSpeechDurationMs(text)
+        client.speak(text)
+        kidSpeakWatch = scope.launch {
+            // 上一段还没收口时先等它结束，否则新话术的 response 起点会被旧周期吃掉
+            if (client.state.value == DoubaoDuplexClient.State.SPEAKING) {
+                withTimeoutOrNull(2_000L) {
+                    client.state.first { it != DoubaoDuplexClient.State.SPEAKING }
+                }
+            }
+            val reached = withTimeoutOrNull(1_500L) {
+                client.state.first {
+                    it == DoubaoDuplexClient.State.SPEAKING ||
+                        it == DoubaoDuplexClient.State.ERROR ||
+                        it == DoubaoDuplexClient.State.CLOSED
+                }
+            }
+            if (reached == DoubaoDuplexClient.State.SPEAKING) {
+                // 服务端接住了：等明确的播完事件；事件没来也不能把静默窗口锁死
+                if (kidSpeechDoneAt < sentAt) {
+                    withTimeoutOrNull(kidSpeechDurationMs(text) + 5_000L) {
+                        client.onEvent.first { it is DoubaoDuplexClient.Event.LocalSpeechDone }
+                    }
+                }
+                clearKidSpeechMute()
+            } else {
+                LogStore.log("kid-quiz", "服务端播报未启动（$reached），本机 TTS 兜底：${text.take(24)}")
+                client.cancelResponse()
+                TtsPlayer.speak(appContext, text)
+                withTimeoutOrNull(kidSpeechDurationMs(text) + 10_000L) {
+                    TtsPlayer.state.first {
+                        it is TtsPlayer.State.Idle || it is TtsPlayer.State.Unavailable
+                    }
+                }
+                clearKidSpeechMute()
+            }
+        }
+    }
+
     /** 界面上点选答案按钮（适配不便说话的场景），与语音作答同一套判题 */
     fun answerKidQuiz(option: String) {
         val engine = kidQuizEngine ?: return
@@ -300,10 +389,7 @@ class DuplexCallController(
                 }
             }
         }
-        client.speak(result.spoken)
-        kidLastSpoken = result.spoken
-        kidSpeechMuting = true
-        kidSpeechMuteUntilMs = System.currentTimeMillis() + kidSpeechDurationMs(result.spoken)
+        speakKidText(result.spoken)
         LogStore.log(
             "kid-quiz",
             if (help) "求助老师讲解（不得分），星星 ${engine.stars}"
@@ -331,10 +417,7 @@ class DuplexCallController(
         derivedKidQuiz.value = card
         _ui.update { it.copy(kidQuiz = card) }
         val spoken = engine.currentQuestion?.spoken.orEmpty()
-        client.speak(spoken)
-        kidLastSpoken = spoken
-        kidSpeechMuting = true
-        kidSpeechMuteUntilMs = System.currentTimeMillis() + kidSpeechDurationMs(spoken)
+        speakKidText(spoken)
         LogStore.log("kid-quiz", "出题：${card.category} · ${card.prompt}")
         // 生成题目那几秒里孩子抢说的话：念完题（回到 LISTENING）自动当答案判
         val stash = engine.takeStashedAnswer()
@@ -358,12 +441,16 @@ class DuplexCallController(
         NetKeep.release("doubao-call")
         ScreenAwake.unpin("豆包通话")
         kidDismissJob?.cancel()
+        kidSpeakWatch?.cancel()
+        kidAsrMergeJob?.cancel()
+        kidAsrBuffer.clear()
         kidJudging = false
         kidQuizEngine = null
         derivedKidQuiz.value = null
         kidLastSpoken = ""
         kidSpeechMuting = false
         kidSpeechMuteUntilMs = 0L
+        kidSpeechDoneAt = 0L
         _ui.value = UiState(active = false, uiVisible = false)
         if (resumeWake) WakeHub.resumeStandby()
         onHangUpCallback?.invoke()
@@ -458,26 +545,34 @@ class DuplexCallController(
                     }
                     // 念题/念反馈窗口内：豆包自己的声音被麦克风收回来，既不算作答，
                     // 也绝不能漏给服务端当聊天（否则答错也能聊下去）。直接吞掉。
-                    if (now < kidSpeechMuteUntilMs) {
+                    // 服务端已回到 LISTENING 说明播报真的结束了，此时哪怕估算时长没到也放行。
+                    if (now < kidSpeechMuteUntilMs &&
+                        client.state.value != DoubaoDuplexClient.State.LISTENING
+                    ) {
+                        LogStore.log("kid-quiz", "播报未收口，暂收作答：${ev.text.take(20)}（状态 ${client.state.value}）")
                         client.cancelResponse()
                         tracker.onAsrFailed()
                         syncTurns()
                         return
                     }
-                    // 长尾回声（ASR 把整句题目都收进来了）同样不算作答
-                    val isQuizEcho = kidLastSpoken.isNotBlank() &&
-                        isLikelyEchoTranscript(ev.text, kidLastSpoken)
-                    if (!isQuizEcho) {
-                        kidDismissJob?.cancel()
+                    // 服务端偶尔把「第一个」切成两截 final（「第」+「一个」）：先攒 900ms 再判，
+                    // 免得半句被当成答错、后半句又撞上 judge 锁被吞——用户听到的就是「说了没反应」。
+                    if (isShortQuizAsrFragment(ev.text)) {
+                        kidAsrBuffer.append(ev.text.trim())
+                        kidAsrMergeJob?.cancel()
+                        kidAsrMergeJob = scope.launch {
+                            delay(900)
+                            val merged = kidAsrBuffer.toString().ifBlank { ev.text.trim() }
+                            kidAsrBuffer.clear()
+                            if (merged.isNotBlank()) dispatchKidAsr(merged, System.currentTimeMillis())
+                        }
                         client.cancelResponse()
-                        val askHelp = currentSettings.kidHelpEnabled && quizEngine.isHelpRequest(ev.text)
-                        onKidAnswerInternal(ev.text, quizEngine, help = askHelp)
                         tracker.onAsrFailed()
                         syncTurns()
-                        localHandledAsr = ev.text
-                        localHandledAt = System.currentTimeMillis()
                         return
                     }
+                    dispatchKidAsr(ev.text, now)
+                    return
                 }
                 if (tracker.onAsr(ev.text, isFinal = ev.isFinal, nowMs = now)) {
                     LogStore.log("duplex", "拦截自述回声 ASR：${ev.text.take(40)}")
@@ -571,6 +666,11 @@ class DuplexCallController(
                 }
                 pendingMapCards.lastOrNull()?.let { onAttachMapCard(it) }
                 pendingMapCards.clear()
+            }
+            is DoubaoDuplexClient.Event.LocalSpeechDone -> {
+                // 念题/反馈真的播完了：立刻解除静默，孩子紧接着说「第一个」不会再被当回声
+                kidSpeechDoneAt = System.currentTimeMillis()
+                if (kidSpeechMuting) clearKidSpeechMute()
             }
             is DoubaoDuplexClient.Event.SessionReady -> {
                 tracker.reset()

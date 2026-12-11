@@ -77,6 +77,9 @@ class DuplexProtocolParseTest {
         assertTrue(json.contains("我叫老王"))
         assertTrue(json.contains("\"explicit_dialect\":\"sichuan\""))
         assertTrue(json.contains("\"enable_music\":true"))
+        // 自定义判停：话没说完被切断，靠这两个字段把判停窗口从默认 1500ms 拉长
+        assertTrue(json.contains("\"enable_custom_vad\":true"))
+        assertTrue(json.contains("\"end_smooth_window_ms\":${DuplexProtocol.END_SMOOTH_WINDOW_MS}"))
         // 时间戳按秒传
         assertTrue(json.contains("1700000000"))
     }
