@@ -75,4 +75,8 @@ data class AiSettings(
     val kidSubjects: Set<String> = setOf("语文", "数学", "英语"), // 出题学科范围（可多选）
     val kidCustomTopic: String = "", // 额外主题，可留空
     val kidHelpEnabled: Boolean = true, // 允许说「我不知道」或点求助按钮，由 AI 讲解但本次不得分
+
+    // ===== 应用内更新下载线路 =====
+    // gitee=默认国内直连 / github=GitHub 加速代理 / auto=Gitee 优先失败换 GitHub
+    val updateSource: String = "gitee",
 )

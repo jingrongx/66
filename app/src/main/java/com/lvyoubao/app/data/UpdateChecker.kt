@@ -29,6 +29,17 @@ class UpdateChecker(
     private val giteeRepo: String = "xujingrong/66-releases",
 ) {
 
+    companion object {
+        const val SOURCE_GITEE = "gitee"
+        const val SOURCE_GITHUB = "github"
+        const val SOURCE_AUTO = "auto"
+        val SOURCES = listOf(SOURCE_GITEE, SOURCE_GITHUB, SOURCE_AUTO)
+    }
+
+    /** 用户在更新页选的线路；每次检查/下载前由 AutoUpdater 从设置刷新 */
+    @Volatile
+    var source: String = SOURCE_GITEE
+
     private val json = Json { ignoreUnknownKeys = true }
     private val giteeApi = "https://gitee.com/api/v5/repos/$giteeRepo"
 
@@ -91,14 +102,18 @@ class UpdateChecker(
 
     suspend fun latestRelease(): Result<ReleaseInfo> = withContext(Dispatchers.IO) {
         guard {
-            // Gitee 优先：国内直连、附件同源，只有它不可用时才走 GitHub 的多线路探测
-            val viaGitee = runCatching { checkViaGitee() }.getOrNull()
-            if (viaGitee != null) return@withContext Result.success(viaGitee)
-            val viaApi = runCatching { checkViaApi() }.getOrNull()
-            if (viaApi != null) return@withContext Result.success(viaApi)
-            val viaAtom = runCatching { checkViaAtom() }.getOrNull()
-            if (viaAtom != null) return@withContext Result.success(viaAtom)
-            throw ApiException("连接不上更新服务（Gitee 与 GitHub 均失败），请检查网络")
+            when (source) {
+                SOURCE_GITEE -> checkViaGitee()
+                SOURCE_GITHUB -> runCatching { checkViaApi() }.getOrNull() ?: checkViaAtom()
+                else -> {
+                    // 自动：Gitee 优先，失败才走 GitHub 多线路探测
+                    val viaGitee = runCatching { checkViaGitee() }.getOrNull()
+                    if (viaGitee != null) return@withContext Result.success(viaGitee)
+                    val viaApi = runCatching { checkViaApi() }.getOrNull()
+                    if (viaApi != null) return@withContext Result.success(viaApi)
+                    checkViaAtom()
+                }
+            }
         }
     }
 
@@ -248,9 +263,16 @@ class UpdateChecker(
             val giteeDirect = runCatching {
                 java.net.URI(asset.browser_download_url).host.equals("gitee.com", ignoreCase = true)
             }.getOrDefault(false)
-            // Gitee 附件直连，不套 GitHub 加速代理前缀；GitHub 资产才做多线路探测
-            val ordered = if (giteeDirect) listOf("") else fastFirst(asset.browser_download_url, range = true)
-            val attempts = if (giteeDirect) List(3) { "" } else (ordered + ordered).distinct()
+            // 线路按用户选择：gitee=直连 / github=加速代理 / auto=看资产来源自动判
+            val ordered = when {
+                source == SOURCE_GITEE -> listOf("")
+                source == SOURCE_GITHUB -> fastFirst(asset.browser_download_url, range = true)
+                    .filter { it.isNotEmpty() }.ifEmpty { listOf("") }
+                giteeDirect -> listOf("")
+                else -> fastFirst(asset.browser_download_url, range = true)
+            }
+            val attempts = if (ordered.size == 1 && ordered[0].isEmpty()) List(3) { "" }
+                else (ordered + ordered).distinct()
             var lastError: IOException? = null
             for (proxy in attempts) {
                 val url = if (proxy.isEmpty()) asset.browser_download_url else "$proxy/${asset.browser_download_url}"

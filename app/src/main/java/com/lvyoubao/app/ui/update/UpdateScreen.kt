@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -23,6 +24,7 @@ import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ElevatedCard
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -44,6 +46,7 @@ import java.util.Locale
 @Composable
 fun UpdateScreen(onClose: () -> Unit, vm: UpdateViewModel) {
     val state by vm.ui.collectAsState()
+    val source by vm.source.collectAsState()
 
     BackHandler { onClose() }
     val context = LocalContext.current
@@ -79,6 +82,36 @@ fun UpdateScreen(onClose: () -> Unit, vm: UpdateViewModel) {
                 Text("检查更新")
             }
         }
+        Spacer(Modifier.height(8.dp))
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.horizontalScroll(rememberScrollState())) {
+            Text(
+                "下载线路",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.width(8.dp))
+            listOf(
+                "gitee" to "Gitee（默认）",
+                "github" to "GitHub 加速",
+                "auto" to "自动切换",
+            ).forEach { (value, label) ->
+                FilterChip(
+                    selected = source == value,
+                    onClick = { vm.setSource(value) },
+                    label = { Text(label, style = MaterialTheme.typography.labelSmall) },
+                )
+                Spacer(Modifier.width(6.dp))
+            }
+        }
+        Text(
+            when (source) {
+                "github" -> "走 GitHub 加速代理；Gitee 慢的时候可以切这条试试。"
+                "auto" -> "Gitee 优先，连不上再自动换 GitHub 加速线路。"
+                else -> "国内直连 Gitee，默认线路；觉得慢可切到 GitHub 加速。"
+            },
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
         HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.15f))
         Spacer(Modifier.height(20.dp))
 
@@ -210,7 +243,11 @@ fun UpdateScreen(onClose: () -> Unit, vm: UpdateViewModel) {
 
         Spacer(Modifier.height(24.dp))
         Text(
-            "更新包来自 GitHub Releases，国内自动优先走加速代理，失败会自动换线直连。",
+            when (source) {
+                "github" -> "更新包来自 GitHub Releases，当前走加速代理，下载失败会自动换线重试。"
+                "auto" -> "当前自动线路：Gitee 优先，连不上再走 GitHub 加速代理。"
+                else -> "更新包同步在 Gitee Releases，当前走国内直连。"
+            },
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )

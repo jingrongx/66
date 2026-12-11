@@ -14,6 +14,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -21,7 +22,7 @@ import kotlinx.coroutines.launch
 /**
  * 应用内自动更新流水线（应用级单例，检查页/弹窗共用一条流水线，绝不双下载）：
  * - 启动即查 + 每 30 分钟静默复查一轮（检查在循环内 await，绝不让下一句读到旧状态）；
- * - 发现新版本【自动在后台下载】（优先 Gitee 直连，失败才回退 GitHub 加速线路，见 UpdateChecker），
+ * - 发现新版本【自动在后台下载】（线路可在更新页自选：默认 Gitee 直连 / GitHub 加速 / 自动切换，见 UpdateChecker），
  *   手动检查发现的新版同样自动下载；
  * - 下载完成后置 ready，界面弹「点击安装」——用户点一下就装，全程不用盯进度条；
  * - 失败静默，下个周期自动重试；手动检查入口（更新页）走同一条流水线。
@@ -46,6 +47,7 @@ object AutoUpdater {
 
     private val checker = UpdateChecker()
     private lateinit var appContext: Context
+    private var settingsRepo: SettingsRepository? = null
     private var started = false
 
     /** 静默复查间隔：30 分钟 */
@@ -54,6 +56,7 @@ object AutoUpdater {
     @Synchronized
     fun start(app: Context) {
         appContext = app.applicationContext
+        settingsRepo = (appContext as? com.lvyoubao.app.TravelApp)?.settingsRepository
         if (started) return
         started = true
         val versionName = runCatching {
@@ -84,7 +87,26 @@ object AutoUpdater {
      * 执行一轮检查（挂起，完成后状态已落地）：
      * 发现新版本返回 ReleaseInfo（顺带触发自动下载），否则返回 null。
      */
+    /** 每次检查/下载前把用户选的线路喂给 checker，设置改完立即生效，不用重启应用 */
+    private suspend fun refreshSource() {
+        val saved = settingsRepo?.settings?.first()?.updateSource ?: UpdateChecker.SOURCE_GITEE
+        checker.source = if (saved in UpdateChecker.SOURCES) saved else UpdateChecker.SOURCE_GITEE
+    }
+
+    /** 更新页切换线路：停掉在途下载、丢弃旧版本信息，按新线路重新检查 */
+    fun reloadSource() {
+        downloadJob?.cancel()
+        CoroutineScope(SupervisorJob() + Dispatchers.Default).launch {
+            refreshSource()
+            _state.update {
+                it.copy(downloading = false, release = null, downloadedApk = null, progress = 0, error = null)
+            }
+            doCheck(manual = true)
+        }
+    }
+
     private suspend fun doCheck(manual: Boolean): ReleaseInfo? {
+        refreshSource()
         _state.update { it.copy(checking = true, error = null, upToDate = false) }
         return checker.latestRelease().fold(
             onSuccess = { release ->
@@ -112,6 +134,7 @@ object AutoUpdater {
         val asset = _state.value.release?.apkAsset ?: return
         if (_state.value.downloading) return
         downloadJob = CoroutineScope(SupervisorJob() + Dispatchers.Default).launch {
+            refreshSource()
             _state.update { it.copy(downloading = true, progress = 0, error = null, downloadedApk = null) }
             val dir = File(appContext.cacheDir, "updates")
             checker.downloadApk(asset, dir, onProgress = { pct ->
