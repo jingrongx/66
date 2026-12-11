@@ -344,7 +344,7 @@ class HoldTalkController(private val scope: CoroutineScope) {
                     activeOnError?.invoke(msg, msg)
                     return@launch
                 }
-                val result = SpeechInput.stopAndTranscribe(rec, asrKey, settings.dialectMode)
+                val result = SpeechInput.stopAndTranscribe(rec, asrKey, settings.effectiveVoiceDialect())
                 if (token != sessionToken) return@launch
                 result.fold(
                     onSuccess = { raw ->

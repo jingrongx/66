@@ -7,6 +7,7 @@ import com.lvyoubao.app.data.ConfigSyncCodec
 import com.lvyoubao.app.data.DeviceProfile
 import com.lvyoubao.app.data.DeviceVolume
 import com.lvyoubao.app.data.LocalCommandRouter
+import com.lvyoubao.app.data.ProviderCredentials
 import com.lvyoubao.app.data.SessionMessage
 import com.lvyoubao.app.data.SessionStore
 import com.lvyoubao.app.data.SyncableConfig
@@ -101,6 +102,9 @@ class UnifiedVoiceCoreTest {
 
         assertTrue(LocalCommandRouter.matchByeFast("拜拜！"))
         assertTrue(LocalCommandRouter.matchByeFast("先这样吧"))
+        assertTrue(LocalCommandRouter.matchByeFast("挂断。"))
+        assertTrue(LocalCommandRouter.matchByeFast("结束通话！"))
+        assertFalse(LocalCommandRouter.matchByeFast("我要去医院挂号"))
         assertFalse(LocalCommandRouter.matchByeFast("今天不想再见那个老朋友了"))
     }
 
@@ -415,5 +419,54 @@ class UnifiedVoiceCoreTest {
         assertTrue(finalMsgs[1].ts > finalMsgs[0].ts)
         // 若末尾已是 assistant，不可强行挂图以免错挂
         assertNull(SessionStore.attachImagesToLastUserMessage(finalMsgs, listOf("/tmp/other.jpg")))
+    }
+
+    @Test
+    fun `AiSettings 语音与经典通话模型路由及方言判断相互独立生效`() {
+        val base = AiSettings(
+            presetId = "deepseek",
+            baseUrl = "https://api.deepseek.com/v1",
+            apiKey = "ds-key",
+            model = "deepseek-chat",
+            asrKey = "sf-key",
+            dialectMode = false,
+            voiceAsrModel = "telespeech",
+            callAsrModel = "system_asr",
+            voiceLlmModel = "deepseek-flash",
+            callLlmModel = "glm-5.3-flash",
+            savedProviders = mapOf(
+                "zhipu" to ProviderCredentials(
+                    baseUrl = "https://open.bigmodel.cn/api/paas/v4",
+                    apiKey = "zhipu-key",
+                    model = "glm-4.7-flash",
+                ),
+            ),
+        )
+        // 通话单独选了 system_asr，不影响按住说话走方言，也不再误用 voiceAsrModel 判定通话免按支持
+        assertFalse(base.isCallHandsFreeSupported())
+        assertTrue(base.effectiveVoiceDialect())
+        assertFalse(base.effectiveCallDialect())
+
+        val senseVoiceCall = base.copy(callAsrModel = "sensevoice")
+        assertTrue(senseVoiceCall.isCallHandsFreeSupported())
+        assertFalse(senseVoiceCall.effectiveCallDialect())
+
+        // 按住说话 LLM 留在同一家服务商切换模型，保留主密钥
+        val voiceResolved = base.resolveLlmSettings(base.voiceLlmModel)
+        assertEquals("deepseek", voiceResolved.presetId)
+        assertEquals("deepseek-flash", voiceResolved.model)
+        assertEquals("ds-key", voiceResolved.apiKey)
+
+        // 通话 LLM 跨服务商选用已配置的智谱 GLM 时，自动切到对应端点与密钥
+        val callResolved = base.resolveLlmSettings(base.callLlmModel)
+        assertEquals("zhipu", callResolved.presetId)
+        assertEquals("zhipu-key", callResolved.apiKey)
+        assertEquals("glm-5.3-flash", callResolved.model)
+        assertTrue(callResolved.baseUrl.contains("bigmodel.cn"))
+
+        // 未配置凭证的目标服务商安全回退原主配置，不触发 401
+        val fallback = base.resolveLlmSettings("kimi-k2.6")
+        assertEquals("deepseek", fallback.presetId)
+        assertEquals("ds-key", fallback.apiKey)
     }
 }

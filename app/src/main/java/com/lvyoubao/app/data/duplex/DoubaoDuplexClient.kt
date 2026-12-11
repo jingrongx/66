@@ -125,6 +125,12 @@ class DoubaoDuplexClient(private val context: Context) {
     @Volatile private var muted = false
     @Volatile private var userSpeaking = false
 
+    val isUserSpeaking: Boolean get() = userSpeaking
+
+    /** 等待本地播报缓冲真正放完（最多 [timeoutMs]），用于边聊边学不抢播上一轮回答 */
+    suspend fun awaitAudioPlaybackIdle(timeoutMs: Long = 12_000L): Boolean =
+        audio?.awaitPlaybackIdle(timeoutMs) ?: true
+
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS) // WebSocket 长连接不能设读超时

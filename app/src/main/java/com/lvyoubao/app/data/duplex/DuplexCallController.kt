@@ -131,6 +131,7 @@ class DuplexCallController(
     /** 最近一次念给孩子的原文，用来挡住念题尾音被 ASR 收进来的长回声 */
     private var kidLastSpoken = ""
     private var kidDismissJob: Job? = null
+    private var kidQuizStartJob: Job? = null
     /** 服务端播报看门狗：1.5 秒没进入 SPEAKING 就走本机 TTS，保证「说了必有声音」 */
     private var kidSpeakWatch: Job? = null
     /** 答题期的短 final 合并：服务端偶尔把「第一个」切成「第」+「一个」，先攒一下再判 */
@@ -354,6 +355,14 @@ class DuplexCallController(
         scope.launch { onKidAnswerInternal(option, engine) }
     }
 
+    /** 点卡片小喇叭：重读当前题目 */
+    fun speakCurrentKidQuiz() {
+        val spoken = kidQuizEngine?.currentQuestion?.spoken?.takeIf { it.isNotBlank() }
+            ?: derivedKidQuiz.value?.prompt
+            ?: return
+        speakKidText(spoken)
+    }
+
     /** 点卡片「求助」：老师讲解但本次不得分 */
     fun requestKidHelp() {
         val engine = kidQuizEngine ?: return
@@ -397,21 +406,34 @@ class DuplexCallController(
         )
     }
 
-    /** 一轮正常聊天完成后调用：到点插题（预生成缓存命中则瞬间上屏），用豆包音色念题，卡片上屏 */
+    /** 一轮正常聊天完成后调用：到点才等上一轮真正播完（服务端回 LISTENING 且本地音轨排空）再弹卡念题 */
     private suspend fun maybeStartKidQuiz() {
         val engine = kidQuizEngine ?: return
-        // 下一轮该出题了：趁回答还在播就预生成，别等播完才现算（AI 出题要 1~8 秒）
+        if (engine.awaiting || engine.pending) return
+        // 还不到出题轮次：只需递增轮次计数（顺带预热下一题，如果下一轮到了的话），绝不卡等
+        if (!engine.quizDue()) {
+            engine.onChatTurn()
+            if (engine.quizDue()) {
+                scope.launch { engine.pregenerate() }
+            }
+            return
+        }
+        // 到点出题了：一边预生成题目（通常在回答播报结束前已完成），一边严格等回答彻底播完
         engine.pregenerate()
-        // TurnDone 只代表服务端这一轮生成完了，音频经常还在播。
-        // 卡片和念题必须严格等上一段回答真正播完（状态回到 LISTENING）才出现，否则会抢话。
+        if (!_ui.value.active || kidQuizEngine !== engine) return
         if (client.state.value != DoubaoDuplexClient.State.LISTENING) {
             val listening = withTimeoutOrNull(15_000L) {
                 client.state.first { it == DoubaoDuplexClient.State.LISTENING }
             }
-            // 播报迟迟没结束（挂断中/链路异常）：放弃这次出题，别在错误时机插话
             if (listening == null) return
         }
-        if (kidQuizEngine !== engine) return
+        // 关键：服务端 response.done 时本地队列/AudioTrack 里往往还剩 1~5 秒音频，等排空才不会抢断上一句回答！
+        val drained = client.awaitAudioPlaybackIdle(12_000L)
+        if (!drained || !_ui.value.active || kidQuizEngine !== engine) return
+        if (client.state.value != DoubaoDuplexClient.State.LISTENING || client.isUserSpeaking) {
+            LogStore.log("kid-quiz", "用户已开始下一句，延后本次出题")
+            return
+        }
         val card = engine.onChatTurn() ?: return
         kidDismissJob?.cancel()
         derivedKidQuiz.value = card
@@ -419,13 +441,13 @@ class DuplexCallController(
         val spoken = engine.currentQuestion?.spoken.orEmpty()
         speakKidText(spoken)
         LogStore.log("kid-quiz", "出题：${card.category} · ${card.prompt}")
-        // 生成题目那几秒里孩子抢说的话：念完题（回到 LISTENING）自动当答案判
+        // 生成题目那几秒里孩子抢说的话：念完题（回到 LISTENING 且音轨排空）自动当答案判
         val stash = engine.takeStashedAnswer()
         if (!stash.isNullOrBlank() && !kidJudging) {
             val ready = withTimeoutOrNull(20_000L) {
                 client.state.first { it == DoubaoDuplexClient.State.LISTENING }
             }
-            if (ready != null && kidQuizEngine === engine && engine.awaiting) {
+            if (ready != null && client.awaitAudioPlaybackIdle(8_000L) && kidQuizEngine === engine && engine.awaiting) {
                 LogStore.log("kid-quiz", "全双工抢答自动判题：${stash.take(30)}")
                 onKidAnswerInternal(stash, engine)
             }
@@ -441,6 +463,7 @@ class DuplexCallController(
         NetKeep.release("doubao-call")
         ScreenAwake.unpin("豆包通话")
         kidDismissJob?.cancel()
+        kidQuizStartJob?.cancel()
         kidSpeakWatch?.cancel()
         kidAsrMergeJob?.cancel()
         kidAsrBuffer.clear()
@@ -514,6 +537,7 @@ class DuplexCallController(
     internal suspend fun handleEvent(ev: DoubaoDuplexClient.Event) {
         when (ev) {
             is DoubaoDuplexClient.Event.AsrStarted -> {
+                kidQuizStartJob?.cancel()
                 tracker.onAsrStarted()
                 syncTurns()
             }
@@ -660,7 +684,10 @@ class DuplexCallController(
                             val paths = _ui.value.photos.mapNotNull { it.localPath }
                             onCommitTurn(ev.asr, ev.answer, paths)
                             _ui.update { it.copy(photos = emptyList()) }
-                            scope.launch { maybeStartKidQuiz() }
+                            if (!ev.interrupted) {
+                                kidQuizStartJob?.cancel()
+                                kidQuizStartJob = scope.launch { maybeStartKidQuiz() }
+                            }
                         }
                     }
                 }

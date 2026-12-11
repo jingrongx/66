@@ -79,4 +79,62 @@ data class AiSettings(
     // ===== 应用内更新下载线路 =====
     // gitee=默认国内直连 / github=GitHub 加速代理 / auto=Gitee 优先失败换 GitHub
     val updateSource: String = "gitee",
-)
+) {
+    /** 经典串行通话是否走免按模式（需硅基流动 ASR Key，且通话 ASR 模型未选纯系统离线识别） */
+    fun isCallHandsFreeSupported(): Boolean =
+        asrKey.isNotBlank() && callAsrModel != "system_asr"
+
+    /** 按住说话有效方言模式（优先遵循 voiceAsrModel，留空则沿用全局 dialectMode） */
+    fun effectiveVoiceDialect(): Boolean = when (voiceAsrModel) {
+        "telespeech" -> true
+        "sensevoice", "system_asr" -> false
+        else -> dialectMode
+    }
+
+    /** 经典串行通话有效方言模式（优先遵循 callAsrModel，留空则沿用全局 dialectMode） */
+    fun effectiveCallDialect(): Boolean = when (callAsrModel) {
+        "telespeech" -> true
+        "sensevoice", "system_asr" -> false
+        else -> dialectMode
+    }
+
+    /**
+     * 按场景选择的独立 LLM 模型解析实际请求配置（供按住说话 voiceLlmModel 与经典串行 callLlmModel 共用）。
+     * - 选定当前主服务商模型时直接切换 model；
+     * - 选定其他服务商模型且凭证中心已保存对应 Key 时自动切换服务商端点与密钥；
+     * - 使用自定义聚合网关（presetId="custom"）时直接透传模型代号；
+     * - 目标服务商未填 Key 时安全回落当前主配置，避免无声 401 报错。
+     */
+    fun resolveLlmSettings(overrideModelId: String): AiSettings {
+        val id = overrideModelId.trim()
+        if (id.isEmpty()) return this
+        val (targetPreset, targetModel) = when (id) {
+            "deepseek-flash" -> "deepseek" to "deepseek-flash"
+            "deepseek-v4-pro" -> "deepseek" to "deepseek-v4-pro"
+            "doubao-1.5-pro" -> "doubao" to (savedProviders["doubao"]?.model?.ifBlank { "doubao-1.5-pro-32k" } ?: "doubao-1.5-pro-32k")
+            "glm-5.3-flash" -> "zhipu" to "glm-5.3-flash"
+            "kimi-k2.6" -> "moonshot" to "kimi-k2.6"
+            "qwen3-vl-plus" -> "qwen" to "qwen3-vl-plus"
+            "custom-model" -> "custom" to (savedProviders["custom"]?.model?.ifBlank { model } ?: model)
+            else -> presetId to id
+        }
+        if (targetPreset == presetId) {
+            return if (targetModel.isNotBlank()) copy(model = targetModel) else this
+        }
+        val cred = savedProviders[targetPreset]
+        if (cred != null && (cred.apiKey.isNotBlank() || (targetPreset == "custom" && cred.baseUrl.isNotBlank()))) {
+            val resolvedBase = cred.baseUrl.ifBlank { presetById(targetPreset).baseUrl }
+            val resolvedModel = if (id == "custom-model") cred.model.ifBlank { targetModel } else targetModel
+            return copy(
+                presetId = targetPreset,
+                baseUrl = resolvedBase,
+                apiKey = cred.apiKey,
+                model = resolvedModel.ifBlank { model },
+            )
+        }
+        if (presetId == "custom" && targetModel.isNotBlank()) {
+            return copy(model = targetModel)
+        }
+        return this
+    }
+}

@@ -97,11 +97,14 @@ object LocalCommandRouter {
         return t.contains("电") && (t.contains("剩") || t.contains("够不够"))
     }
 
-    /** 道别短句（连续/语音会话快速收口） */
+    /** 道别/挂断短句（连续对话与经典串行通话快速收口） */
     fun matchByeFast(text: String): Boolean {
         val t = text.trim().trimEnd('。', '！', '!', '.', '，', ',')
         if (t.isEmpty() || t.length > 6) return false
-        return listOf("再见", "拜拜", "退出", "不聊了", "先这样", "告辞", "撤了").any { t == it || t.startsWith(it) }
+        return listOf(
+            "再见", "拜拜", "退出", "不聊了", "先这样", "告辞", "撤了",
+            "挂断", "挂电话", "结束通话", "挂了",
+        ).any { t == it || t.startsWith(it) }
     }
 
     sealed class Outcome {

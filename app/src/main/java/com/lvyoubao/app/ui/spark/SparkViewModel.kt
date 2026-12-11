@@ -42,10 +42,13 @@ import com.lvyoubao.app.ui.common.WakeHub
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
@@ -183,14 +186,29 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
 
     @Volatile private var sparkActive = false
     @Volatile private var classicCallActive = false
+    private val _classicCallHangUp = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
+    val classicCallHangUp: SharedFlow<Unit> = _classicCallHangUp.asSharedFlow()
     @Volatile private var wakeHitAt = 0L
 
-    // 灵动模式的经典串行通话同样支持「儿童边聊边学」：与 ChatViewModel 共用一套
-    // 大模型出题/判题大脑，只是这里的会话、TTS 和状态都归 SparkViewModel 管。
+    // 灵动模式通话与按住说话共用的「边聊边学」大脑
+    private data class KidQuizConfigKey(
+        val enabled: Boolean,
+        val every: Int,
+        val ageStage: String,
+        val subjects: Set<String>,
+        val customTopic: String,
+        val presetId: String,
+        val model: String,
+        val apiKey: String,
+    )
+
     private var kidQuizEngine: KidQuizEngine? = null
+    private var lastKidQuizConfig: KidQuizConfigKey? = null
     private val _kidQuiz = MutableStateFlow<KidQuizUi?>(null)
     val kidQuiz: StateFlow<KidQuizUi?> = _kidQuiz.asStateFlow()
     private var kidDismissJob: Job? = null
+    private var kidQuizStartJob: Job? = null
+    @Volatile private var activeTurnId = 0L
     @Volatile private var kidJudging = false
     private var duplexReplySink: ((String) -> Unit)? = null
 
@@ -249,11 +267,19 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
         runCatching {
             appContext.registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         }
-        viewModelScope.launch { settings.collect { syncWakeEngine() } }
+        viewModelScope.launch {
+            settings.collect { s ->
+                syncKidQuizSettings(s)
+                syncWakeEngine()
+            }
+        }
         viewModelScope.launch { WakeHub.standbyAllowed.collect { syncWakeEngine() } }
     }
 
     fun startDuplexCall() {
+        activeTurnId++
+        kidQuizStartJob?.cancel()
+        kidQuizStartJob = null
         val cur = settings.value
         callController.start(
             settings = cur,
@@ -267,29 +293,62 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
     fun setClassicCallActive(active: Boolean) {
         if (classicCallActive == active) return
         classicCallActive = active
+        activeTurnId++
+        kidQuizStartJob?.cancel()
+        kidQuizStartJob = null
         if (active) {
             TtsPlayer.stop()
             WakeHub.stopStandby()
             WakeHub.cancelOneShot()
         } else {
-            kidDismissJob?.cancel()
-            kidQuizEngine = null
-            _kidQuiz.value = null
             syncWakeEngine()
         }
     }
 
-    private fun ensureKidQuiz(settings: AiSettings) {
-        if (!classicCallActive || !settings.kidLearningEnabled) {
+    private fun syncKidQuizSettings(settings: AiSettings) {
+        if (!settings.kidLearningEnabled) {
+            kidQuizStartJob?.cancel()
+            kidQuizStartJob = null
+            kidDismissJob?.cancel()
+            kidDismissJob = null
             kidQuizEngine = null
+            lastKidQuizConfig = null
             _kidQuiz.value = null
             return
         }
-        if (kidQuizEngine == null) {
+        val key = KidQuizConfigKey(
+            enabled = true,
+            every = settings.kidQuizEvery,
+            ageStage = settings.kidAgeStage,
+            subjects = settings.kidSubjects,
+            customTopic = settings.kidCustomTopic,
+            presetId = settings.presetId,
+            model = settings.model,
+            apiKey = settings.apiKey,
+        )
+        val curEngine = kidQuizEngine
+        if (curEngine == null || (lastKidQuizConfig != key && !curEngine.awaiting && !curEngine.pending)) {
             kidQuizEngine = KidQuizTutor.engine(settings, settings.kidQuizEvery)
-            // 通话刚激活就预生成首题：播报结束的瞬间就能念题，不留 1~8 秒空窗
-            kidQuizEngine?.let { viewModelScope.launch { it.pregenerate() } }
+            lastKidQuizConfig = key
+            if (settings.apiKey.isNotBlank()) {
+                kidQuizEngine?.let { viewModelScope.launch { it.pregenerate() } }
+            }
         }
+    }
+
+    private fun ensureKidQuiz(settings: AiSettings) {
+        syncKidQuizSettings(settings)
+    }
+
+    /** 手动点击题目卡喇叭按钮：立刻重读当前题目 */
+    fun speakCurrentKidQuiz(context: Context) {
+        val spoken = kidQuizEngine?.currentQuestion?.spoken?.takeIf { it.isNotBlank() }
+            ?: _kidQuiz.value?.prompt
+            ?: return
+        ScreenAwake.keepOn()
+        _showEyes.value = false
+        _eyeState.value = SparkEyeState.SPEAKING
+        TtsPlayer.speak(context, spoken)
     }
 
     /** 点选题卡上的选项：与语音作答走同一套大模型判题，答错不解锁 */
@@ -311,16 +370,19 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
      * 出题生成中（pending）也吞：抢说的话先缓存，念完题自动判。
      */
     private suspend fun consumeKidAnswer(text: String): Boolean {
-        if (!classicCallActive) return false
         val cur = settings.value
         ensureKidQuiz(cur)
         val quiz = kidQuizEngine ?: return false
         if (quiz.awaiting) {
+            _showEyes.value = false
+            _statusHint.value = null
             val askHelp = cur.kidHelpEnabled && quiz.isHelpRequest(text)
             submitKidQuiz(appContext, text, quiz, help = askHelp)
             return true
         }
         if (quiz.pending) {
+            _showEyes.value = false
+            _statusHint.value = "题目马上出来，别急哦…"
             quiz.stashAnswer(text)
             LogStore.log("kid-quiz", "灵动出题生成中，缓存抢答：${text.take(30)}")
             return true
@@ -336,6 +398,9 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
     ) {
         if (kidJudging) return
         kidJudging = true
+        _showEyes.value = false
+        _statusHint.value = null
+        _eyeState.value = SparkEyeState.THINKING
         engine.current()?.copy(thinking = true, feedback = if (help) "老师正在讲解…" else "老师想想…")
             ?.let { _kidQuiz.value = it }
         val result: KidAnswerResult = if (help) engine.askHelp() else engine.submit(text)
@@ -345,38 +410,86 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
         if (result.dismissAfterMs > 0) {
             kidDismissJob = viewModelScope.launch {
                 delay(result.dismissAfterMs)
-                if (_kidQuiz.value === result.ui) _kidQuiz.value = null
+                if (_kidQuiz.value === result.ui) {
+                    _kidQuiz.value = null
+                    if (TtsPlayer.state.value is TtsPlayer.State.Idle &&
+                        !_isStreaming.value &&
+                        !holdTalk.state.value.isBusy &&
+                        !callController.ui.value.active
+                    ) {
+                        finishSpeaking()
+                    }
+                }
             }
         }
-        TtsPlayer.speak(context, result.spoken)
+        if (result.spoken.isNotBlank()) {
+            _eyeState.value = SparkEyeState.SPEAKING
+            TtsPlayer.speak(context, result.spoken)
+        } else {
+            finishSpeaking()
+        }
         LogStore.log(
             "kid-quiz",
-            if (help) "灵动经典通话求助讲解（不得分），星星 ${engine.stars}"
-            else "灵动经典通话作答：${text.take(30)} → ${if (result.correct) "答对" else "答错"}，星星 ${engine.stars}",
+            if (help) "灵动边聊边学求助讲解（不得分），星星 ${engine.stars}"
+            else "灵动边聊边学作答：${text.take(30)} → ${if (result.correct) "答对" else "答错"}，星星 ${engine.stars}",
         )
         // 这一题了结了：趁聊天继续的空档把下一题预生成好
         viewModelScope.launch { engine.pregenerate() }
     }
 
-    /** 一轮正常聊天回答播完后调用：到点出题（预生成缓存命中则瞬间上屏）并念题 */
+    /** 等上一轮流式或兜底播报彻底排空后再协调弹出题目卡片并念题，避免抢弹掐断播报 */
+    private fun scheduleKidQuizAfterPlayback(
+        turnId: Long,
+        live: LiveTtsSession?,
+        settingsSnapshot: AiSettings,
+    ) {
+        kidQuizStartJob?.cancel()
+        kidQuizStartJob = viewModelScope.launch {
+            live?.awaitCompleted(60_000L)
+            if (!isActive || turnId != activeTurnId) return@launch
+            if (TtsPlayer.state.value !is TtsPlayer.State.Idle) {
+                TtsPlayer.awaitIdle(60_000L)
+            }
+            if (!isActive || turnId != activeTurnId) return@launch
+            if (_isStreaming.value || holdTalk.state.value.isBusy || callController.ui.value.active) return@launch
+            maybeStartKidQuiz(appContext, settingsSnapshot)
+        }
+    }
+
+    /** 一轮正常聊天回答彻底播完后调用：到点出题（预生成缓存命中则瞬间上屏）并念题 */
     private suspend fun maybeStartKidQuiz(context: Context, settings: AiSettings) {
         ensureKidQuiz(settings)
         val engine = kidQuizEngine ?: return
+        val expectedTurn = activeTurnId
         // 下一轮该出题了：趁现在预生成，别等触发点才现算
         engine.pregenerate()
+        if (expectedTurn != activeTurnId ||
+            _isStreaming.value ||
+            holdTalk.state.value.isBusy ||
+            callController.ui.value.active
+        ) return
+        if (TtsPlayer.state.value !is TtsPlayer.State.Idle) {
+            TtsPlayer.awaitIdle(10_000L)
+        }
+        if (expectedTurn != activeTurnId) return
         val card = engine.onChatTurn() ?: return
         kidDismissJob?.cancel()
+        _showEyes.value = false
+        idleToEyesJob?.cancel()
         _kidQuiz.value = card
         val spoken = engine.currentQuestion?.spoken.orEmpty()
-        TtsPlayer.speak(context, spoken)
-        LogStore.log("kid-quiz", "灵动经典通话出题：${card.category} · ${card.prompt}")
+        if (spoken.isNotBlank()) {
+            _eyeState.value = SparkEyeState.SPEAKING
+            TtsPlayer.speak(context, spoken)
+        }
+        LogStore.log("kid-quiz", "灵动边聊边学出题：${card.category} · ${card.prompt}")
         // 生成题目那 1~8 秒里孩子抢说的话：念完题自动当答案判，不能丢
         val stash = engine.takeStashedAnswer()
         if (!stash.isNullOrBlank() && !kidJudging) {
-            withTimeoutOrNull(20_000L) {
-                TtsPlayer.state.first { it is TtsPlayer.State.Idle }
-            } ?: return
-            if (kidQuizEngine === engine && engine.awaiting) {
+            if (spoken.isNotBlank()) {
+                TtsPlayer.awaitIdle(20_000L)
+            }
+            if (kidQuizEngine === engine && engine.awaiting && expectedTurn == activeTurnId) {
                 LogStore.log("kid-quiz", "灵动抢答自动判题：${stash.take(30)}")
                 submitKidQuiz(appContext, stash, engine)
             }
@@ -447,13 +560,16 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
 
     /** 统一按住说话：与普通/大字模式走同一条 HoldTalkController 管线 */
     fun startHoldTalk(context: Context, onRequestRecordPermission: () -> Unit) {
-        val cur = settings.value
+        val cur = settings.value.let { it.copy(dialectMode = it.effectiveVoiceDialect()) }
+        val holdPrompt = if (_kidQuiz.value != null) "说出你的答案（或点选卡片）" else "我在听，请说话"
         holdTalk.begin(
             context = context,
             settings = cur,
-            prompt = "我在听，请说话",
+            prompt = holdPrompt,
             onBeforeMic = {
                 idleToEyesJob?.cancel()
+                kidQuizStartJob?.cancel()
+                kidQuizStartJob = null
                 _eyeState.value = SparkEyeState.LISTENING
                 _statusHint.value = "正在听你说，松手发送…"
             },
@@ -486,8 +602,9 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
         }
         _eyeState.value = SparkEyeState.THINKING
         _statusHint.value = "正在识别语音…"
+        val voiceSettings = settings.value.let { it.copy(dialectMode = it.effectiveVoiceDialect()) }
         holdTalk.release(
-            settings = settings.value,
+            settings = voiceSettings,
             onTranscript = { clean ->
                 val pending = _pendingPhotos.value
                 _pendingPhotos.value = emptyList()
@@ -511,6 +628,9 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
      * 用户接着说的那句话照常走 answerVoiceQuestion，不用等旧回答流完。
      */
     fun stopAnswering() {
+        activeTurnId++
+        kidQuizStartJob?.cancel()
+        kidQuizStartJob = null
         aiRequestJob?.cancel()
         aiRequestJob = null
         liveTts?.cancel()
@@ -540,7 +660,8 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
             if (consumeKidAnswer(text.trim())) return@launch
             val draft = HotwordCorrector.correct(text.trim())
             val cur = settings.value
-            val canPolish = draft.length >= 4 && cur.apiKey.isNotBlank()
+            val callSettings = cur.resolveLlmSettings(cur.callLlmModel)
+            val canPolish = draft.length >= 4 && callSettings.apiKey.isNotBlank()
 
             if (canPolish && draft.length <= CALL_SYNC_POLISH_MAX) {
                 val facts = memory.profileFacts().take(8).joinToString("；")
@@ -549,14 +670,14 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
                     .joinToString("\n") { m ->
                         (if (m.role == "user") "用户" else "助手") + "：" + m.text.take(80)
                     }
-                val polished = com.lvyoubao.app.data.VoicePolish.correct(cur, draft, recent, facts)
+                val polished = com.lvyoubao.app.data.VoicePolish.correct(callSettings, draft, recent, facts)
                 val finalText = polished ?: draft
                 LogStore.log("call", "短问句同步纠错：$draft → $finalText")
-                answerVoiceQuestion(finalText)
+                answerVoiceQuestion(finalText, isCallTurn = true)
                 return@launch
             }
 
-            answerVoiceQuestion(draft)
+            answerVoiceQuestion(draft, isCallTurn = true)
             if (canPolish) {
                 launch {
                     val facts = memory.profileFacts().take(8).joinToString("；")
@@ -565,7 +686,7 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
                         .joinToString("\n") { m ->
                             (if (m.role == "user") "用户" else "助手") + "：" + m.text.take(80)
                         }
-                    val polished = com.lvyoubao.app.data.VoicePolish.correct(cur, draft, recent, facts)
+                    val polished = com.lvyoubao.app.data.VoicePolish.correct(callSettings, draft, recent, facts)
                         ?: return@launch
                     SparkChatStore.updateLastUser(draft, polished)
                 }
@@ -651,10 +772,26 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
     }
 
     /** 统一问答与本地指令入口 */
-    suspend fun answerVoiceQuestion(clean: String, photos: List<PendingPhoto> = emptyList()) {
+    suspend fun answerVoiceQuestion(
+        clean: String,
+        photos: List<PendingPhoto> = emptyList(),
+        isCallTurn: Boolean = false,
+    ) {
         // 儿童闯关：答题期间这句话只当答案，绝不发给模型（答不对就不能聊）
         if (consumeKidAnswer(clean)) return
         if (LocalCommandRouter.matchByeFast(clean) || RobotIntent.matchEndFast(clean)) {
+            activeTurnId++
+            kidQuizStartJob?.cancel()
+            kidQuizStartJob = null
+            if (isCallTurn || classicCallActive) {
+                val bye = "好的，下次再聊"
+                appendMessage(SparkMessage("user", clean))
+                appendMessage(SparkMessage("assistant", bye))
+                speakHint(appContext, bye)
+                TtsPlayer.awaitIdle(5_000L)
+                if (classicCallActive) _classicCallHangUp.tryEmit(Unit)
+                return
+            }
             TtsPlayer.stop()
             WakeHub.cancelOneShot()
             _eyeState.value = SparkEyeState.IDLE
@@ -669,12 +806,14 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
         _showEyes.value = false
         _eyeState.value = SparkEyeState.THINKING
 
+        val curSettings = settings.value
         val outcome = LocalCommandRouter.tryHandle(
             context = appContext,
-            settings = settings.value,
+            settings = curSettings,
             text = clean,
             noteStore = notes,
             memoryStore = memory,
+            isContinuousActive = isCallTurn || classicCallActive,
             host = object : LocalCommandRouter.Host {
                 override fun onStatusHint(hint: String?) {
                     _statusHint.value = hint
@@ -691,6 +830,7 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
 
         when (outcome) {
             is LocalCommandRouter.Outcome.Replied -> {
+                val turnId = ++activeTurnId
                 appendMessage(SparkMessage("assistant", outcome.displayText, hanziCard = outcome.hanzi))
                 _eyeState.value = SparkEyeState.IDLE
                 if (outcome.hanzi != null) {
@@ -698,22 +838,32 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
                     // 用户看够了点右上角眼睛图标手动回去。
                     idleToEyesJob?.cancel()
                     ScreenAwake.keepOn()
-                } else if (outcome.shouldSpeak) {
-                    speakHint(appContext, outcome.spokenText)
                 } else {
-                    finishSpeaking()
+                    if (outcome.shouldSpeak) {
+                        speakHint(appContext, outcome.spokenText)
+                    } else {
+                        finishSpeaking()
+                    }
+                    scheduleKidQuizAfterPlayback(turnId, live = null, settingsSnapshot = curSettings)
                 }
             }
             is LocalCommandRouter.Outcome.StopConversationRequested -> {
+                activeTurnId++
+                kidQuizStartJob?.cancel()
+                kidQuizStartJob = null
                 appendMessage(SparkMessage("assistant", outcome.replyText))
                 _eyeState.value = SparkEyeState.IDLE
                 speakHint(appContext, outcome.replyText)
+                if (isCallTurn || classicCallActive) {
+                    TtsPlayer.awaitIdle(5_000L)
+                    if (classicCallActive) _classicCallHangUp.tryEmit(Unit)
+                }
             }
             is LocalCommandRouter.Outcome.LookRequested -> {
                 executeLook(appContext, outcome.userAsk, attachToLastUser = true)
             }
             LocalCommandRouter.Outcome.NotHandled -> {
-                sendAiRequest(appContext, clean, photos.map { it.dataUrl })
+                sendAiRequest(appContext, clean, photos.map { it.dataUrl }, isCallTurn = isCallTurn)
             }
         }
     }
@@ -787,7 +937,11 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
         userText: String,
         imageDataUrls: List<String>,
         reuseLastAssistant: Boolean = false,
+        isCallTurn: Boolean = false,
     ) {
+        val turnId = ++activeTurnId
+        kidQuizStartJob?.cancel()
+        kidQuizStartJob = null
         aiRequestJob?.cancel()
         liveTts?.cancel()
         liveTts = null
@@ -800,7 +954,10 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
         val tEnter = SystemClock.elapsedRealtime()
 
         val requestJob = viewModelScope.launch(Dispatchers.IO) {
-            val curSettings = repo.settings.firstOrNull() ?: AiSettings()
+            val rawSettings = repo.settings.firstOrNull() ?: AiSettings()
+            val curSettings = rawSettings.resolveLlmSettings(
+                if (isCallTurn) rawSettings.callLlmModel else rawSettings.voiceLlmModel,
+            )
             if (curSettings.apiKey.isBlank()) {
                 _eyeState.value = SparkEyeState.IDLE
                 _isStreaming.value = false
@@ -852,6 +1009,7 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
 
             val fullPayload = listOfNotNull(
                 OutMessage("system", systemPrompt),
+                if (isCallTurn) OutMessage("system", AiClient.voiceCallRule()) else null,
                 if (contextInfo.isNotBlank()) OutMessage("system", "【情境】\n$contextInfo") else null,
                 // 联网能力声明跟随全局开关（v0.9.80 及之前灵动模式硬编码关搜索，模型同样自称"无法联网"）
                 AiClient.webSearchRule(curSettings)?.let { OutMessage("system", it) },
@@ -884,8 +1042,6 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
                         if (_eyeState.value == SparkEyeState.SPEAKING && TtsPlayer.state.value is TtsPlayer.State.Idle) {
                             finishSpeaking()
                         }
-                        // 等整句回答播完再念题，避免出题播报掐掉半截回答
-                        maybeStartKidQuiz(appContext, curSettings)
                     }
                 }
                 liveTts = session
@@ -894,7 +1050,7 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
 
             AiClient(curSettings).chat(
                 messages = fullPayload,
-                thinking = curSettings.thinking,
+                thinking = if (isCallTurn) false else curSettings.thinking,
                 searchEnabled = curSettings.searchEnabled,
                 // 始终传执行器：DeepSeek 联网工具（deepseek_web_search 等）由 AiClient 内部拦截执行，
                 // POI/路线走 AppTools——executor 为 null 时模型发起的工具调用会被静默丢弃
@@ -928,8 +1084,10 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
                     val spoke = live.awaitSpoken(4_000)
                     if (!spoke && finalAnswer.isNotBlank()) {
                         if (liveTts === live) liveTts = null
+                        _eyeState.value = SparkEyeState.SPEAKING
                         TtsPlayer.speak(appContext, finalAnswer)
                     }
+                    scheduleKidQuizAfterPlayback(turnId, live = live, settingsSnapshot = rawSettings)
                     LogStore.log("ai", "全文完成 总耗时 ${SystemClock.elapsedRealtime() - tEnter}ms（${finalAnswer.length} 字）")
                 },
                 onFailure = { err ->
@@ -958,7 +1116,8 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
             if (TtsPlayer.state.value is TtsPlayer.State.Idle &&
                 _eyeState.value == SparkEyeState.IDLE &&
                 !holdTalk.state.value.isBusy &&
-                !callController.ui.value.active
+                !callController.ui.value.active &&
+                _kidQuiz.value == null
             ) {
                 _showEyes.value = true
             }
@@ -1000,7 +1159,7 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
             config = WakeHub.StandbyConfig(
                 sensitivity = cur.voiceBargeIn,
                 asrKey = cur.asrKey,
-                dialect = cur.dialectMode,
+                dialect = cur.effectiveVoiceDialect(),
                 aiSettings = cur,
                 amapKey = cur.amapKey,
                 preferDirectCall = cur.wakeAction == "call",

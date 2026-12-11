@@ -125,6 +125,7 @@ internal class DuplexAudioEngine(
         val track: AudioTrack,
         val sampleRate: Int,
         val upsampleTo48k: Boolean,
+        @Volatile var writtenFrames: Long = 0L,
     )
 
     private data class RoutePlan(
@@ -181,6 +182,9 @@ internal class DuplexAudioEngine(
     private val playLock = Any()
     private var activePlayback: PlaybackTrack? = null
     private var playCarrySample: Short = 0
+    @Volatile private var writingPlaybackChunk = false
+    @Volatile private var playbackEpoch = 0L
+    @Volatile private var lastWriteDoneMs = 0L
 
     // 软件回声消除：卓易通容器下系统 AEC 不可用、播放走 USAGE_MEDIA 无硬件参考线，
     // 只能自己把下行播报作为参考从上行里抵消，才能同时保住免提外放与语音打断。
@@ -679,6 +683,8 @@ internal class DuplexAudioEngine(
 
     private fun releasePlaybackTrack() {
         val old = synchronized(playLock) {
+            playbackEpoch++
+            writingPlaybackChunk = false
             val prev = activePlayback
             activePlayback = null
             playCarrySample = 0
@@ -713,6 +719,7 @@ internal class DuplexAudioEngine(
                 val (payload, target) = synchronized(playLock) {
                     val active = activePlayback ?: return@synchronized null to null
                     val pcm = pcmQueue.poll() ?: return@synchronized null to active
+                    writingPlaybackChunk = true
                     val bytes = if (active.upsampleTo48k) {
                         val (up, nextCarry) = upsample24kTo48k(pcm, playCarrySample)
                         playCarrySample = nextCarry
@@ -726,15 +733,21 @@ internal class DuplexAudioEngine(
                     delay(10)
                     continue
                 }
-                var offset = 0
-                while (offset < payload.size && isActive && !stopped) {
-                    val current = synchronized(playLock) { activePlayback }
-                    if (current !== target) break
-                    val w = runCatching {
-                        target.track.write(payload, offset, payload.size - offset, AudioTrack.WRITE_BLOCKING)
-                    }.getOrDefault(-1)
-                    if (w <= 0) break
-                    offset += w
+                try {
+                    var offset = 0
+                    while (offset < payload.size && isActive && !stopped) {
+                        val current = synchronized(playLock) { activePlayback }
+                        if (current !== target) break
+                        val w = runCatching {
+                            target.track.write(payload, offset, payload.size - offset, AudioTrack.WRITE_BLOCKING)
+                        }.getOrDefault(-1)
+                        if (w <= 0) break
+                        offset += w
+                        target.writtenFrames += w / 2L
+                    }
+                    lastWriteDoneMs = System.currentTimeMillis()
+                } finally {
+                    writingPlaybackChunk = false
                 }
             }
         }
@@ -783,9 +796,11 @@ internal class DuplexAudioEngine(
     /** 插话打断：立刻停掉当前播报，丢弃未播缓冲（对应 response.cancel 的本地侧） */
     fun flushPlayback() {
         val track = synchronized(playLock) {
+            playbackEpoch++
             pcmQueue.clear()
             playCarrySample = 0
-            activePlayback?.track
+            writingPlaybackChunk = false
+            activePlayback?.also { it.writtenFrames = 0L }?.track
         }
         // 插话打断：丢弃旧参考并复位滤波器，否则用户插话会被旧参考当成回声抵消掉
         softwareAec.reset()
@@ -798,6 +813,53 @@ internal class DuplexAudioEngine(
         } catch (e: IllegalStateException) {
             Log.w(TAG, "flushPlayback 异常", e)
         }
+    }
+
+    /**
+     * 等待下行队列与 AudioTrack 内部硬件缓冲真正播完（最多 [timeoutMs]）。
+     * 服务端发送 response.done 时本地缓冲里常还有 1~5 秒回答尚未出声，
+     * 边聊边学出题必须等它排空，避免上一句回答还没念完就被新卡片和念题掐断。
+     * 返回 true=正常播完并排空；false=中途被打断/停止/超时。
+     */
+    suspend fun awaitPlaybackIdle(timeoutMs: Long = 12_000L): Boolean {
+        val startEpoch = synchronized(playLock) { playbackEpoch }
+        val deadline = System.currentTimeMillis() + timeoutMs
+        var lastHead = -1L
+        var stableMs = 0L
+        while (!stopped && System.currentTimeMillis() < deadline) {
+            val curEpoch = synchronized(playLock) { playbackEpoch }
+            if (curEpoch != startEpoch) return false
+            val (emptyQueue, target) = synchronized(playLock) {
+                (pcmQueue.isEmpty() && !writingPlaybackChunk) to activePlayback
+            }
+            if (!emptyQueue) {
+                lastHead = -1L
+                stableMs = 0L
+                delay(40)
+                continue
+            }
+            if (target == null || target.writtenFrames == 0L) {
+                return true
+            }
+            val head = runCatching { target.track.playbackHeadPosition.toLong() }.getOrDefault(-1L)
+            val playState = runCatching { target.track.playState }.getOrDefault(AudioTrack.PLAYSTATE_STOPPED)
+            if (playState != AudioTrack.PLAYSTATE_PLAYING || head < 0L) {
+                return true
+            }
+            if (head != lastHead) {
+                lastHead = head
+                stableMs = 0L
+            } else {
+                stableMs += 40L
+            }
+            val sinceLastWrite = System.currentTimeMillis() - lastWriteDoneMs
+            // 队列已空且播放头稳定不再前进（说明 AudioTrack 缓冲区已彻底播完）且距最后一次写完至少 140ms
+            if (stableMs >= 160L && sinceLastWrite >= 140L) {
+                return true
+            }
+            delay(40)
+        }
+        return false
     }
 
     fun stop() {

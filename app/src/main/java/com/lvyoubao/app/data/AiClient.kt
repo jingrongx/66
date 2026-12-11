@@ -1435,6 +1435,13 @@ class AiClient(private val settings: AiSettings) {
             return "【回答详略 · 用户设置】$body 本条优先级最高，与基础提示词里任何长度/条数要求冲突时以本条为准；但地点位置类问题任何时候都是 1-2 句短答，不受本条影响。"
         }
 
+        /**
+         * 实时语音通话口语指令：经典串行通话期间追加注入，让回复风格对齐豆包全双工，
+         * 简短口语化、直击结论、不写 Markdown 或冗余编号，加快首句起播并更符合耳听节奏。
+         */
+        fun voiceCallRule(): String =
+            "【实时语音通话模式】用户正在与你免按实时通话、靠耳朵听回答：请用自然口语直接回答，先给核心结论，通常控制在 1~3 句简短话内；避免长篇铺陈、Markdown 标记、表格或逐条编号列表（除非用户明确要求分步列举）。"
+
         /** JSON 字符串转义还原：流式 answer 剥壳与宽容解析共用 */
         private fun unescapeJson(s: String): String {
             val sb = StringBuilder(s.length)

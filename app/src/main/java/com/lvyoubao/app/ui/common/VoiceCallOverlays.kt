@@ -84,6 +84,8 @@ data class HandsFreeUi(
     val supported: Boolean,
     val asrKey: String,
     val dialect: Boolean,
+    /** 允许的语音打断灵敏度（0=半双工，1/2=按硬件AEC/耳机自动启用语音打断） */
+    val bargeInSensitivity: Int = 1,
     /** 语义完整性裁决：true=完整 false=不完整 null=判不了（继续等静默预算） */
     val onJudge: suspend (String) -> Boolean?,
     /** 一轮话说完（可能多段拼接，已过过滤与裁决），调用方负责发送 */
@@ -100,10 +102,11 @@ data class HandsFreeUi(
  * 横屏小屏（如灵动模式 308×240）改成「左题目 / 右两个选项」的横向排布，别把挂断键顶出屏。
  */
 @Composable
-private fun KidQuizCard(
+fun KidQuizCard(
     quiz: KidQuizUi,
     onAnswer: (String) -> Unit,
     onHelp: (() -> Unit)? = null,
+    onSpeakQuiz: (() -> Unit)? = null,
 ) {
     BoxWithConstraints(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
@@ -263,6 +266,21 @@ private fun KidQuizCard(
                             )
                         }
                         Spacer(Modifier.weight(1f))
+                        if (onSpeakQuiz != null) {
+                            IconButton(
+                                onClick = onSpeakQuiz,
+                                enabled = !quiz.thinking,
+                                modifier = Modifier.size(28.dp),
+                            ) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_lt_speaker),
+                                    contentDescription = "朗读题目",
+                                    tint = onContainer.copy(alpha = 0.85f),
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                            Spacer(Modifier.width(4.dp))
+                        }
                         Text(
                             "★ ${quiz.stars} 颗星",
                             fontSize = 14.sp,
@@ -348,6 +366,8 @@ fun DoubaoCallOverlay(
     kidQuiz: KidQuizUi? = null,
     onKidAnswer: (String) -> Unit = {},
     onKidHelp: (() -> Unit)? = null,
+    onSpeakQuiz: (() -> Unit)? = null,
+    statusTextOverride: String? = null,
 ) {
     val baseMs = remember(startedAtMs) {
         if (startedAtMs > 0L) startedAtMs else System.currentTimeMillis()
@@ -363,7 +383,7 @@ fun DoubaoCallOverlay(
             seconds.value = ((System.currentTimeMillis() - baseMs) / 1000L).toInt().coerceAtLeast(0)
         }
     }
-    val statusText = when (state) {
+    val statusText = statusTextOverride ?: when (state) {
         DoubaoDuplexClient.State.CONNECTING -> "正在连接…"
         DoubaoDuplexClient.State.CONNECTED -> "已连接，正在建立会话…"
         DoubaoDuplexClient.State.LISTENING -> "正在听你说"
@@ -504,7 +524,12 @@ fun DoubaoCallOverlay(
             }
 
             if (kidQuiz != null) {
-                KidQuizCard(quiz = kidQuiz, onAnswer = onKidAnswer, onHelp = onKidHelp)
+                KidQuizCard(
+                    quiz = kidQuiz,
+                    onAnswer = onKidAnswer,
+                    onHelp = onKidHelp,
+                    onSpeakQuiz = onSpeakQuiz,
+                )
             }
 
             if (photos.isNotEmpty()) {
@@ -642,12 +667,14 @@ fun SerialCallOverlay(
     kidQuiz: KidQuizUi? = null,
     onKidAnswer: (String) -> Unit = {},
     onKidHelp: (() -> Unit)? = null,
+    onSpeakQuiz: (() -> Unit)? = null,
     onCallActiveChange: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var speakerphone by remember(defaultSpeakerphone) { mutableStateOf(defaultSpeakerphone) }
     DisposableEffect(Unit) {
+        TtsPlayer.stop()
         TtsPlayer.setCallMode(true, context, speakerphone)
         WakeHub.stopStandby()
         onCallActiveChange(true)
@@ -660,6 +687,7 @@ fun SerialCallOverlay(
 
     val hfSupported = handsFree != null && handsFree.supported
     var hfBrokenMsg by remember { mutableStateOf<String?>(null) }
+    var speechPhase by remember { mutableStateOf(CallSpeechPhase.LISTENING) }
     // 「这句话没进对话」的短时提示（太弱/转写失败）：说完没反应是最像 bug 的体验，必须给反馈
     var hfNoticeMsg by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(hfNoticeMsg) {
@@ -668,16 +696,32 @@ fun SerialCallOverlay(
             hfNoticeMsg = null
         }
     }
+    val hasSystemAec = remember { android.media.audiofx.AcousticEchoCanceler.isAvailable() }
+    val audioManager = remember {
+        context.getSystemService(android.content.Context.AUDIO_SERVICE) as? android.media.AudioManager
+    }
+    val hasExternalOutput = audioManager?.let {
+        com.lvyoubao.app.data.CallAudioRouter.hasExternalAudioOutput(it)
+    } ?: false
+    val canSafeBargeIn = !speakerphone || hasExternalOutput ||
+        (hasSystemAec && !com.lvyoubao.app.data.DeviceProfile.isLandscapeRobot)
+    val effectiveBargeIn = if (canSafeBargeIn) {
+        (handsFree?.bargeInSensitivity ?: 0).coerceAtLeast(0)
+    } else {
+        0
+    }
     // 免按引擎：整场挂在麦上（退出只认挂断），生命周期跟通话界面走
-    DisposableEffect(handsFree?.asrKey, handsFree?.dialect) {
+    DisposableEffect(handsFree?.asrKey, handsFree?.dialect, effectiveBargeIn) {
         hfBrokenMsg = null
         hfNoticeMsg = null
-        val session = if (hfSupported && handsFree != null) {
+        speechPhase = CallSpeechPhase.LISTENING
+        val session = if (hfSupported) {
             HandsFreeCallSession(
                 context = context,
                 scope = scope,
                 asrKey = handsFree.asrKey,
                 dialect = handsFree.dialect,
+                bargeInSensitivity = effectiveBargeIn,
                 judgeCompleteness = { text -> handsFree.onJudge(text) },
                 listener = object : HandsFreeCallSession.Listener {
                     override fun onTranscript(text: String) {
@@ -687,6 +731,10 @@ fun SerialCallOverlay(
 
                     override fun onInterrupt() {
                         handsFree.onInterrupt()
+                    }
+
+                    override fun onPhase(phase: CallSpeechPhase) {
+                        speechPhase = phase
                     }
 
                     override fun onBroken(message: String) {
@@ -732,6 +780,13 @@ fun SerialCallOverlay(
         } else {
             DoubaoDuplexClient.State.LISTENING
         }
+        val serialStatus = when {
+            sending -> "正在帮你想…"
+            ttsSpeaking -> if (effectiveBargeIn > 0) "正在回答 · 可直接说话打断" else "正在回答…"
+            speechPhase == CallSpeechPhase.HEARING -> "正在听你说…"
+            speechPhase == CallSpeechPhase.RECOGNIZING -> "正在识别…"
+            else -> "正在听你说"
+        }
         DoubaoCallOverlay(
             state = duplexState,
             turns = turns,
@@ -753,6 +808,8 @@ fun SerialCallOverlay(
             kidQuiz = kidQuiz,
             onKidAnswer = onKidAnswer,
             onKidHelp = onKidHelp,
+            onSpeakQuiz = onSpeakQuiz,
+            statusTextOverride = serialStatus,
         )
     } else {
         // ---------- 降级：没配云端 ASR，按住说话旧界面 ----------
@@ -774,6 +831,10 @@ fun SerialCallOverlay(
             showPhotoActions = showPhotoActions,
             holdState = holdState,
             defaultSpeakerphone = defaultSpeakerphone,
+            kidQuiz = kidQuiz,
+            onKidAnswer = onKidAnswer,
+            onKidHelp = onKidHelp,
+            onSpeakQuiz = onSpeakQuiz,
         )
     }
 }
@@ -805,6 +866,8 @@ fun VoiceCallOverlay(
     kidQuiz: KidQuizUi? = null,
     onKidAnswer: (String) -> Unit = {},
     onKidHelp: (() -> Unit)? = null,
+    onSpeakQuiz: (() -> Unit)? = null,
+    statusTextOverride: String? = null,
 ) {
     val context = LocalContext.current
     var speakerphone by remember(defaultSpeakerphone) { mutableStateOf(defaultSpeakerphone) }
@@ -968,7 +1031,12 @@ fun VoiceCallOverlay(
             }
 
             if (kidQuiz != null) {
-                KidQuizCard(quiz = kidQuiz, onAnswer = onKidAnswer, onHelp = onKidHelp)
+                KidQuizCard(
+                    quiz = kidQuiz,
+                    onAnswer = onKidAnswer,
+                    onHelp = onKidHelp,
+                    onSpeakQuiz = onSpeakQuiz,
+                )
             }
 
             Surface(

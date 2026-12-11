@@ -45,12 +45,15 @@ class ContinuousConversation(
         fun onSpeechStart() {}
 
         /** 一段完整语音（WAV 16k 单声道，调用方负责上传 ASR 并删除文件） */
-        /**
-         * 一段话录完。snrDb = 本段峰值 - 开口前环境底噪：
-         * 单麦没有波束成形，这是「说话人离得多近/多响」最靠谱的代理——
-         * 近讲 25~40dB，隔一个房间或电视串音通常 < 12dB。
-         */
         fun onUtterance(wav: File, snrDb: Float)
+
+        /** 带采集期标记的语音交付：duringTts=true 表示录音起始于播报中或播后黑窗内 */
+        fun onUtteranceWithMeta(wav: File, snrDb: Float, duringTts: Boolean) {
+            onUtterance(wav, snrDb)
+        }
+
+        /** 一段话录入完成（在交付 ASR 前通知，界面可立刻切换为「正在识别…」） */
+        fun onSpeechEnd() {}
 
         /** 播报中被真人开口打断（调用方应立刻停 TTS/取消在途回答） */
         fun onBargeIn()
@@ -112,6 +115,15 @@ class ContinuousConversation(
          * RNNoise 不可用时 denoiseVad = -1，自动放行，不会把耳朵堵死。
          */
         val standbyVadMin: Float = 0.45f,
+        /** 起振需要的连续人声帧数（80ms/帧：待机 3=240ms 防误触；通话 2=160ms 保首字） */
+        val onsetRunFrames: Int = ONSET_RUN_STANDBY,
+        /**
+         * 维持说话的滞后余量（dB）：起振后允许说话音量比起振门限回落这么多仍判为在说话，
+         * 防止句子中段音节变轻就被误判为停顿而提前截断。
+         */
+        val sustainMarginDb: Float = 0f,
+        /** 说话期间的 RNNoise 人声概率保活门槛：模型确认仍在说人话时绝不轻易断句 */
+        val sustainVadMin: Float = 0.40f,
     )
 
     companion object {
@@ -125,9 +137,59 @@ class ContinuousConversation(
         private const val ONSET_RUN_STANDBY = 3          // 待机档连续 3 帧（240ms）：配合模型概率去抖，压掉直播里的短促气口
         private const val ONSET_RUN_TTS = 3              // 播报中连续 3 帧才算真人（240ms，防回声误触发）
         private const val MIN_ABS_ONSET_DB = -45f        // 安静房间的绝对起点
-        private const val BARGE_ABS_DB_STD = -35f        // 打断绝对阈值（标准档）
-        private const val BARGE_ABS_DB_HOT = -42f        // 打断绝对阈值（灵敏档）
+        private const val BARGE_ABS_DB_STD = -32f        // 打断绝对阈值（标准档）
+        private const val BARGE_ABS_DB_HOT = -40f        // 打断绝对阈值（灵敏档）
         private const val MAX_READ_ERRORS = 60           // 连续读失败 ~5 秒判麦克风被占
+
+        /**
+         * 48k → 16k 带轻度抗混叠低通平滑的 3 倍降采样（5-tap [1,2,3,2,1]/9）；
+         * 其它整数倍退回等权均值。抑制高频混叠噪声，提升云端 ASR 清辅音识别率。
+         */
+        internal fun downsampleBlock(src: ShortArray, factor: Int): ShortArray {
+            val outSamples = src.size / factor
+            val out = ShortArray(outSamples)
+            if (factor == 3 && src.size >= 5) {
+                for (o in 0 until outSamples) {
+                    val c = o * 3 + 1
+                    val s0 = src[(c - 2).coerceAtLeast(0)].toInt()
+                    val s1 = src[c - 1].toInt()
+                    val s2 = src[c].toInt()
+                    val s3 = src[(c + 1).coerceAtMost(src.lastIndex)].toInt()
+                    val s4 = src[(c + 2).coerceAtMost(src.lastIndex)].toInt()
+                    val v = (s0 + s1 * 2 + s2 * 3 + s3 * 2 + s4) / 9
+                    out[o] = v.coerceIn(-32768, 32767).toShort()
+                }
+                return out
+            }
+            var i = 0
+            var o = 0
+            while (i + factor <= src.size) {
+                var sum = 0
+                var k = 0
+                while (k < factor) {
+                    sum += src[i + k]
+                    k++
+                }
+                out[o] = (sum / factor).coerceIn(-32768, 32767).toShort()
+                o++
+                i += factor
+            }
+            return out
+        }
+
+        /** 软静默黑窗是否应提前起振：突发明显回升，或连续 2 帧稳定达到起振门槛且像人声 */
+        internal fun shouldSoftListenTrigger(
+            sinceTtsEndMs: Long,
+            db: Float,
+            lastDb: Float,
+            bargeOnsetDb: Float,
+            voiceLike: Boolean,
+            consecutiveVoiceFrames: Int,
+        ): Boolean {
+            if (sinceTtsEndMs < 160L || !voiceLike || db < bargeOnsetDb) return false
+            val rising = lastDb > -110f && db > lastDb + 2.0f
+            return rising || consecutiveVoiceFrames >= 2
+        }
     }
 
     private val stateLock = Any()
@@ -176,10 +238,13 @@ class ContinuousConversation(
         )
 
     @Volatile private var activeRate = SAMPLE_RATE
+    @Volatile private var cfgStartOffset = 0
+    @Volatile private var needCfgFallback = false
 
     private var record: AudioRecord? = null
     private var echoCanceler: AcousticEchoCanceler? = null
     private var noiseSuppressor: NoiseSuppressor? = null
+    private var denoiseSession: RnNoise.Session? = null
     private var startThread: Thread? = null
     private var audioThread: Thread? = null
 
@@ -197,6 +262,9 @@ class ContinuousConversation(
         val last = lastVoiceAt
         return if (last == 0L) Long.MAX_VALUE else SystemClock.elapsedRealtime() - last
     }
+
+    /** 当前是否正在采集说话段或处于起振积累中（供会话层防抢发后半句） */
+    fun isSpeakingNow(): Boolean = inSpeech || voiceRun > 0
 
     /** 空转惩罚：待机起振门槛临时抬高的幅度（dB）与截止时刻 */
     @Volatile private var onsetBoostDb = 0f
@@ -229,6 +297,8 @@ class ContinuousConversation(
     /** 播后黑窗内攒的帧：真人一开口就整段带回，不再吞掉头几个字 */
     private val blackoutFrames = ArrayDeque<ShortArray>()
     private var lastBlackoutDb = -120f
+    private var blackoutRun = 0
+    private var segmentStartedFromTts = false
     private var lastClipLogAt = 0L
 
     // 100Hz 一阶高通的状态（去空调/桌面震动/手持低频轰鸣）
@@ -262,6 +332,8 @@ class ContinuousConversation(
         synchronized(stateLock) {
             if (running || starting) return
             stopRequested = false
+            cfgStartOffset = 0
+            needCfgFallback = false
             starting = true
             startThread = thread(name = "conv-start") {
                 try {
@@ -301,7 +373,10 @@ class ContinuousConversation(
         var lastError = "这台设备的麦克风参数读不出来，连续对话用不了"
         var opened: AudioRecord? = null
         var openedCfg: CaptureCfg? = null
-        for (cfg in captureOrder()) {
+        val order = captureOrder()
+        val startIdx = cfgStartOffset.coerceIn(0, order.lastIndex)
+        for (idx in startIdx until order.size) {
+            val cfg = order[idx]
             if (stopRequested) return "已取消启动"
             val minBuf = AudioRecord.getMinBufferSize(
                 cfg.rate,
@@ -357,6 +432,7 @@ class ContinuousConversation(
             }
             opened = rec
             openedCfg = cfg
+            cfgStartOffset = idx
             break
         }
         val cfg = openedCfg ?: return lastError
@@ -366,11 +442,14 @@ class ContinuousConversation(
             releaseAudioHandles(rec, null, null)
             return "已取消启动"
         }
-        if (config.denoise) {
-            // 懒加载：第一次开麦才加载 .so，失败也只是没有降噪
-            if (!RnNoise.ensure()) LogStore.log("conv", "降噪不可用，按原始音频继续")
-        }
+        val sessionDenoise = if (config.denoise) {
+            // 为本次会话建独立 RNNoise 状态机，避免多个会话或重采样切换间残留噪声估计
+            RnNoise.createSession().also {
+                if (it == null) LogStore.log("conv", "降噪不可用，按原始音频继续")
+            }
+        } else null
         if (stopRequested) {
+            runCatching { sessionDenoise?.close() }
             releaseAudioHandles(rec, null, null)
             return "已取消启动"
         }
@@ -398,9 +477,12 @@ class ContinuousConversation(
                 activeRate = cfg.rate
                 echoCanceler = aec
                 noiseSuppressor = ns
+                denoiseSession?.close()
+                denoiseSession = sessionDenoise
                 noiseFloorDb = -60f
                 denoiseVad = -1f
                 voiceRun = 0
+                blackoutRun = 0
                 inSpeech = false
                 readErrors = 0
                 lastActivityAt = SystemClock.elapsedRealtime()
@@ -413,6 +495,7 @@ class ContinuousConversation(
             }
         }
         if (aborted) {
+            runCatching { sessionDenoise?.close() }
             releaseAudioHandles(rec, aec, ns)
             return "已取消启动"
         }
@@ -425,20 +508,24 @@ class ContinuousConversation(
         val rec: AudioRecord?
         val aec: AcousticEchoCanceler?
         val ns: NoiseSuppressor?
+        val ds: RnNoise.Session?
         val wasActive: Boolean
         synchronized(stateLock) {
             wasActive = running || starting || record != null
             stopRequested = true
             running = false
+            needCfgFallback = false
             st = startThread
             at = audioThread
             rec = record
             aec = echoCanceler
             ns = noiseSuppressor
+            ds = denoiseSession
             audioThread = null
             record = null
             echoCanceler = null
             noiseSuppressor = null
+            denoiseSession = null
         }
         if (!wasActive) {
             LogStore.log("conv", "stop 跳过：会话未启动")
@@ -453,6 +540,7 @@ class ContinuousConversation(
         if (at != null && at !== Thread.currentThread()) {
             runCatching { at.join(1500) }
         }
+        runCatching { ds?.close() }
         runCatching { aec?.release() }
         runCatching { ns?.release() }
         runCatching { rec?.release() }
@@ -465,8 +553,10 @@ class ContinuousConversation(
             ttsStartedAt = SystemClock.elapsedRealtime()
             blackoutFrames.clear()
             lastBlackoutDb = -120f
+            blackoutRun = 0
         } else {
             ttsEndedAt = SystemClock.elapsedRealtime()
+            blackoutRun = 0
         }
         if (ttsActive != active) {
             ttsActive = active
@@ -498,6 +588,10 @@ class ContinuousConversation(
     private fun captureLoop() {
         val factor = (activeRate / SAMPLE_RATE).coerceAtLeast(1)
         val raw = ShortArray(FRAME_SAMPLES * factor)
+        var framesInSec = 0
+        var clipFramesInSec = 0
+        var saturatedSec = 0
+        var shouldFallback = false
         try {
             while (running) {
                 // AudioRecord 常短读：补齐一整帧（80ms）再判活，帧长稳定 VAD 才准
@@ -522,44 +616,64 @@ class ContinuousConversation(
                     continue
                 }
                 readErrors = 0
-                repairClipping(raw)
-                // 降噪必须在 48k 原始域上做（RNNoise 的模型就是按 48k/10ms 训练的），
-                // 处理完再降到 16k 给 VAD 与 WAV。降噪后的电平才是「人说话 vs 电视在响」
-                // 能分得开的依据——不降噪时底噪一抬到 -24dBFS，峰值回落判据就永远不成立。
-                if (RnNoise.enabled) {
-                    denoiseVad = RnNoise.processInPlace(raw, activeRate)
-                    RnNoise.takeStats()?.let { LogStore.log("denoise", it) }
+                val clippedCount = repairClipping(raw)
+                framesInSec++
+                if (clippedCount > raw.size / 40) clipFramesInSec++
+                // 连续 3 秒大面积削顶且还有下一路可用配置时自动换源（避免 0dBFS 方波喂死 ASR）
+                if (framesInSec >= 12) {
+                    if (clipFramesInSec >= 6) saturatedSec++ else saturatedSec = 0
+                    framesInSec = 0
+                    clipFramesInSec = 0
+                    if (saturatedSec >= 3 && cfgStartOffset < captureOrder().lastIndex) {
+                        LogStore.log("conv", "采集连续削顶，自动降级切换下一路采集源")
+                        shouldFallback = true
+                        running = false
+                        break
+                    }
                 }
+                denoiseVad = denoiseSession?.processInPlace(raw, activeRate) ?: -1f
                 processFrame(if (factor == 1) raw else downsampleTo16k(raw, factor), FRAME_SAMPLES)
             }
         } finally {
-            // 若采集循环因错误自行退出而外部未先调用 stop()，确保自身把 AudioRecord 释掉
+            // 若采集循环因错误或换源自行退出而外部未先调用 stop()，确保自身把 AudioRecord 释掉
             val rec: AudioRecord?
             val aec: AcousticEchoCanceler?
             val ns: NoiseSuppressor?
+            val ds: RnNoise.Session?
             synchronized(stateLock) {
                 running = false
                 if (audioThread === Thread.currentThread()) audioThread = null
                 rec = record
                 aec = echoCanceler
                 ns = noiseSuppressor
+                ds = denoiseSession
                 record = null
                 echoCanceler = null
                 noiseSuppressor = null
+                denoiseSession = null
             }
-            if (rec != null || aec != null || ns != null) {
+            if (ds != null || rec != null || aec != null || ns != null) {
+                runCatching { ds?.close() }
                 releaseAudioHandles(rec, aec, ns)
                 LogStore.log("conv", "采集线程退出自清理完成（mic 已让出）")
+            }
+            if (shouldFallback && !stopRequested) {
+                cfgStartOffset++
+                thread(name = "conv-fallback") {
+                    if (!stopRequested) {
+                        val err = tryStartOnce()
+                        if (err != null && !stopRequested) listener.onError(err)
+                    }
+                }
             }
         }
     }
 
     /**
-     * 满量程削顶修复：这台 BSP 的 mic 增益偏高，日志里大量「峰0dBFS」——
-     * 削顶后方波谐波会把 SenseVoice 带偏，转写出「It is red / The letter add sound」这类胡话。
-     * 对连续 ±32767 的平顶段做线性插值，尽量还原包络；硬件增益仍建议调低，这里只是兜底。
+     * 满量程削顶修复：部分设备 BSP 的 mic 增益偏高，削顶后方波谐波会把 SenseVoice 带偏。
+     * 对连续 ±32767 的平顶段做线性插值还原包络，并返回本帧削顶样本数供自愈换源决策。
      */
-    private fun repairClipping(buf: ShortArray) {
+    private fun repairClipping(buf: ShortArray): Int {
         var clipped = 0
         var i = 0
         while (i < buf.size) {
@@ -584,27 +698,12 @@ class ContinuousConversation(
             lastClipLogAt = now
             LogStore.log("conv", "采集削顶：本帧 $clipped/${buf.size} 点满量程，已插值修复（ASR 错字多时请降低 mic 增益）")
         }
+        return clipped
     }
 
-    /** 48k 采集降采样到 16k（factor 点均值）：VAD 与 WAV 都还按 16k 走，上游不用改 */
-    private fun downsampleTo16k(src: ShortArray, factor: Int): ShortArray {
-        val outSamples = src.size / factor
-        val out = ShortArray(outSamples)
-        var i = 0
-        var o = 0
-        while (i + factor <= src.size) {
-            var sum = 0
-            var k = 0
-            while (k < factor) {
-                sum += src[i + k]
-                k++
-            }
-            out[o] = (sum / factor).coerceIn(-32768, 32767).toShort()
-            o++
-            i += factor
-        }
-        return out
-    }
+    /** 48k 采集降采样到 16k（带抗混叠低通平滑）：VAD 与 WAV 都按 16k 走 */
+    private fun downsampleTo16k(src: ShortArray, factor: Int): ShortArray =
+        downsampleBlock(src, factor)
 
     /**
      * 100Hz 一阶高通：低音炮/空调/桌面共振占了噪声能量的一大半，却一点人声信息都没有。
@@ -631,35 +730,37 @@ class ContinuousConversation(
         if (!ttsActive || !ttsEchoRisk) LocalKws.feed(frame)
         val db = (20.0 * log10(rmsOf(frame) / 32768.0 + 1e-6)).toFloat()
 
-        // 空闲帧缓慢跟踪噪声底（只在非语音帧更新，说话时不许把底噪拉高）
-        if (!inSpeech && db > -90f) {
+        // 空闲帧缓慢跟踪噪声底：仅真正安静时（非语音段、非起振积累、非播报及余音期）更新，
+        // 避免用户刚开口的头两帧把环境噪声底拉高，导致后续 snrDb 偏低误丢或起振门限虚高
+        val inBlackout = !ttsActive && (now - ttsEndedAt < config.postTtsBlackoutMs)
+        if (!inSpeech && voiceRun == 0 && !ttsActive && !inBlackout && db > -90f) {
             noiseFloorDb = noiseFloorDb * 0.95f + db * 0.05f
         }
 
         // ---------- 播报期间：攒「打断候选段」，绝不因电平瞬时停播 ----------
-        // 无 AEC 的设备（机器人实测系统音效全不可用）喇叭自己的声音轻松越过打断阈值，
-        // 起振即停播 = 回答只出两三个字就被自己掐掉。电平分不开「真人插话」和「自己念」，
-        // 所以播报中照常攒候选段（阈值抬高 + 起振静默窗 + 连续 3 帧），到静音交付
-        // onUtterance，由会话层转写后用 EchoGuard 裁决：是回声 → 丢弃、播报继续；
-        // 是真人话 → 先停播报/取消在途回答再发问。代价是打断晚 1~2 秒，换来不再自打断。
         if (ttsActive) {
             pushPreroll(frame)
             if (config.bargeInSensitivity == 0) return
             val onsetDb = if (config.bargeInSensitivity >= 2) {
                 maxOf(noiseFloorDb + 12f, BARGE_ABS_DB_HOT)
             } else {
-                maxOf(noiseFloorDb + 20f, BARGE_ABS_DB_STD)
+                maxOf(noiseFloorDb + 18f, BARGE_ABS_DB_STD)
             }
+            val sustainDb = onsetDb - 4f
             if (inSpeech) {
-                lastVoiceAt = now
-                lastActivityAt = now
-                if (db > speechPeakDb) speechPeakDb = db
+                val stillSpeaking = db >= sustainDb || (denoiseVad >= 0.45f && db >= noiseFloorDb + 6f)
+                if (stillSpeaking) {
+                    lastVoiceAt = now
+                    lastActivityAt = now
+                    if (db > speechPeakDb) speechPeakDb = db
+                }
                 appendSegment(frame)
-                if (now - lastVoiceAt > config.silenceEndMs) endSpeech(now)
+                if (!stillSpeaking && now - lastVoiceAt > minOf(config.silenceEndMs, 800L)) endSpeech(now)
                 if (inSpeech && now - speechStartAt > config.maxUtteranceMs) endSpeech(now)
             } else {
-                if (db >= onsetDb && now - ttsStartedAt >= config.echoWindowMs) {
-                    if (++voiceRun >= ONSET_RUN_TTS) startSpeech(now, frame)
+                val voiceLike = denoiseVad < 0f || denoiseVad >= 0.30f
+                if (db >= onsetDb && voiceLike && now - ttsStartedAt >= config.echoWindowMs) {
+                    if (++voiceRun >= ONSET_RUN_TTS) startSpeech(now, frame, fromTts = true)
                 } else {
                     voiceRun = 0
                 }
@@ -668,44 +769,73 @@ class ContinuousConversation(
         }
 
         // 播报刚结束的静默期：混响/回声尾音还在衰减。
-        // 旧版直接 return，用户播完立刻开口时头 1 秒根本没进缓冲——ASR 再好也认不出没录到的字。
-        // 现在把黑窗内的帧攒起来；只有「电平回升 + RNNoise 认为像人声」才提前起振并带回这些帧，
-        // 单调衰减的喇叭余音不会误触发；黑窗结束仍没人说话就整段丢弃。
+        // 支持平稳持续开口（连续 2 帧过门限）和电平回升，且仅带回最近 PREROLL_FRAMES 避免把长余音塞进句首；
+        // 黑窗结束时若末尾已在起音中，无缝延续前滚与 voiceRun 到正常状态机。
         val sinceTtsEnd = now - ttsEndedAt
         if (!inSpeech && sinceTtsEnd < config.postTtsBlackoutMs) {
             blackoutFrames.addLast(frame)
             val keep = (config.postTtsBlackoutMs / FRAME_MS).toInt() + 2
             while (blackoutFrames.size > keep) blackoutFrames.removeFirst()
             val bargeOnset = maxOf(noiseFloorDb + config.onsetMarginDb, config.minOnsetDb)
-            val rising = db > lastBlackoutDb + 1.5f
             val voiceLike = denoiseVad < 0f || denoiseVad >= config.standbyVadMin
-            if (config.postTtsSoftListen && sinceTtsEnd >= 160L &&
-                db >= bargeOnset && rising && voiceLike
+            if (sinceTtsEnd >= 160L && db >= bargeOnset && voiceLike) {
+                blackoutRun++
+            } else {
+                blackoutRun = 0
+            }
+            if (config.postTtsSoftListen && shouldSoftListenTrigger(
+                    sinceTtsEndMs = sinceTtsEnd,
+                    db = db,
+                    lastDb = lastBlackoutDb,
+                    bargeOnsetDb = bargeOnset,
+                    voiceLike = voiceLike,
+                    consecutiveVoiceFrames = blackoutRun,
+                )
             ) {
-                LogStore.log("conv", "播报尾音未散但检测到真人起振（${sinceTtsEnd}ms），带前滚开听")
+                LogStore.log("conv", "播报尾音未散但检测到真人起振（${sinceTtsEnd}ms, run=$blackoutRun），带前滚开听")
                 preroll.clear()
-                blackoutFrames.forEach { preroll.addLast(it) }
+                blackoutFrames.toList().takeLast(PREROLL_FRAMES).forEach { preroll.addLast(it) }
                 blackoutFrames.clear()
-                startSpeech(now, frame)
+                blackoutRun = 0
+                startSpeech(now, frame, fromTts = true)
                 return
             } else {
                 lastBlackoutDb = db
+                return
             }
         } else if (!inSpeech && blackoutFrames.isNotEmpty()) {
-            // 黑窗里全是余音/安静：整段丢掉，不让尾音混进下一句的前滚
+            if (blackoutRun > 0) {
+                // 黑窗结束瞬间用户刚开口：把末尾前滚帧和计数无缝带入正常期
+                preroll.clear()
+                blackoutFrames.toList().takeLast(PREROLL_FRAMES).forEach { preroll.addLast(it) }
+                voiceRun = minOf(blackoutRun, (config.onsetRunFrames - 1).coerceAtLeast(0))
+            }
             blackoutFrames.clear()
             lastBlackoutDb = -120f
+            blackoutRun = 0
         }
 
         val onsetDb = maxOf(noiseFloorDb + config.onsetMarginDb, config.minOnsetDb) + standbyBoost()
-        // 峰值回落：段内电平掉到峰值以下 peakDropDb，即便还高于绝对门槛也认为这句说完了。
-        // 不加这条，屋里有人聊天/开着电视时，一段话永远等不到「静音」，只能靠 maxUtteranceMs 硬切。
-        val peakSilent = inSpeech && config.peakDropDb > 0f && db < speechPeakDb - config.peakDropDb
-        // 模型判定「这一帧不像人话」时，即使电平够也不起振：
-        // 电视/直播/旁人聊天经常比安静人声还响（实测 -10dBFS、20dB 信噪比），光看电平分不开。
+        // 迟滞维持门槛：已开口后允许电平比起振略微回落，且 RNNoise 确认在讲人话时保活，避免句中轻音被截断
+        val sustainDb = maxOf(
+            noiseFloorDb + maxOf(3f, config.onsetMarginDb - config.sustainMarginDb),
+            config.minOnsetDb - config.sustainMarginDb,
+        )
+        val vadSupport = denoiseVad >= config.sustainVadMin && db >= noiseFloorDb + 3f
+        // 峰值回落只作为高噪环境下的极端兜底：不得误杀清晰高于底噪或明确为人声的段
+        val peakSilent = inSpeech &&
+            config.peakDropDb > 0f &&
+            noiseFloorDb > -40f &&
+            denoiseVad < 0.35f &&
+            db < speechPeakDb - config.peakDropDb &&
+            db < noiseFloorDb + 12f
         val vadVeto = !inSpeech && denoiseVad >= 0f && denoiseVad < config.standbyVadMin
-        val isVoice = db >= onsetDb && !peakSilent && !vadVeto
-        val requiredRun = ONSET_RUN_STANDBY
+        val isVoice = if (inSpeech) {
+            (db >= sustainDb || vadSupport) && !peakSilent
+        } else {
+            db >= onsetDb && !vadVeto
+        }
+        val requiredRun = config.onsetRunFrames.coerceAtLeast(1)
         // 上一帧人声距今多久：用来学「这个人一句话里能停多长」
         val gapSinceVoice = if (lastVoiceAt == 0L) 0L else now - lastVoiceAt
 
@@ -718,7 +848,7 @@ class ContinuousConversation(
             lastActivityAt = now
             if (!inSpeech) {
                 voiceRun++
-                if (voiceRun >= requiredRun) startSpeech(now, frame)
+                if (voiceRun >= requiredRun) startSpeech(now, frame, fromTts = false)
                 // 起振窗内的帧先进前滚缓冲，窗一过若继续说话能带上开头
                 if (!inSpeech) pushPreroll(frame)
             } else {
@@ -727,12 +857,10 @@ class ContinuousConversation(
             if (db > speechPeakDb) speechPeakDb = db
         } else {
             voiceRun = 0
+            if (!inSpeech) pushPreroll(frame)
             if (inSpeech) {
                 appendSegment(frame) // 静音帧也录，保留自然尾音
-                // 收段门槛跟着说话人自己的节奏走：本句里他停过 1.5 秒，就等他 2.4 秒再收，
-                // 而不是死守 1.15 秒把人家的后半句切成新的一句（"还没说完就发出去了"）。
-                // 上限从 2.6 秒收到 1.6 秒：按 ×1.7 推，句中停 1 秒就要多等 2.6 秒才收段，
-                // 用户体感是「我说完了它还在发呆」。1.6 秒已经能盖住正常换气停顿。
+                // 收段门槛跟着说话人自己的节奏走
                 val needSilence = if (config.adaptiveSilence) {
                     maxOf(config.silenceEndMs, minOf(longestPauseMs * 17 / 10, 1_600L))
                 } else {
@@ -755,8 +883,9 @@ class ContinuousConversation(
         }
     }
 
-    private fun startSpeech(now: Long, currentFrame: ShortArray) {
+    private fun startSpeech(now: Long, currentFrame: ShortArray, fromTts: Boolean = false) {
         inSpeech = true
+        segmentStartedFromTts = fromTts
         runCatching { listener.onSpeechStart() } // 音频线程直接回调，调用方只做轻量状态更新
         speechStartAt = now
         speechPeakDb = -120f
@@ -791,17 +920,20 @@ class ContinuousConversation(
 
     private fun endSpeech(now: Long) {
         inSpeech = false
+        val fromTts = segmentStartedFromTts
+        segmentStartedFromTts = false
         val speechMs = now - speechStartAt
         val data = segment.toByteArray()
         segment = ByteArrayOutputStream()
         segmentSamples = 0
         if (speechMs < config.minSpeechMs) return // 太短当噪声丢弃
+        runCatching { listener.onSpeechEnd() }
         val wav = pcmToWav(data)
         val file = File(context.cacheDir, "conv_${System.currentTimeMillis()}.wav")
         val snrDb = speechPeakDb - segmentNoiseDb
         runCatching {
             FileOutputStream(file).use { it.write(wav) }
-            listener.onUtterance(file, snrDb)
+            listener.onUtteranceWithMeta(file, snrDb, fromTts)
         }.onFailure {
             listener.onError("录音保存失败，请重试")
         }

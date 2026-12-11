@@ -515,8 +515,8 @@ fun SettingsScreen(
                     SettingsSectionTitle("边聊边学", SectionAccent.Orange)
                     SettingsCard {
                         ToggleRowWide(
-                            title = "通话中边聊边学",
-                            subtitle = "聊几轮就出一道题，答对才能继续聊；难度和学科都可以调",
+                            title = "开启边聊边学",
+                            subtitle = "通话与按住说话模式均生效：聊几轮就出一道题，答对才能继续聊",
                             checked = state.draft.kidLearningEnabled,
                             onCheckedChange = { checked ->
                                 vm.updateDraft { it.copy(kidLearningEnabled = checked) }

@@ -1,6 +1,8 @@
 package com.lvyoubao.app
 
+import com.lvyoubao.app.ui.common.ContinuousConversation
 import com.lvyoubao.app.ui.common.HandsFreeCallSession
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -89,5 +91,65 @@ class HandsFreeTurnTest {
         assertTrue(dangling("好的"))
         assertTrue(dangling("是的"))
         assertTrue(dangling("欢迎再来"))
+    }
+
+    @Test
+    fun `句尾自动加句号或感叹号时不遮蔽悬空前缀与引导词`() {
+        assertTrue(dangling("我想问一下。"))
+        assertTrue(dangling("帮我查一下！"))
+        assertTrue(dangling("请问一下."))
+        assertTrue(dangling("第"))
+        assertTrue(dangling("选。"))
+        assertFalse(dangling("今天天气怎么样。"))
+    }
+
+    @Test
+    fun `纯停播打断短语准确识别`() {
+        assertTrue(HandsFreeCallSession.isPureInterruptPhrase("停"))
+        assertTrue(HandsFreeCallSession.isPureInterruptPhrase("等一下。"))
+        assertTrue(HandsFreeCallSession.isPureInterruptPhrase("别说了！"))
+        assertFalse(HandsFreeCallSession.isPureInterruptPhrase("等一下明天几点出发"))
+        assertFalse(HandsFreeCallSession.isPureInterruptPhrase("好的"))
+    }
+
+    @Test
+    fun `ContinuousConversation 降采样与播后软静默提前起振符合预期`() {
+        // 48k -> 16k 5-tap 降采样：直流信号保持幅值不变，长度缩小为 1/3
+        val dc = ShortArray(15) { 1200 }
+        val down = ContinuousConversation.downsampleBlock(dc, factor = 3)
+        assertEquals(5, down.size)
+        down.forEach { assertEquals(1200.toShort(), it) }
+
+        // 播后前 160ms 内严格屏蔽尾音；超过 160ms 后突发陡升或连续两帧稳定人声即可提前起振
+        assertFalse(
+            ContinuousConversation.shouldSoftListenTrigger(
+                sinceTtsEndMs = 100L,
+                db = -20f,
+                lastDb = -40f,
+                bargeOnsetDb = -35f,
+                voiceLike = true,
+                consecutiveVoiceFrames = 2,
+            ),
+        )
+        assertTrue(
+            ContinuousConversation.shouldSoftListenTrigger(
+                sinceTtsEndMs = 240L,
+                db = -30f,
+                lastDb = -30.5f,
+                bargeOnsetDb = -35f,
+                voiceLike = true,
+                consecutiveVoiceFrames = 2,
+            ),
+        )
+        assertFalse(
+            ContinuousConversation.shouldSoftListenTrigger(
+                sinceTtsEndMs = 240L,
+                db = -30f,
+                lastDb = -30.5f,
+                bargeOnsetDb = -35f,
+                voiceLike = true,
+                consecutiveVoiceFrames = 1,
+            ),
+        )
     }
 }

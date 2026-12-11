@@ -95,6 +95,7 @@ import com.lvyoubao.app.ui.map.RouteMapCard
 import com.lvyoubao.app.data.duplex.DoubaoDuplexClient
 import com.lvyoubao.app.ui.common.DoubaoCallOverlay
 import com.lvyoubao.app.ui.common.HandsFreeUi
+import com.lvyoubao.app.ui.common.KidQuizCard
 import com.lvyoubao.app.ui.common.SerialCallOverlay
 import com.lvyoubao.app.ui.common.TtsPlayer
 import com.lvyoubao.app.ui.common.rememberHoldTalkGestureModifier
@@ -153,11 +154,19 @@ fun SparkModeScreen(
     BackHandler(enabled = showDuplexCall || showClassicCall) {
         when {
             showClassicCall -> {
-                TtsPlayer.stop()
+                vm.stopAnswering()
                 showClassicCall = false
                 vm.setClassicCallActive(false)
             }
             showDuplexCall -> vm.callController.hangUp()
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        vm.classicCallHangUp.collect {
+            vm.stopAnswering()
+            showClassicCall = false
+            vm.setClassicCallActive(false)
         }
     }
 
@@ -453,6 +462,23 @@ fun SparkModeScreen(
                         scale = scale,
                         onMsgTap = { msg -> vm.replayMessage(context, msg.text) },
                         onMsgLongPress = { msg -> actionMsg = msg },
+                    )
+                }
+            }
+            // 边聊边学题目卡片（灵动主界面按住说话 / 唤醒模式下同样生效）
+            classicKidQuiz?.takeIf { !showClassicCall && !(showDuplexCall && callUiVisible) }?.let { quiz ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black.copy(alpha = 0.72f))
+                        .verticalScroll(rememberScrollState()),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    KidQuizCard(
+                        quiz = quiz,
+                        onAnswer = { vm.answerKidQuiz(it) },
+                        onHelp = if (settings.kidHelpEnabled) ({ vm.requestKidHelp() }) else null,
+                        onSpeakQuiz = { vm.speakCurrentKidQuiz(context) },
                     )
                 }
             }
@@ -811,6 +837,8 @@ fun SparkModeScreen(
                 kidQuiz = duplexUi.kidQuiz,
                 onKidAnswer = { vm.callController.answerKidQuiz(it) },
                 onKidHelp = if (settings.kidHelpEnabled) ({ vm.callController.requestKidHelp() }) else null,
+                onSpeakQuiz = { vm.callController.speakCurrentKidQuiz() },
+                statusTextOverride = duplexUi.kidQuiz?.let { "边聊边学 · 等你回答" },
             )
         } else if (showClassicCall) {
             SerialCallOverlay(
@@ -821,9 +849,10 @@ fun SparkModeScreen(
                 ttsSpeaking = ttsState is TtsPlayer.State.Speaking || ttsState is TtsPlayer.State.Loading,
                 ttsUnavailable = (ttsState as? TtsPlayer.State.Unavailable)?.reason,
                 handsFree = HandsFreeUi(
-                    supported = !(settings.asrKey.isBlank() || settings.voiceAsrModel == "system_asr"),
+                    supported = settings.isCallHandsFreeSupported(),
                     asrKey = settings.asrKey,
-                    dialect = settings.dialectMode,
+                    dialect = settings.effectiveCallDialect(),
+                    bargeInSensitivity = settings.voiceBargeIn,
                     onJudge = { text -> vm.judgeTurnComplete(text) },
                     onTranscript = { text ->
                         // 与按住说话同一套自动纠正（本地热词 + AI 智能纠错）后直接问答
@@ -849,7 +878,7 @@ fun SparkModeScreen(
                 onPickGallery = {},
                 onRemoveAttachment = {},
                 onHangUp = {
-                    TtsPlayer.stop()
+                    vm.stopAnswering()
                     showClassicCall = false
                     vm.setClassicCallActive(false)
                 },
@@ -858,6 +887,7 @@ fun SparkModeScreen(
                 kidQuiz = classicKidQuiz,
                 onKidAnswer = { vm.answerKidQuiz(it) },
                 onKidHelp = if (settings.kidHelpEnabled) ({ vm.requestKidHelp() }) else null,
+                onSpeakQuiz = { vm.speakCurrentKidQuiz(context) },
                 onCallActiveChange = { vm.setClassicCallActive(it) },
             )
         }

@@ -444,10 +444,15 @@ object SpeechInput {
     private suspend fun transcribe(file: File, asrKey: String, dialect: Boolean): Result<String> =
         withContext(Dispatchers.IO) {
             runCatching {
+                val mediaType = if (file.name.endsWith(".wav", ignoreCase = true)) {
+                    "audio/wav".toMediaType()
+                } else {
+                    "audio/mp4".toMediaType()
+                }
                 val body = MultipartBody.Builder()
                     .setType(MultipartBody.FORM)
                     .addFormDataPart("model", if (dialect) ASR_MODEL_DIALECT else ASR_MODEL)
-                    .addFormDataPart("file", file.name, file.asRequestBody("audio/mp4".toMediaType()))
+                    .addFormDataPart("file", file.name, file.asRequestBody(mediaType))
                     .build()
                 val request = Request.Builder()
                     .url("$ASR_BASE_URL/audio/transcriptions")

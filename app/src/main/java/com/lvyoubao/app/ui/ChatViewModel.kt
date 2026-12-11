@@ -52,10 +52,14 @@ import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
@@ -113,7 +117,7 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
             config = WakeHub.StandbyConfig(
                 sensitivity = settings.voiceBargeIn,
                 asrKey = settings.asrKey,
-                dialect = settings.dialectMode,
+                dialect = settings.effectiveVoiceDialect(),
                 aiSettings = settings,
                 amapKey = settings.amapKey,
                 preferDirectCall = settings.wakeAction == "call",
@@ -139,6 +143,9 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
     fun startDuplexCall(settings: AiSettings) {
         // 开始全双工实时通话前同步停止流式 TTS 与残余朗读状态，避免通话期间或挂断后重复出声
         liveSpeakEnabled = false
+        activeReplyTurnId++
+        kidQuizStartJob?.cancel()
+        kidQuizStartJob = null
         cancelLiveTts()
         _speech.value = Speech.NONE
         callController.start(
@@ -150,6 +157,9 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
         )
     }
 
+    /** 当前草稿是否由语音识别注入（发送时据此切用 voiceLlmModel，手清草稿时复位） */
+    private var hasVoiceInputInDraft = false
+
     /** 统一按住说话按下入口（普通/大字主界面与经典通话共用） */
     fun beginHoldTalk(
         context: Context,
@@ -158,32 +168,81 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
         prompt: String = "请说话",
         onRequestPermission: () -> Unit,
     ) {
+        val voiceSettings = settings.copy(dialectMode = settings.effectiveVoiceDialect())
         holdTalk.begin(
             context = context,
-            settings = settings,
+            settings = voiceSettings,
             prompt = prompt,
-            onBeforeMic = { cancelAutoSend() },
+            onBeforeMic = {
+                cancelAutoSend()
+                // 按住麦克风准备说话时取消挂起的待弹题任务，避免说到一半题卡抢播
+                kidQuizStartJob?.cancel()
+                kidQuizStartJob = null
+            },
             onRequestPermission = onRequestPermission,
             onError = { uiMsg, _ -> setTransientError(uiMsg) },
             onSystemTranscript = { spoken ->
-                HotwordCorrector.buildIfNeeded(sessionList.value, quickNotes, memoryFacts)
-                appendVoiceTranscript(spoken, polish = !autoSend)
-                if (autoSend) send(context)
+                handleHoldTalkTranscript(context, voiceSettings, spoken, autoSend)
             },
         )
     }
 
     /** 统一按住说话松手入口 */
     fun endHoldTalk(context: Context, settings: AiSettings, autoSend: Boolean) {
+        val voiceSettings = settings.copy(dialectMode = settings.effectiveVoiceDialect())
         holdTalk.release(
-            settings = settings,
+            settings = voiceSettings,
             prepareCorpus = { HotwordCorrector.buildIfNeeded(sessionList.value, quickNotes, memoryFacts) },
             onTranscript = { spoken ->
-                appendVoiceTranscript(spoken, polish = !autoSend)
-                if (autoSend) send(context)
+                handleHoldTalkTranscript(context, voiceSettings, spoken, autoSend)
             },
             onError = { uiMsg, _ -> setTransientError(uiMsg) },
         )
+    }
+
+    /**
+     * 按住说话转写统一落点：
+     * 1. 若当前正处于边聊边学出题/等待期，优先把这句话当做答题提交（或缓存抢答），不进草稿箱；
+     * 2. 否则写入主界面草稿箱，并按是否自动发送决定直接发起语音提问还是进入纠错倒计时。
+     */
+    private fun handleHoldTalkTranscript(
+        context: Context,
+        settings: AiSettings,
+        spoken: String,
+        autoSend: Boolean,
+    ) {
+        val clean = spoken.trim()
+        if (clean.isEmpty()) return
+        viewModelScope.launch {
+            val latest = repo.settings.firstOrNull() ?: settings
+            if (consumeKidAnswerText(context, clean, settingsValue = latest)) {
+                return@launch
+            }
+            HotwordCorrector.buildIfNeeded(sessionList.value, quickNotes, memoryFacts)
+            hasVoiceInputInDraft = true
+            appendVoiceTranscript(clean, polish = !autoSend)
+            if (autoSend) send(context, voiceTurn = true, isCallTurn = false)
+        }
+    }
+
+    /** 唤醒语音统一落点：同样接入边聊边学答题拦截，并不干扰主界面草稿箱 */
+    fun submitVoiceOrQuiz(context: Context, text: String, directQuestion: Boolean = true) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        viewModelScope.launch {
+            val latest = repo.settings.firstOrNull() ?: AiSettings()
+            if (consumeKidAnswerText(context, clean, settingsValue = latest)) {
+                return@launch
+            }
+            if (directQuestion) {
+                send(context, directQuestion = clean, voiceTurn = true, isCallTurn = false)
+            } else {
+                HotwordCorrector.buildIfNeeded(sessionList.value, quickNotes, memoryFacts)
+                hasVoiceInputInDraft = true
+                appendVoiceTranscript(clean, polish = false)
+                send(context, voiceTurn = true, isCallTurn = false)
+            }
+        }
     }
 
     /** 手指滑入/滑出上滑取消热区 */
@@ -198,41 +257,89 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
 
     private var callTurnJob: Job? = null
 
-    // ---------- 经典串行通话的儿童闯关 ----------
-    private var classicCallActive = false
+    // ---------- 边聊边学（经典串行通话 / 按住说话 / 主对话通用） ----------
+    private data class KidQuizConfigKey(
+        val enabled: Boolean,
+        val every: Int,
+        val ageStage: String,
+        val subjects: Set<String>,
+        val customTopic: String,
+        val presetId: String,
+        val model: String,
+        val apiKey: String,
+    )
+
+    @Volatile private var classicCallActive = false
+    private val _classicCallHangUp = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
+    val classicCallHangUp: SharedFlow<Unit> = _classicCallHangUp.asSharedFlow()
     private var kidQuizEngine: KidQuizEngine? = null
+    private var lastKidQuizConfig: KidQuizConfigKey? = null
     private val _kidQuiz = MutableStateFlow<KidQuizUi?>(null)
     val kidQuiz: StateFlow<KidQuizUi?> = _kidQuiz.asStateFlow()
     private var kidDismissJob: Job? = null
+    private var kidQuizStartJob: Job? = null
+    @Volatile private var activeReplyTurnId = 0L
 
-    /** 经典通话界面挂载/卸载时告知，避免普通打字聊天也被出题 */
+    /** 经典通话界面挂载/卸载时记录状态并取消挂起的出题调度（已弹出的题目卡片在通话与按住说话间无缝共享） */
     fun setClassicCallActive(active: Boolean) {
         classicCallActive = active
-        if (!active) {
+        activeReplyTurnId++
+        kidQuizStartJob?.cancel()
+        kidQuizStartJob = null
+    }
+
+    /** 跟随设置变化同步「边聊边学」引擎（不再限制仅通话生效，开启后通话与按住说话共用） */
+    private fun syncKidQuizSettings(settings: AiSettings) {
+        if (!settings.kidLearningEnabled) {
+            kidQuizStartJob?.cancel()
+            kidQuizStartJob = null
             kidDismissJob?.cancel()
+            kidDismissJob = null
             kidQuizEngine = null
+            lastKidQuizConfig = null
             _kidQuiz.value = null
+            return
+        }
+        val key = KidQuizConfigKey(
+            enabled = true,
+            every = settings.kidQuizEvery,
+            ageStage = settings.kidAgeStage,
+            subjects = settings.kidSubjects,
+            customTopic = settings.kidCustomTopic,
+            presetId = settings.presetId,
+            model = settings.model,
+            apiKey = settings.apiKey,
+        )
+        val curEngine = kidQuizEngine
+        if (curEngine == null || (lastKidQuizConfig != key && !curEngine.awaiting && !curEngine.pending)) {
+            kidQuizEngine = KidQuizTutor.engine(settings, settings.kidQuizEvery)
+            lastKidQuizConfig = key
+            if (settings.apiKey.isNotBlank()) {
+                kidQuizEngine?.let { viewModelScope.launch { it.pregenerate() } }
+            }
         }
     }
 
     private fun ensureKidQuiz(settings: AiSettings) {
-        if (!classicCallActive || !settings.kidLearningEnabled) {
-            kidQuizEngine = null
-            _kidQuiz.value = null
-            return
-        }
-        if (kidQuizEngine == null) {
-            kidQuizEngine = KidQuizTutor.engine(settings, settings.kidQuizEvery)
-            // 通话刚激活就预生成首题：播报结束的瞬间就能念题，不留 1~8 秒空窗
-            kidQuizEngine?.let { viewModelScope.launch { it.pregenerate() } }
-        }
+        syncKidQuizSettings(settings)
+    }
+
+    /** 手动点击题目卡喇叭按钮：立刻重读当前题目 */
+    fun speakCurrentKidQuiz(context: Context) {
+        val spoken = kidQuizEngine?.currentQuestion?.spoken?.takeIf { it.isNotBlank() }
+            ?: _kidQuiz.value?.prompt
+            ?: return
+        TtsPlayer.speak(context, spoken)
     }
 
     /** 点选题卡上的选项：与语音作答走同一套（大模型）判题，答错不解锁 */
     fun answerKidQuiz(context: Context, text: String) {
         val engine = kidQuizEngine ?: return
         if (!engine.awaiting || kidJudging) return
-        viewModelScope.launch { submitKidQuiz(context, text, engine) }
+        viewModelScope.launch {
+            val s = repo.settings.firstOrNull() ?: AiSettings()
+            submitKidQuiz(context, text, engine, shouldSpeak = classicCallActive || s.autoSpeak)
+        }
     }
 
     /** 点卡片「求助」：AI 讲解答案，本次不得分 */
@@ -240,19 +347,42 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
         val engine = kidQuizEngine ?: return
         if (!engine.awaiting || kidJudging) return
         viewModelScope.launch {
-            if (repo.settings.firstOrNull()?.kidHelpEnabled != true) return@launch
-            submitKidQuiz(context, "", engine, help = true)
+            val s = repo.settings.firstOrNull() ?: AiSettings()
+            if (!s.kidHelpEnabled) return@launch
+            submitKidQuiz(context, "", engine, help = true, shouldSpeak = classicCallActive || s.autoSpeak)
         }
     }
 
     /** 大模型判题中：挡住重复提交 */
     private var kidJudging = false
 
+    private suspend fun consumeKidAnswerText(
+        context: Context,
+        text: String,
+        settingsValue: AiSettings,
+    ): Boolean {
+        ensureKidQuiz(settingsValue)
+        val quiz = kidQuizEngine ?: return false
+        val speakQuizAudio = classicCallActive || settingsValue.autoSpeak
+        if (quiz.awaiting) {
+            val askHelp = settingsValue.kidHelpEnabled && quiz.isHelpRequest(text)
+            submitKidQuiz(context, text, quiz, help = askHelp, shouldSpeak = speakQuizAudio)
+            return true
+        }
+        if (quiz.pending) {
+            quiz.stashAnswer(text)
+            LogStore.log("kid-quiz", "出题生成中，缓存抢答：${text.take(30)}")
+            return true
+        }
+        return false
+    }
+
     private suspend fun submitKidQuiz(
         context: Context,
         text: String,
         engine: KidQuizEngine,
         help: Boolean = false,
+        shouldSpeak: Boolean = true,
     ) {
         if (kidJudging) return
         kidJudging = true
@@ -268,38 +398,91 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                 if (_kidQuiz.value === result.ui) _kidQuiz.value = null
             }
         }
-        TtsPlayer.speak(context, result.spoken)
+        if (shouldSpeak && result.spoken.isNotBlank()) {
+            TtsPlayer.speak(context, result.spoken)
+        }
         LogStore.log(
             "kid-quiz",
-            if (help) "经典通话求助讲解（不得分），星星 ${engine.stars}"
-            else "经典通话作答：${text.take(30)} → ${if (result.correct) "答对" else "答错"}，星星 ${engine.stars}",
+            if (help) "边聊边学求助讲解（不得分），星星 ${engine.stars}"
+            else "边聊边学作答：${text.take(30)} → ${if (result.correct) "答对" else "答错"}，星星 ${engine.stars}",
         )
         // 这一题了结了：趁聊天继续的空档把下一题预生成好
         viewModelScope.launch { engine.pregenerate() }
     }
 
-    /** 一轮正常聊天回答播完后调用：到点出题（预生成缓存命中则瞬间上屏）并念题 */
-    private suspend fun maybeStartKidQuiz(context: Context, settings: AiSettings) {
+    /** 等待上一轮回答（含流式合成与音轨缓冲/整段兜底）完全播完后再安全弹卡出题，严防打断回答播报 */
+    private fun scheduleKidQuizAfterPlayback(
+        turnId: Long,
+        context: Context,
+        settingsValue: AiSettings,
+        live: LiveTtsSession?,
+        waitedFallback: Boolean,
+        allowSpeakQuiz: Boolean,
+    ) {
+        kidQuizStartJob?.cancel()
+        kidQuizStartJob = viewModelScope.launch {
+            if (live != null) {
+                val ok = live.awaitSpoken(4_000L)
+                if (!isActive || turnId != activeReplyTurnId) return@launch
+                _speech.value = if (ok) Speech.STREAMING else Speech.FALLBACK
+                if (!ok && waitedFallback) {
+                    // 等 AutoSpeakEffect 收到 FALLBACK 并启动 TtsPlayer.speak（最多等 600ms，一旦起播立即推进）
+                    var waitedMs = 0L
+                    while (isActive && waitedMs < 600L && TtsPlayer.state.value is TtsPlayer.State.Idle) {
+                        delay(50L)
+                        waitedMs += 50L
+                    }
+                }
+                live.awaitCompleted(60_000L)
+            }
+            if (!isActive || turnId != activeReplyTurnId) return@launch
+            if (TtsPlayer.state.value !is TtsPlayer.State.Idle) {
+                TtsPlayer.awaitIdle(60_000L)
+            }
+            if (!isActive || turnId != activeReplyTurnId) return@launch
+            if (_ui.value.sending || holdTalk.state.value.isBusy || callController.ui.value.active) return@launch
+            maybeStartKidQuiz(context, settingsValue, shouldSpeak = allowSpeakQuiz)
+        }
+    }
+
+    /** 一轮正常聊天回答彻底播完后调用：到点出题（预生成缓存命中则瞬间上屏）并按需念题 */
+    private suspend fun maybeStartKidQuiz(
+        context: Context,
+        settings: AiSettings,
+        shouldSpeak: Boolean = true,
+    ) {
         ensureKidQuiz(settings)
         val engine = kidQuizEngine ?: return
+        val expectedTurn = activeReplyTurnId
         // 下一轮该出题了：趁现在预生成，别等触发点才现算
         engine.pregenerate()
+        // pregenerate 期间可能已有新提问/按住麦/全双工切入，再次复核防止幽灵弹卡
+        if (expectedTurn != activeReplyTurnId ||
+            _ui.value.sending ||
+            holdTalk.state.value.isBusy ||
+            callController.ui.value.active
+        ) return
+        if (shouldSpeak && TtsPlayer.state.value !is TtsPlayer.State.Idle) {
+            TtsPlayer.awaitIdle(10_000L)
+        }
+        if (expectedTurn != activeReplyTurnId) return
         val card = engine.onChatTurn() ?: return
         kidDismissJob?.cancel()
         _kidQuiz.value = card
         val spoken = engine.currentQuestion?.spoken.orEmpty()
-        TtsPlayer.speak(context, spoken)
-        LogStore.log("kid-quiz", "经典通话出题：${card.category} · ${card.prompt}")
+        if (shouldSpeak && spoken.isNotBlank()) {
+            TtsPlayer.speak(context, spoken)
+        }
+        LogStore.log("kid-quiz", "边聊边学出题（出声=$shouldSpeak）：${card.category} · ${card.prompt}")
         // 生成题目那 1~8 秒里孩子抢说的话：念完题自动当答案判，不能丢
         val stash = engine.takeStashedAnswer()
         if (!stash.isNullOrBlank() && !kidJudging) {
-            // 等念题播完（状态回 Idle），最长 20 秒兜底
-            withTimeoutOrNull(20_000L) {
-                TtsPlayer.state.first { it is TtsPlayer.State.Idle }
-            } ?: return
-            if (kidQuizEngine === engine && engine.awaiting) {
+            if (shouldSpeak && spoken.isNotBlank()) {
+                TtsPlayer.awaitIdle(20_000L)
+            }
+            if (kidQuizEngine === engine && engine.awaiting && expectedTurn == activeReplyTurnId) {
                 LogStore.log("kid-quiz", "抢答自动判题：${stash.take(30)}")
-                submitKidQuiz(context, stash, engine)
+                submitKidQuiz(context, stash, engine, shouldSpeak = shouldSpeak)
             }
         }
     }
@@ -323,44 +506,32 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
             val settingsValue = repo.settings.firstOrNull() ?: AiSettings()
             // 儿童闯关：答题期间这句话只当答案，绝不发给模型（「答不对就不能聊」）；
             // 出题生成中（pending）也锁住——这 1~8 秒里说的话先缓存，念完题自动判
-            ensureKidQuiz(settingsValue)
-            val quiz = kidQuizEngine
-            if (quiz != null) {
-                if (quiz.awaiting) {
-                    val askHelp = settingsValue.kidHelpEnabled && quiz.isHelpRequest(text)
-                    submitKidQuiz(context, text, quiz, help = askHelp)
-                    return@launch
-                }
-                if (quiz.pending) {
-                    quiz.stashAnswer(text)
-                    LogStore.log("kid-quiz", "出题生成中，缓存抢答：${text.take(30)}")
-                    return@launch
-                }
+            if (consumeKidAnswerText(context, text, settingsValue = settingsValue)) {
+                return@launch
             }
             // 这轮聊完就该出题了：现在就预生成，回答播完的瞬间题目已就绪
             kidQuizEngine?.let { viewModelScope.launch { it.pregenerate() } }
+            val callSettings = settingsValue.resolveLlmSettings(settingsValue.callLlmModel)
             HotwordCorrector.buildIfNeeded(sessionList.value, quickNotes, memoryFacts)
             val draft = HotwordCorrector.correct(text)
-            val canPolish = draft.length >= 4 && settingsValue.apiKey.isNotBlank()
+            val canPolish = draft.length >= 4 && callSettings.apiKey.isNotBlank()
             val recent = if (canPolish) recentDialogue() else ""
             val facts = if (canPolish) memory.profileFacts().take(8).joinToString("；") else ""
 
             // 短问句：同步纠错，纠错稿进模型（代价 +1~2 秒，换专有名词不被答错）
             if (canPolish && draft.length <= CALL_SYNC_POLISH_MAX) {
-                val polished = VoicePolish.correct(settingsValue, draft, recent, facts)
+                val polished = VoicePolish.correct(callSettings, draft, recent, facts)
                 val finalText = polished ?: draft
                 LogStore.log("call", "短问句同步纠错：$draft → $finalText")
-                appendVoiceTranscript(finalText, polish = false)
-                send(context)
+                send(context, directQuestion = finalText, voiceTurn = true, isCallTurn = true)
                 return@launch
             }
 
-            appendVoiceTranscript(draft, polish = false)
-            send(context)
+            send(context, directQuestion = draft, voiceTurn = true, isCallTurn = true)
             // 长句异步纠错：结果回来就地改气泡；期间用户若又问了一句则作废（按原稿比对）
             if (canPolish) {
                 launch {
-                    val polished = VoicePolish.correct(settingsValue, draft, recent, facts)
+                    val polished = VoicePolish.correct(callSettings, draft, recent, facts)
                         ?: return@launch
                     val sid = currentSessionId.value ?: return@launch
                     sessions.updateLastUser(sid, draft, polished)
@@ -394,6 +565,9 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
      * 这里还 cancelling LLM 流——不然旧回答继续流完，又会整段播出来压住用户的新问题。
      */
     fun stopAnswering() {
+        activeReplyTurnId++
+        kidQuizStartJob?.cancel()
+        kidQuizStartJob = null
         sendJob?.cancel()
         sendJob = null
         cancelLiveTts()
@@ -406,6 +580,10 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
     init {
         // 纠错飞轮：加载用户纠正记录（语音稿 vs 用户实际发送的差异对），AI 纠错时注入提示词
         HotwordCorrector.loadLearnedFixes(app.applicationContext)
+        // 监听边聊边学设置，实时开关/更新出题引擎（通话与按住说话共享）
+        viewModelScope.launch {
+            repo.settings.collect { syncKidQuizSettings(it) }
+        }
         // 图片垃圾回收：清理未被任何会话引用的孤立落盘图片
         viewModelScope.launch(Dispatchers.IO) {
             sessions.cleanOrphanImages()
@@ -655,7 +833,8 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
         viewModelScope.launch {
             if (!polishInFlight.compareAndSet(false, true)) return@launch
             try {
-                val settingsValue = repo.settings.firstOrNull() ?: return@launch
+                val rawSettings = repo.settings.firstOrNull() ?: return@launch
+                val settingsValue = rawSettings.resolveLlmSettings(rawSettings.voiceLlmModel)
                 val draft = _ui.value.question
                 if (draft.length < 4) return@launch
                 _ui.update { it.copy(polishing = true) }
@@ -693,6 +872,7 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
         cancelAutoSend()
         userEverEditedQuestion = false
         lastVoiceText = null
+        hasVoiceInputInDraft = false
         _ui.update { it.copy(question = "") }
     }
 
@@ -811,31 +991,64 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
         viewModelScope.launch { repo.save(transform(settings.value)) }
     }
 
-    fun send(context: Context) {
+    fun send(
+        context: Context,
+        directQuestion: String? = null,
+        voiceTurn: Boolean = false,
+        isCallTurn: Boolean = false,
+    ) {
         // 发送即停倒计时（自动发送路径到这里时 job 已自己置空，不会误杀正在执行的协程）
-        autoSendJob?.cancel()
-        autoSendJob = null
-        _autoSendCountdown.value = null
-        val state = _ui.value
-        val question = state.question.trim()
-        // 纠错中禁发：发出去的就是没改对的稿子；等改完回填或 8 秒超时放行
-        if ((question.isBlank() && state.attachments.isEmpty()) || state.sending || state.polishing) return
-
-        // 纠错飞轮：语音稿版本 vs 用户【亲自手动修改认可】的发送稿——
-        // 差异就是识别错在哪，成对记下来，下次 AI 纠错时注入提示词直接照改；
-        // 只有用户亲手改过的才记，如果是 AI 自动纠错回填或者用户没动过，绝不能记入飞轮，防止 AI 幻觉反向投毒！
-        val voiceVersion = lastVoiceText
-        lastVoiceText = null
-        val wasUserManualEdit = userEverEditedQuestion
-        userEverEditedQuestion = false
-        if (wasUserManualEdit && voiceVersion != null && question.isNotBlank() && voiceVersion.trim() != question) {
-            runCatching { HotwordCorrector.learnFix(context, voiceVersion, question) }
+        if (directQuestion == null) {
+            autoSendJob?.cancel()
+            autoSendJob = null
+            _autoSendCountdown.value = null
         }
+        val state = _ui.value
+        val question = (directQuestion ?: state.question).trim()
+        val attachmentsForSend = if (directQuestion == null) state.attachments else emptyList()
+        val isPolishingBlocked = directQuestion == null && state.polishing
+        // 纠错中禁发：发出去的就是没改对的稿子；等改完回填或 8 秒超时放行
+        if ((question.isBlank() && attachmentsForSend.isEmpty()) || state.sending || isPolishingBlocked) return
+
+        val isVoiceInput = voiceTurn || isCallTurn || (directQuestion == null && hasVoiceInputInDraft)
+        if (directQuestion == null) {
+            hasVoiceInputInDraft = false
+            // 纠错飞轮：语音稿版本 vs 用户【亲自手动修改认可】的发送稿——
+            // 差异就是识别错在哪，成对记下来，下次 AI 纠错时注入提示词直接照改；
+            // 只有用户亲手改过的才记，如果是 AI 自动纠错回填或者用户没动过，绝不能记入飞轮，防止 AI 幻觉反向投毒！
+            val voiceVersion = lastVoiceText
+            lastVoiceText = null
+            val wasUserManualEdit = userEverEditedQuestion
+            userEverEditedQuestion = false
+            if (wasUserManualEdit && voiceVersion != null && question.isNotBlank() && voiceVersion.trim() != question) {
+                runCatching { HotwordCorrector.learnFix(context, voiceVersion, question) }
+            }
+        }
+
+        val turnId = ++activeReplyTurnId
+        kidQuizStartJob?.cancel()
+        kidQuizStartJob = null
 
         sendJob = viewModelScope.launch {
             _ui.update { it.copy(sending = true, error = null) }
 
-            val settingsValue = repo.settings.firstOrNull() ?: AiSettings()
+            val rawSettings = repo.settings.firstOrNull() ?: AiSettings()
+            if (attachmentsForSend.isEmpty() && question.isNotBlank() &&
+                consumeKidAnswerText(context, question, settingsValue = rawSettings)
+            ) {
+                _ui.update {
+                    if (directQuestion == null) it.copy(sending = false, question = "", error = null)
+                    else it.copy(sending = false, error = null)
+                }
+                return@launch
+            }
+
+            val llmOverride = when {
+                isCallTurn -> rawSettings.callLlmModel
+                isVoiceInput -> rawSettings.voiceLlmModel
+                else -> ""
+            }
+            val settingsValue = rawSettings.resolveLlmSettings(llmOverride)
             if (settingsValue.apiKey.isBlank()) {
                 _ui.update { it.copy(sending = false, error = "还没有配置 API Key。点右上角设置，选好服务商（默认 DeepSeek）填入 Key 即可。") }
                 return@launch
@@ -843,7 +1056,7 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
 
             // 图片上限按供应商预设：DeepSeek 系纯文本模型直接提示，多模态超限自动截断前 N 张
             val preset = presetById(settingsValue.presetId)
-            val pickedImages = state.attachments.filter { it.isImage }
+            val pickedImages = attachmentsForSend.filter { it.isImage }
             if (pickedImages.isNotEmpty() && preset.maxImages == 0) {
                 _ui.update {
                     it.copy(
@@ -867,7 +1080,7 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
 
             val now = System.currentTimeMillis()
             val hadImage = imageAttachments.isNotEmpty()
-            val textFiles = state.attachments.filter { !it.isImage }
+            val textFiles = attachmentsForSend.filter { !it.isImage }
             val displayText = question.ifBlank {
                 if (hadImage) "（看看这个）" else "（附件）"
             }
@@ -883,6 +1096,11 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                 ),
             )
 
+            val clearDraftUi: (UiState) -> UiState = { s ->
+                if (directQuestion == null) s.copy(sending = false, question = "", attachments = emptyList(), error = null)
+                else s.copy(sending = false, error = null)
+            }
+
             // 本地快路与本机动作统一路由（时间/日期/电量/音量/计时闹钟/记事/查记忆/机器人动作）：
             // 三种模式共用同一套 LocalCommandRouter，不再普通/大字走模型干等或不支持本地指令
             if (imageAttachments.isEmpty() && textFiles.isEmpty()) {
@@ -893,9 +1111,12 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                         text = question,
                         noteStore = noteStore,
                         memoryStore = memory,
+                        isContinuousActive = isCallTurn || classicCallActive,
                     )
                 ) {
                     is LocalCommandRouter.Outcome.Replied -> {
+                        val willSpeak = (liveSpeakEnabled || rawSettings.autoSpeak) && local.shouldSpeak && local.hanzi == null
+                        if (willSpeak) _speech.value = Speech.STREAMING
                         sessions.appendMessage(
                             sessionId,
                             SessionMessage(
@@ -907,23 +1128,49 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                                 ts = System.currentTimeMillis(),
                             ),
                         )
-                        _ui.update { it.copy(sending = false, question = "", attachments = emptyList(), error = null) }
-                        if ((liveSpeakEnabled || settingsValue.autoSpeak) && local.shouldSpeak && local.hanzi == null) {
+                        _ui.update(clearDraftUi)
+                        if (willSpeak) {
                             TtsPlayer.speak(context, local.spokenText)
+                        }
+                        if (local.hanzi == null) {
+                            scheduleKidQuizAfterPlayback(
+                                turnId = turnId,
+                                context = context,
+                                settingsValue = rawSettings,
+                                live = null,
+                                waitedFallback = false,
+                                allowSpeakQuiz = classicCallActive || rawSettings.autoSpeak,
+                            )
                         }
                         return@launch
                     }
                     is LocalCommandRouter.Outcome.StopConversationRequested -> {
+                        val willSpeak = liveSpeakEnabled || rawSettings.autoSpeak
+                        if (willSpeak) _speech.value = Speech.STREAMING
                         sessions.appendMessage(
                             sessionId,
                             SessionMessage(role = "assistant", text = local.replyText, ts = System.currentTimeMillis()),
                         )
-                        _ui.update { it.copy(sending = false, question = "", attachments = emptyList(), error = null) }
-                        if (liveSpeakEnabled || settingsValue.autoSpeak) TtsPlayer.speak(context, local.replyText)
+                        _ui.update(clearDraftUi)
+                        if (willSpeak) {
+                            TtsPlayer.speak(context, local.replyText)
+                        }
+                        if (isCallTurn || classicCallActive) {
+                            if (willSpeak) TtsPlayer.awaitIdle(5_000L)
+                            if (classicCallActive) _classicCallHangUp.tryEmit(Unit)
+                        }
                         return@launch
                     }
                     is LocalCommandRouter.Outcome.LookRequested -> {
-                        val lookResult = captureLookForChat(context, sessionId, local.userAsk, settingsValue)
+                        val lookResult = captureLookForChat(
+                            context = context,
+                            sessionId = sessionId,
+                            userAsk = local.userAsk,
+                            settingsValue = settingsValue,
+                            rawSettings = rawSettings,
+                            turnId = turnId,
+                            clearDraft = directQuestion == null,
+                        )
                         if (!lookResult) return@launch
                         // 若已抓拍成功，lookImageData 与提示会注入后续流程；下方继续或直接返回
                         return@launch
@@ -1065,6 +1312,8 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                 OutMessage("system", AiClient.SYSTEM_PROMPT),
                 // 回答详略档（设置页：简洁/中等/详尽），优先级高于基础提示词里的长度要求
                 OutMessage("system", AiClient.answerStyleRule(settingsValue.answerStyle)),
+                // 经典串行通话期间注入简短口语规范，对齐豆包实时对话手感
+                if (isCallTurn) OutMessage("system", AiClient.voiceCallRule()) else null,
                 // 联网能力声明（DeepSeek 官方+联网开）：不声明的话模型不知道自己有服务端检索工具，会自称"无法联网"
                 AiClient.webSearchRule(settingsValue)?.let { OutMessage("system", it) },
                 OutMessage("system", contextBlock),
@@ -1075,6 +1324,9 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                     images = imageAttachments.mapNotNull { it.dataUrl },
                 ),
             )
+
+            // 经典串行通话优先首字低延迟：屏蔽耗时的深度思考链
+            val effectiveThinking = if (isCallTurn) false else settingsValue.thinking
 
             // 先把 TTS 主机的连接预热上：模型出首字的这一两秒里顺带完成 TLS，
             // 首句切出来时 WSS 握手已经不需要再等
@@ -1091,7 +1343,7 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
             _speech.value = Speech.NONE
             AiClient(settingsValue).chat(
                 messages = payload,
-                thinking = settingsValue.thinking,
+                thinking = effectiveThinking,
                 searchEnabled = settingsValue.searchEnabled,
                 toolExecutor = { name, args ->
                     AppTools.execute(context, settingsValue, name, args) { card -> mapCards.add(card) }
@@ -1142,24 +1394,21 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                         ),
                     )
                     _stream.value = null
-                    _ui.update { it.copy(sending = false, question = "", attachments = emptyList(), error = null) }
-                    // 播报收尾：把最后半句也播掉，并告诉界面这次已经边生成边播过了，
-                    // 别再整段朗读一遍（两套都放就是「话说两遍」）
+                    _ui.update(clearDraftUi)
+                    // 播报收尾：等整段流式/兜底播报与音轨彻底排空后再协调「边聊边学」出题，严防抢弹中断播报
                     val live = takeLiveTts()
-                    // 儿童出题等整段回答播完再念，避免 TtsPlayer.speak 掐掉半截回答
-                    live?.onFinished = { viewModelScope.launch { maybeStartKidQuiz(context, settingsValue) } }
                     live?.finish()
                     if (live == null) {
                         _speech.value = Speech.NONE
-                        maybeStartKidQuiz(context, settingsValue)
-                    } else {
-                        // 等首句自己给结论（最多 4 秒）：流式接上了就 STREAMING，
-                        // 彻底没出声才让界面整段兜底——不用固定计时器猜
-                        viewModelScope.launch {
-                            val ok = live.awaitSpoken(4_000)
-                            _speech.value = if (ok) Speech.STREAMING else Speech.FALLBACK
-                        }
                     }
+                    scheduleKidQuizAfterPlayback(
+                        turnId = turnId,
+                        context = context,
+                        settingsValue = rawSettings,
+                        live = live,
+                        waitedFallback = live != null && liveSpeakEnabled,
+                        allowSpeakQuiz = classicCallActive || rawSettings.autoSpeak,
+                    )
                     maybeSummarizeSession(sessionId, settingsValue)
                     refreshSessionSummary(sessionId, settingsValue)
                 },
@@ -1468,20 +1717,31 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
         sessionId: String,
         userAsk: String,
         settingsValue: AiSettings,
+        rawSettings: AiSettings = settingsValue,
+        turnId: Long = activeReplyTurnId,
+        clearDraft: Boolean = true,
     ): Boolean {
+        val clearDraftUi: (UiState) -> UiState = { s ->
+            if (clearDraft) s.copy(sending = false, question = "", attachments = emptyList(), error = null)
+            else s.copy(sending = false, error = null)
+        }
         if (!CameraSnapshotHelper.hasCameraPermission(context)) {
             val msg = "需要相机权限才能帮你看，请点左下角拍照按钮授权一次。"
+            val willSpeak = liveSpeakEnabled || rawSettings.autoSpeak
+            if (willSpeak) _speech.value = Speech.STREAMING
             sessions.appendMessage(sessionId, SessionMessage(role = "assistant", text = msg, ts = System.currentTimeMillis()))
-            _ui.update { it.copy(sending = false, question = "", attachments = emptyList(), error = null) }
-            if (liveSpeakEnabled || settingsValue.autoSpeak) TtsPlayer.speak(context, msg)
+            _ui.update(clearDraftUi)
+            if (willSpeak) TtsPlayer.speak(context, msg)
             return false
         }
         val snap = CameraSnapshotHelper.takeSnapshot(context)
         if (snap == null) {
             val msg = "没拍下来（相机没开起来），请再试一次。"
+            val willSpeak = liveSpeakEnabled || rawSettings.autoSpeak
+            if (willSpeak) _speech.value = Speech.STREAMING
             sessions.appendMessage(sessionId, SessionMessage(role = "assistant", text = msg, ts = System.currentTimeMillis()))
-            _ui.update { it.copy(sending = false, question = "", attachments = emptyList(), error = null) }
-            if (liveSpeakEnabled || settingsValue.autoSpeak) TtsPlayer.speak(context, msg)
+            _ui.update(clearDraftUi)
+            if (willSpeak) TtsPlayer.speak(context, msg)
             return false
         }
         val out = ByteArrayOutputStream()
@@ -1535,14 +1795,18 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                     ),
                 )
                 _stream.value = null
-                _ui.update { it.copy(sending = false, question = "", attachments = emptyList(), error = null) }
+                _ui.update(clearDraftUi)
                 val live = takeLiveTts()
                 live?.finish()
                 if (live == null) _speech.value = Speech.NONE
-                else viewModelScope.launch {
-                    val ok = live.awaitSpoken(4_000)
-                    _speech.value = if (ok) Speech.STREAMING else Speech.FALLBACK
-                }
+                scheduleKidQuizAfterPlayback(
+                    turnId = turnId,
+                    context = context,
+                    settingsValue = rawSettings,
+                    live = live,
+                    waitedFallback = live != null && liveSpeakEnabled,
+                    allowSpeakQuiz = classicCallActive || rawSettings.autoSpeak,
+                )
             },
             onFailure = { e ->
                 cancelLiveTts()

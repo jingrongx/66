@@ -118,6 +118,7 @@ import com.lvyoubao.app.ui.common.AutoSpeakEffect
 import com.lvyoubao.app.ui.common.CardShareTipDialog
 import com.lvyoubao.app.ui.common.DoubaoCallOverlay
 import com.lvyoubao.app.ui.common.HoldTalkFullScreenOverlay
+import com.lvyoubao.app.ui.common.KidQuizCard
 import com.lvyoubao.app.ui.common.HandsFreeUi
 import com.lvyoubao.app.ui.common.HanziStrokeCard
 import com.lvyoubao.app.ui.common.RichContent
@@ -343,7 +344,7 @@ fun LargeTextScreen(
             showSettings -> showSettings = false
             showHistory -> showHistory = false
             showClassicCall -> {
-                TtsPlayer.stop()
+                vm.stopAnswering()
                 showClassicCall = false
             }
             duplexUi.active -> vm.callController.hangUp()
@@ -351,6 +352,13 @@ fun LargeTextScreen(
                 TtsPlayer.stop()
                 onExitApp()
             }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        vm.classicCallHangUp.collect {
+            vm.stopAnswering()
+            showClassicCall = false
         }
     }
 
@@ -376,7 +384,7 @@ fun LargeTextScreen(
                 context = context,
                 settings = settings,
                 autoSend = autoSend,
-                prompt = "请说话",
+                prompt = if (classicKidQuiz != null) "说出你的答案（或点选卡片）" else "请说话",
             ) {
                 recordPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
             }
@@ -455,6 +463,7 @@ fun LargeTextScreen(
         settings.callEngine,
         settings.duplexApiKey,
         settings.asrKey,
+        settings.voiceAsrModel,
         settings.dialectMode,
         settings.voiceBargeIn,
         holdState.recording,
@@ -474,8 +483,7 @@ fun LargeTextScreen(
                 }
             },
             onWakeText = { text, _ ->
-                vm.appendVoiceTranscript(text, polish = false)
-                vm.send(context)
+                vm.submitVoiceOrQuiz(context, text)
             },
         )
     }
@@ -582,6 +590,16 @@ fun LargeTextScreen(
                 }
             }
 
+            // ---------- 边聊边学题目卡片（通话与按住说话共享） ----------
+            classicKidQuiz?.takeIf { !showClassicCall && !(duplexUi.active && duplexUi.uiVisible) }?.let { quiz ->
+                KidQuizCard(
+                    quiz = quiz,
+                    onAnswer = { vm.answerKidQuiz(context, it) },
+                    onHelp = if (settings.kidHelpEnabled) ({ vm.requestKidHelp(context) }) else null,
+                    onSpeakQuiz = { vm.speakCurrentKidQuiz(context) },
+                )
+            }
+
             // ---------- 底部语音与输入控制台 ----------
             LargeTextBottomDock(
                 palette = palette,
@@ -660,6 +678,8 @@ fun LargeTextScreen(
             kidQuiz = duplexUi.kidQuiz,
             onKidAnswer = { vm.callController.answerKidQuiz(it) },
             onKidHelp = if (settings.kidHelpEnabled) ({ vm.callController.requestKidHelp() }) else null,
+            onSpeakQuiz = { vm.callController.speakCurrentKidQuiz() },
+            statusTextOverride = duplexUi.kidQuiz?.let { "边聊边学 · 等你回答" },
         )
     } else if (showClassicCall) {
         SerialCallOverlay(
@@ -670,9 +690,10 @@ fun LargeTextScreen(
             ttsSpeaking = isTtsBusy,
             ttsUnavailable = (ttsState as? TtsPlayer.State.Unavailable)?.reason,
             handsFree = HandsFreeUi(
-                supported = settings.asrKey.isNotBlank() && settings.voiceAsrModel != "system_asr",
+                supported = settings.isCallHandsFreeSupported(),
                 asrKey = settings.asrKey,
-                dialect = settings.dialectMode,
+                dialect = settings.effectiveCallDialect(),
+                bargeInSensitivity = settings.voiceBargeIn,
                 onJudge = { text -> vm.judgeTurnComplete(text) },
                 onTranscript = { text ->
                     // 与按住说话同一套自动纠正（本地热词 + AI 智能纠错）后直发
@@ -698,7 +719,7 @@ fun LargeTextScreen(
             },
             onRemoveAttachment = { vm.removeAttachment(it) },
             onHangUp = {
-                TtsPlayer.stop()
+                vm.stopAnswering()
                 showClassicCall = false
             },
             showPhotoActions = true,
@@ -706,11 +727,15 @@ fun LargeTextScreen(
             kidQuiz = classicKidQuiz,
             onKidAnswer = { vm.answerKidQuiz(context, it) },
             onKidHelp = if (settings.kidHelpEnabled) ({ vm.requestKidHelp(context) }) else null,
+            onSpeakQuiz = { vm.speakCurrentKidQuiz(context) },
             onCallActiveChange = { vm.setClassicCallActive(it) },
         )
     } else if (!showHistory && !showSettings && !showUpdate) {
         // 按住说话全屏动态声波与上滑取消浮层
-        HoldTalkFullScreenOverlay(state = holdState, releaseLabel = "记下来")
+        HoldTalkFullScreenOverlay(
+            state = holdState,
+            releaseLabel = if (classicKidQuiz != null) "提交答案" else "记下来",
+        )
     }
 
     // ---------- 表格/图表全屏查看（屏幕层宿主，旋转/列表重排都不丢） ----------

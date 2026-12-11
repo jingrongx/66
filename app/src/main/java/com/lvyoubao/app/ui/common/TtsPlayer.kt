@@ -30,6 +30,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -308,6 +309,16 @@ object TtsPlayer {
 
     /** 判定"内容字符"时要排除的全角标点（它们码位都在 CJK 区间内） */
     private val FULLWIDTH_PUNCT = "。，、；：！？…—·～「」『』《》〈〉（）【】〔〕“”‘’"
+
+    /** 等待播报彻底回到空闲（Idle/Unavailable）；返回 true=自然结束，false=超时 */
+    suspend fun awaitIdle(timeoutMs: Long = 30_000L): Boolean {
+        val cur = _state.value
+        if (cur !is State.Speaking && cur !is State.Loading) return true
+        val done = withTimeoutOrNull(timeoutMs) {
+            _state.first { it is State.Idle || it is State.Unavailable }
+        }
+        return done != null
+    }
 
     /** 播放/合成中 → 停止并返回 false；空闲 → 开始并返回 true */
     fun toggle(context: Context, text: String): Boolean {
@@ -1286,6 +1297,8 @@ object TtsPlayer {
                 }
                 delay(40)
             }
+            // 留一小段硬件输出缓冲排空时间，确保最后一个音节完全播出喇叭
+            if (alive && isCurrent()) delay(120)
         }
 
         fun abort() {
@@ -1909,10 +1922,15 @@ class LiveTtsSession(context: Context) {
      * 用 1.2 秒判定就会把还没起播的流式播报掐死、再整段重读一遍——又慢又重复。
      */
     private val decision = CompletableDeferred<Boolean>()
+    private val completed = CompletableDeferred<Boolean>()
 
     /** 等裁决（最多 [timeoutMs]）；超时按「没出声」处理 */
     suspend fun awaitSpoken(timeoutMs: Long = 4_000): Boolean =
         kotlinx.coroutines.withTimeoutOrNull(timeoutMs) { decision.await() } ?: spoke
+
+    /** 等整轮流水线播报（含所有预取片段与音轨排空）真正完全结束 */
+    suspend fun awaitCompleted(timeoutMs: Long = 60_000): Boolean =
+        kotlinx.coroutines.withTimeoutOrNull(timeoutMs) { completed.await() } ?: spoke
 
     /**
      * 第一声真的出来时回调（主线程）。
@@ -2002,6 +2020,7 @@ class LiveTtsSession(context: Context) {
                 if (!decision.isCompleted) decision.complete(spoke)
                 ttsLog("LiveTts 会话结束：出声=$spoke 裁决=${if (decision.isCompleted) "已给" else "未给"}")
                 TtsPlayer.endStreamSession(gen)
+                completed.complete(spoke)
                 runCatching { onFinished?.invoke(spoke) }
                 // 这一轮结束：顺手把状态监听协程收掉，别留一个常驻 collect
                 job.cancel()
@@ -2059,6 +2078,7 @@ class LiveTtsSession(context: Context) {
     fun cancel() {
         finished = true
         decision.complete(false)
+        completed.complete(false)
         TtsPlayer.stop()
         job.cancel()
         pieces.close()
