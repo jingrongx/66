@@ -49,6 +49,8 @@ object AutoUpdater {
     private lateinit var appContext: Context
     private var settingsRepo: SettingsRepository? = null
     private var started = false
+    @Volatile
+    private var showErrorForCurrentCheck = false
 
     /** 静默复查间隔：30 分钟 */
     private const val INTERVAL_MS = 30 * 60_000L
@@ -77,7 +79,10 @@ object AutoUpdater {
     /** 更新页手动检查：结果与错误都展示；发现新版同样接自动下载 */
     fun checkNow(manual: Boolean) {
         val cur = _state.value
-        if (cur.checking || cur.downloading) return
+        if (cur.checking || cur.downloading) {
+            if (manual && cur.checking) showErrorForCurrentCheck = true
+            return
+        }
         CoroutineScope(SupervisorJob() + Dispatchers.Default).launch {
             if (doCheck(manual) != null) downloadNow()
         }
@@ -101,11 +106,12 @@ object AutoUpdater {
             _state.update {
                 it.copy(downloading = false, release = null, downloadedApk = null, progress = 0, error = null)
             }
-            doCheck(manual = true)
+            if (doCheck(manual = true) != null) downloadNow()
         }
     }
 
     private suspend fun doCheck(manual: Boolean): ReleaseInfo? {
+        showErrorForCurrentCheck = manual
         refreshSource()
         _state.update { it.copy(checking = true, error = null, upToDate = false) }
         return checker.latestRelease().fold(
@@ -119,7 +125,7 @@ object AutoUpdater {
             },
             onFailure = { e ->
                 _state.update {
-                    if (manual) it.copy(checking = false, error = e.message ?: "检查更新失败")
+                    if (manual || showErrorForCurrentCheck) it.copy(checking = false, error = e.message ?: "检查更新失败")
                     else it.copy(checking = false)   // 静默：失败不打扰，下个周期再试
                 }
                 null

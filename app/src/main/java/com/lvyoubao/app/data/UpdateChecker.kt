@@ -34,7 +34,90 @@ class UpdateChecker(
         const val SOURCE_GITHUB = "github"
         const val SOURCE_AUTO = "auto"
         val SOURCES = listOf(SOURCE_GITEE, SOURCE_GITHUB, SOURCE_AUTO)
+
+        private const val GITEE_WEB_HOST = "https://gitee.com"
+
+        private val GITEE_APK_HREF = Regex(
+            """href=["']((?:https?://[^"']+)?/[^"']*?/releases/download/([^/"']+)/([^"'/?#]+\.apk)[^"']*)["']""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val GITEE_TEXTAREA_CONTENT = Regex(
+            """<textarea[^>]*class=["'][^"']*\bcontent\b[^"']*["'][^>]*>(.*?)</textarea>""",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+        )
+        private val HTML_TITLE = Regex(
+            """<title>(.*?)</title>""",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+        )
+        private val HTML_NUM_ENTITY = Regex("""&#(x?[0-9a-fA-F]+);""")
+
+        /** 常见 HTML 命名与数字实体解码，还原 Gitee Release 页面内嵌的原始 Markdown 更新说明 */
+        internal fun decodeHtmlEntities(raw: String): String {
+            if (!raw.contains('&')) return raw
+            val replacedNum = HTML_NUM_ENTITY.replace(raw) { m ->
+                val spec = m.groupValues[1]
+                val code = if (spec.startsWith("x", ignoreCase = true)) {
+                    spec.substring(1).toIntOrNull(16)
+                } else {
+                    spec.toIntOrNull(10)
+                }
+                if (code != null && Character.isValidCodePoint(code)) {
+                    String(Character.toChars(code))
+                } else {
+                    m.value
+                }
+            }
+            return replacedNum
+                .replace("&quot;", "\"")
+                .replace("&apos;", "'")
+                .replace("&#39;", "'")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&nbsp;", " ")
+                .replace("&amp;", "&")
+        }
+
+        /**
+         * 从 Gitee Releases 网页版 HTML 提取最新版本 tag、APK 下载链接与更新说明。
+         * Gitee Open API v5 匿名请求在共享出口下极易触发 403 Rate Limit Exceeded，
+         * 网页版 `/releases/latest` 直接 302 到最新发行版且不受 API 匿名配额限制。
+         */
+        internal fun parseGiteeReleaseHtml(html: String, giteeHost: String = GITEE_WEB_HOST): ReleaseInfo? {
+            val match = GITEE_APK_HREF.find(html) ?: return null
+            val rawHref = decodeHtmlEntities(match.groupValues[1]).trim()
+            val tag = runCatching {
+                java.net.URLDecoder.decode(match.groupValues[2], "UTF-8")
+            }.getOrDefault(match.groupValues[2]).trim()
+            val fileName = runCatching {
+                java.net.URLDecoder.decode(match.groupValues[3], "UTF-8")
+            }.getOrDefault(match.groupValues[3]).trim()
+            if (tag.isBlank() || fileName.isBlank() || rawHref.isBlank()) return null
+
+            val fullUrl = when {
+                rawHref.startsWith("http://", ignoreCase = true) ||
+                    rawHref.startsWith("https://", ignoreCase = true) -> rawHref
+                rawHref.startsWith("/") -> giteeHost.trimEnd('/') + rawHref
+                else -> "${giteeHost.trimEnd('/')}/$rawHref"
+            }
+
+            val body = GITEE_TEXTAREA_CONTENT.find(html)?.groupValues?.get(1)
+                ?.let { decodeHtmlEntities(it).replace("\r\n", "\n").trim() }
+                ?.takeIf { it.isNotBlank() }
+
+            val title = HTML_TITLE.find(html)?.groupValues?.get(1)
+                ?.let { decodeHtmlEntities(it).substringBefore(" · ").trim() }
+                ?.takeIf { it.isNotBlank() }
+
+            return ReleaseInfo(
+                tag_name = tag,
+                name = title,
+                body = body,
+                assets = listOf(ReleaseAsset(name = fileName, size = 0L, browser_download_url = fullUrl)),
+            )
+        }
     }
+
+    private class HttpCodeException(val code: Int) : IOException("HTTP $code")
 
     /** 用户在更新页选的线路；每次检查/下载前由 AutoUpdater 从设置刷新 */
     @Volatile
@@ -117,14 +200,56 @@ class UpdateChecker(
         }
     }
 
-    /** 首选源：Gitee Release API，结构可直接复用 ReleaseInfo（assets[].browser_download_url） */
+    /**
+     * 首选源：Gitee Releases。
+     * 1) 优先抓取网页端 `/releases/latest`（必要时回落 `/releases`），绕开匿名 `/api/v5` 的 403 限流；
+     *    同时轻量化 `HEAD` 探测 APK 大小；
+     * 2) 网页改版或解析不到时兜底走 `/api/v5/repos/.../releases/latest`。
+     */
     private fun checkViaGitee(): ReleaseInfo {
-        val text = fetchText("$giteeApi/releases/latest")
-        val info = json.decodeFromString<ReleaseInfo>(text)
-        if (info.tag_name.isBlank() || info.apkAsset == null) {
-            throw IOException("Gitee 最新版本没有 APK 附件")
+        var lastError: IOException? = null
+        for (webPath in listOf("/releases/latest", "/releases")) {
+            try {
+                val html = fetchText("https://gitee.com/$giteeRepo$webPath")
+                val parsed = parseGiteeReleaseHtml(html)
+                if (parsed != null && parsed.apkAsset != null) {
+                    val apk = parsed.apkAsset!!
+                    val size = probeContentLength(apk.browser_download_url)
+                    return if (size > 0L) {
+                        parsed.copy(assets = listOf(apk.copy(size = size)))
+                    } else {
+                        parsed
+                    }
+                }
+            } catch (e: IOException) {
+                lastError = e
+            }
         }
-        return info
+        return try {
+            val text = fetchText("$giteeApi/releases/latest")
+            val info = json.decodeFromString<ReleaseInfo>(text)
+            if (info.tag_name.isBlank() || info.apkAsset == null) {
+                throw IOException("Gitee 最新版本没有 APK 附件")
+            }
+            info
+        } catch (e: IOException) {
+            throw lastError ?: e
+        }
+    }
+
+    /** 轻量探测下载附件实际字节数，仅用于界面展示与校验；失败时返回 0L 不阻塞检查流程 */
+    private fun probeContentLength(url: String): Long = try {
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", "lvyoubao-app")
+            .head()
+            .build()
+        probeClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return 0L
+            resp.header("Content-Length")?.toLongOrNull() ?: 0L
+        }
+    } catch (_: IOException) {
+        0L
     }
 
     private suspend fun checkViaApi(): ReleaseInfo {
@@ -243,7 +368,7 @@ class UpdateChecker(
             .get()
             .build()
         client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
+            if (!response.isSuccessful) throw HttpCodeException(response.code)
             return response.body?.string() ?: throw IOException("空响应")
         }
     }
@@ -311,9 +436,10 @@ class UpdateChecker(
                                 }
                             }
                         }
-                        // 完整性校验：长度与 Release 声明不符就不转正，保留断点等下次续传
-                        if (asset.size > 0 && part.length() != asset.size) {
-                            throw IOException("下载不完整（${part.length()}/${asset.size} 字节）")
+                        // 完整性校验：优先校验 Release 声明大小，无声明时按 CDN 返回 Content-Length 校验
+                        val expectedBytes = if (asset.size > 0) asset.size else total
+                        if (expectedBytes > 0 && part.length() != expectedBytes) {
+                            throw IOException("下载不完整（${part.length()}/$expectedBytes 字节）")
                         }
                         // 下完了：part 转正
                         dest.delete()
@@ -337,6 +463,15 @@ class UpdateChecker(
     private inline fun <T> guard(block: () -> T): Result<T> = runCatching(block).recoverCatching { e ->
         throw when (e) {
             is ApiException -> e
+            is HttpCodeException -> when {
+                e.code == 403 || e.code == 429 -> ApiException(
+                    "更新源访问受限（HTTP ${e.code}），可切换「自动切换」或「GitHub 加速」线路重试",
+                    e.code,
+                )
+                e.code == 404 -> ApiException("未找到对应版本的更新信息（HTTP 404）", e.code)
+                e.code >= 500 -> ApiException("更新服务器暂时繁忙（HTTP ${e.code}），请稍后重试", e.code)
+                else -> ApiException("更新服务异常（HTTP ${e.code}），请稍后重试", e.code)
+            }
             is IOException -> ApiException(if (e.message?.contains("timeout", true) == true) "网络超时，请检查网络后重试" else "网络异常，请检查网络后重试")
             else -> ApiException("出错了：${e.message ?: e.javaClass.simpleName}")
         }

@@ -189,7 +189,13 @@ fun UpdateScreen(onClose: () -> Unit, vm: UpdateViewModel) {
                                 .fillMaxWidth()
                                 .height(48.dp),
                             shape = MaterialTheme.shapes.medium,
-                        ) { Text("下载更新（${formatSize(asset?.size ?: 0)}）", fontWeight = FontWeight.Bold) }
+                        ) {
+                            val sizeBytes = asset?.size ?: 0L
+                            Text(
+                                if (sizeBytes > 0L) "下载更新（${formatSize(sizeBytes)}）" else "下载更新",
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
                         // 下载失败：原因 + 重试（断点续传接着传，不从头来）
                         state.error?.let { err ->
                             Spacer(Modifier.height(8.dp))

@@ -52,7 +52,7 @@
 | 📤 | **卡片分享** | 回答一键生成竖版卡片图（表格/图表原样收录），分享到微信或存相册；安卓直达微信选联系人，鸿蒙卓易通走系统分享面板 |
 | ✍️ | **随手记·自动游记** | 一句话记录见闻，AI 合成第一人称游记，可朗读可收藏 |
 | 🈯 | **语音声学纠错** | 本地热词拼音替换 + AI 纠错声学拼音护栏（防语义篡改、方言自适应），飞轮去毒只记人工改动 |
-| ⚡ | **应用内更新** | 启动静默检查 + 手动检查，多线路代理优先 |
+| ⚡ | **应用内更新** | 启动静默检查 + 手动检查，支持 Gitee（网页直连绕开 API 限流 + API 兜底）/ GitHub 加速 / 自动切换三档下载线路 |
 
 ## 🧭 两种界面
 
@@ -106,7 +106,7 @@ app/src/main/java/com/lvyoubao/app/
 │   ├── TrackStore.kt          # 感知轨迹点存储（JSONL，供地图叠加）
 │   ├── GpxUtils.kt            # 标准 GPX 1.1 路书解析与足迹导出（户外轨迹循迹）
 │   ├── LocationContext.kt     # 位置上下文（脱敏坐标 + Geocoder 反解城市）
-│   ├── UpdateChecker.kt       # 应用内更新（API + atom 双层检查，代理优先）
+│   ├── UpdateChecker.kt       # 应用内更新（Gitee 网页/API 双层 + GitHub 多代理探测，断点续传）
 │   ├── ConfigSync.kt          # 扫码同步配置：载荷编解码（局域网推送 + 配置直带两种二维码）
 │   ├── ConfigSyncServer.kt    # 扫码同步接收端：一次性本地 HTTP 服务（ServerSocket + 口令校验）
 │   ├── FullDiagnostics.kt     # 全链路综合诊断：网络/权限/语音唤醒冲突/API/ASR/地图/全双工/TTS 一键体检
