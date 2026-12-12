@@ -166,6 +166,7 @@ fun AskScreen(
     val holdState by vm.holdTalk.state.collectAsState()
     val duplexUi by vm.callController.ui.collectAsState()
     val classicKidQuiz by vm.kidQuiz.collectAsState()
+    val liveSpeaker by vm.liveSpeaker.collectAsState()
     var showClassicCall by remember { mutableStateOf(false) }
     val standbyAllowed by WakeHub.standbyAllowed.collectAsState()
     val wakeOneShot by WakeHub.listeningOneShot.collectAsState()
@@ -884,6 +885,8 @@ fun AskScreen(
                 asrKey = settings.asrKey,
                 dialect = settings.effectiveCallDialect(),
                 bargeInSensitivity = settings.voiceBargeIn,
+                activeSpeakerName = if (settings.speakerIdEnabled) liveSpeaker?.speakerName else null,
+                onIdentifyAudio = { file -> vm.identifyVoiceFile(file) },
                 onJudge = { text -> vm.judgeTurnComplete(text) },
                 onTranscript = { text ->
                     // 与按住说话同一套自动纠正（本地热词 + AI 智能纠错）后直发
@@ -1023,6 +1026,18 @@ private fun SessionDrawerRow(
 @Composable
 private fun UserBubble(message: SessionMessage, onEdit: () -> Unit, onResend: () -> Unit) {
     Column(Modifier.fillMaxWidth()) {
+        message.speakerName?.takeIf { it.isNotBlank() }?.let { who ->
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(bottom = 3.dp, end = 4.dp),
+                horizontalArrangement = Arrangement.End,
+            ) {
+                Text(
+                    "🎙️ $who",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+        }
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.End,

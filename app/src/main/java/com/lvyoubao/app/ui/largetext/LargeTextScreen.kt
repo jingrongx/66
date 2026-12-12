@@ -322,6 +322,7 @@ fun LargeTextScreen(
     val alarmActive by CallTimer.alarmActive.collectAsState()
     val alarmText by CallTimer.alarmText.collectAsState()
     val ttsState by TtsPlayer.state.collectAsState()
+    val liveSpeaker by vm.liveSpeaker.collectAsState()
 
     val context = LocalContext.current
     val keyboard = LocalSoftwareKeyboardController.current
@@ -694,6 +695,8 @@ fun LargeTextScreen(
                 asrKey = settings.asrKey,
                 dialect = settings.effectiveCallDialect(),
                 bargeInSensitivity = settings.voiceBargeIn,
+                activeSpeakerName = if (settings.speakerIdEnabled) liveSpeaker?.speakerName else null,
+                onIdentifyAudio = { file -> vm.identifyVoiceFile(file) },
                 onJudge = { text -> vm.judgeTurnComplete(text) },
                 onTranscript = { text ->
                     // 与按住说话同一套自动纠正（本地热词 + AI 智能纠错）后直发
@@ -1303,8 +1306,9 @@ private fun LargeTextUserBubble(
                             .background(palette.primary),
                     )
                     Spacer(Modifier.width(8.dp))
+                    val author = message.speakerName?.takeIf { it.isNotBlank() }?.let { "🎙️ $it" } ?: "我"
                     Text(
-                        if (timeLabel.isNotEmpty()) "我 · $timeLabel" else "我",
+                        if (timeLabel.isNotEmpty()) "$author · $timeLabel" else author,
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Bold,
                         color = palette.primaryOnSoft,

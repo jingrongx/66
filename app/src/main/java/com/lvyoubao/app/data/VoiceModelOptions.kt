@@ -21,8 +21,8 @@ object VoiceModelOptions {
     data class Option(val id: String, val label: String)
 
     val ASR = listOf(
-        Option("sensevoice", "SenseVoice ｜快速多语言转写·免费（硅基流动）"),
-        Option("telespeech", "TeleSpeech ｜23种方言口音自适应·免费（硅基流动）"),
+        Option("sensevoice", "SenseVoice ｜日常普通话首选·极速（约0.25秒）·抗误触·免费"),
+        Option("telespeech", "TeleSpeech ｜仅重度方言用·23种方言·较慢且弱噪易出语气词"),
         Option("deepseek_asr", "DeepSeek ASR ｜官方识别·准确度高"),
         Option("system_asr", "系统自带识别 ｜离线可用·无网兜底"),
     )

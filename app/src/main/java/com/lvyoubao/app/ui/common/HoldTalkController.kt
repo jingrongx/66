@@ -60,6 +60,7 @@ class HoldTalkController(private val scope: CoroutineScope) {
     private var activePrepareCorpus: (suspend () -> Unit)? = null
     private var activeOnTranscript: (suspend (String) -> Unit)? = null
     private var activeOnError: ((String, String) -> Unit)? = null
+    private var activeOnIdentifyAudio: (suspend (java.io.File) -> Unit)? = null
 
     /** 更新手指是否滑入上方取消热区 */
     fun setCancelling(cancelling: Boolean) {
@@ -264,12 +265,14 @@ class HoldTalkController(private val scope: CoroutineScope) {
     fun release(
         settings: AiSettings,
         prepareCorpus: suspend () -> Unit = {},
+        onIdentifyAudio: (suspend (java.io.File) -> Unit)? = null,
         onTranscript: suspend (String) -> Unit,
         onError: (userVisibleMsg: String, spokenMsg: String) -> Unit,
     ) {
         if (!_state.value.pressing) return
         val token = sessionToken
         activePrepareCorpus = prepareCorpus
+        activeOnIdentifyAudio = onIdentifyAudio
         activeOnTranscript = onTranscript
         activeOnError = onError
 
@@ -344,7 +347,12 @@ class HoldTalkController(private val scope: CoroutineScope) {
                     activeOnError?.invoke(msg, msg)
                     return@launch
                 }
-                val result = SpeechInput.stopAndTranscribe(rec, asrKey, settings.effectiveVoiceDialect())
+                val result = SpeechInput.stopAndTranscribe(
+                    recording = rec,
+                    asrKey = asrKey,
+                    dialect = settings.effectiveVoiceDialect(),
+                    onBeforeDeleteAudio = activeOnIdentifyAudio,
+                )
                 if (token != sessionToken) return@launch
                 result.fold(
                     onSuccess = { raw ->

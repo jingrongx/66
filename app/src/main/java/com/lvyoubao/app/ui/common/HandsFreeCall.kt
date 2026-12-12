@@ -5,6 +5,8 @@ import android.os.SystemClock
 import com.lvyoubao.app.data.LogStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
@@ -27,6 +29,8 @@ class HandsFreeCallSession(
     /** 语义完整性裁决：true=完整 false=不完整 null=判不了（继续等静默预算） */
     private val judgeCompleteness: suspend (String) -> Boolean?,
     private val listener: Listener,
+    /** 可选：与云端转写并发运行的端侧声纹识别钩子（文件删除前完成） */
+    private val onIdentifyAudio: (suspend (File) -> Unit)? = null,
 ) {
 
     interface Listener {
@@ -70,27 +74,31 @@ class HandsFreeCallSession(
         // 通话期间用不上唤醒词，停喂省下端侧 KWS 67% 实时 CPU，把算力留给采集与流式播放
         LocalKws.pause()
         listener.onPhase(CallSpeechPhase.LISTENING)
+        SpeechInput.warmUp()
         val session = ContinuousConversation(
             context,
             config = ContinuousConversation.Config(
-                silenceEndMs = 950L,       // 说完约 0.95 秒收段，兼顾响应速度与语速停顿
+                silenceEndMs = 750L,       // 说完约 0.75 秒收段（加快响应；思考停顿仍由自适应静默 + 完整裁决保底）
                 adaptiveSilence = true,    // 收段门槛跟语速自动放宽；更长的思考停顿交给完整性裁决
-                minSpeechMs = 250L,
-                peakDropDb = 0f,           // 关闭易误杀轻音的峰值回落切段，交由迟滞门限与 RNNoise 保活
-                onsetMarginDb = 9f,        // 通话态起振比待机更敏感，不吞轻声开头
-                minOnsetDb = -48f,
-                standbyVadMin = 0.20f,     // 通话态放宽首帧人声否决，不误杀气音/方言首字
-                onsetRunFrames = 2,        // 160ms 起振，减低首字延迟
-                sustainMarginDb = 5f,      // 维持说话门限比起振放宽 5dB，防止句中音量回落截断
-                sustainVadMin = 0.38f,
+                minSpeechMs = 240L,
+                peakDropDb = 18f,          // 启用峰值回落收段：防止主声讲完后微小背景底音持续续命拖到十几秒
+                onsetMarginDb = 10f,       // 相对底噪抬升 10dB 起振
+                minOnsetDb = -40f,         // 抬高绝对起振底线，压制远场电视呢喃与机器自噪误触发
+                standbyVadMin = 0.28f,     // 过滤明显非人声脉冲
+                onsetRunFrames = 2,        // 160ms 起振，兼顾首字与抗瞬态碰响
+                sustainMarginDb = 5f,      // 维持说话门限比起振放宽 5dB，防止句中轻音节截断
+                sustainVadMin = 0.42f,
                 bargeInSensitivity = bargeInSensitivity,
                 postTtsBlackoutMs = if (bargeInSensitivity > 0) 600L else 900L,
                 // 通话里没有「待机」概念，退出只认挂断，空闲不收麦
                 idleTimeoutMs = 0L,
                 denoise = true,
+                segmentFilter = AudioSegmentFilter.Config(),
+                enableSileroVadGate = true,
             ),
             listener = object : ContinuousConversation.Listener {
                 override fun onSpeechStart() {
+                    EdgeTts.warmUp()
                     listener.onPhase(CallSpeechPhase.HEARING)
                 }
 
@@ -236,16 +244,24 @@ class HandsFreeCallSession(
     private suspend fun transcribe(wav: File, snrDb: Float, duringTts: Boolean): String? {
         val recMs = ((wav.length() - 44).coerceAtLeast(0)) / 32
         // 仅极低信噪比且很短的纯底噪才本地直丢；正常轻声/桌边说话交给云端 ASR 决定，避免误漏听
-        if (snrDb < 5f && recMs < 800L) {
-            LogStore.log("call", "免按：本段太弱（${"%.0f".format(snrDb)}dB, ${recMs}ms），丢弃")
+        if (snrDb < 6f && recMs < 700L) {
+            LogStore.log("call", "免按：本段太弱（${"%.0f".format(snrDb)}dB, ${recMs}ms），静默丢弃")
             wav.delete()
-            if (!duringTts) listener.onNotice("声音有点小，没听清，再说一遍")
             return null
         }
         val t0 = SystemClock.elapsedRealtime()
         val res = try {
-            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                SpeechInput.transcribeFile(wav, asrKey, dialect)
+            coroutineScope {
+                val idJob = onIdentifyAudio?.let { cb ->
+                    async(kotlinx.coroutines.Dispatchers.Default) {
+                        runCatching { cb(wav) }
+                    }
+                }
+                val asrDeferred = async(kotlinx.coroutines.Dispatchers.IO) {
+                    SpeechInput.transcribeFile(wav, asrKey, dialect)
+                }
+                idJob?.await()
+                asrDeferred.await()
             }
         } finally {
             wav.delete()
@@ -257,16 +273,24 @@ class HandsFreeCallSession(
                 (if (duringTts) "[播报窗]" else "") + "「$text」",
         )
         if (res.isFailure) {
-            LogStore.log("call", "免按：转写失败 ${res.exceptionOrNull()?.message}")
-            if (!duringTts && snrDb >= 5f) listener.onNotice("没听清，再说一遍")
+            val err = res.exceptionOrNull()
+            val failure = (err as? SpeechInput.SpeechException)?.failure
+            LogStore.log("call", "免按：转写失败 ${err?.message}")
+            // 纯噪导致没辨出文字（NOT_HEARD）时静默恢复聆听，不喧哗打扰；仅 Key 配置错误或网络断连才明示
+            if (!duringTts && (failure == SpeechInput.SpeechFailure.CONFIG || failure == SpeechInput.SpeechFailure.NETWORK)) {
+                listener.onNotice(SpeechInput.spokenHint(err!!))
+            }
             return null
         }
         if (duringTts && isPureInterruptPhrase(text)) {
             LogStore.log("call", "免按：播报期纯打断口令「$text」，停播等待下句")
             return STOP_ONLY_SENTINEL
         }
-        // 极短碎片词（嗯/啊/单字）当没说，继续听下一句
-        if (WakeHub.isFragmentUtterance(text)) return null
+        // 极短碎片词与多字语气幻觉（嗯/嗯嗯嗯/啊/呃呃/单字）静默过滤，绝不进大模型
+        if (WakeHub.isFragmentUtterance(text)) {
+            LogStore.log("call", "免按：过滤无实义语气碎片「$text」")
+            return null
+        }
         // 回声内容比对：转写和最近 15 秒播出过的文本重合，就是喇叭余音被听成了话
         val spokenRecent = TtsPlayer.recentSpokenForEcho()
         val echoHit = if (duringTts) {

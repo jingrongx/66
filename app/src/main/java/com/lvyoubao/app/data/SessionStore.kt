@@ -29,6 +29,8 @@ data class SessionMessage(
     val ts: Long,
     // 来自豆包全双工实时语音通话：S2S 已原声播报，切回对话界面后禁止被自动朗读重复播报
     val fromDuplexCall: Boolean = false,
+    // 端侧声纹识别出的说话人身份名称（空=未启用或未识别）
+    val speakerName: String? = null,
 ) {
     /** 还原会话上下文中的完整正文（含要点步骤 steps 与行动建议 action，杜绝多轮对话丢失上下文） */
     fun toChatText(): String {

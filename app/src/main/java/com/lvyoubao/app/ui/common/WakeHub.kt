@@ -53,7 +53,12 @@ object WakeHub {
     )
     private val FRAGMENT_WORDS = setOf(
         "嗯", "嗯嗯", "啊", "哦", "噢", "咦", "呃", "好", "好的", "对", "是的", "开始", "这个", "那个",
+        "行", "可以", "嗯啊", "啊嗯", "就是",
     )
+
+    /** 任意长度连续重复的无实义语气幻觉（如 TeleSpeech 常把背景噪识别为「嗯嗯嗯」「嗯嗯。」「呃呃呃」） */
+    private val FILLER_REPEAT_REGEX = Regex("^[嗯啊哦噢咦呃唉哼呵哈唔喔嘿喂嗯啊]+$")
+    private val STRIP_NOISE_CHARS = Regex("[\\p{P}\\p{S}\\s]+")
 
     data class StandbyConfig(
         val sensitivity: Int = 1,
@@ -188,6 +193,14 @@ object WakeHub {
                         peakDropDb = 16f,
                         onsetMarginDb = if (sens >= 2) 8f else 12f,
                         minOnsetDb = if (sens >= 2) -46f else -42f,
+                        segmentFilter = AudioSegmentFilter.Config(
+                            minActiveSpeechMs = 120,
+                            minPeakDb = if (sens >= 2) -38f else -34f,
+                            minP90Db = if (sens >= 2) -45f else -42f,
+                            minMeanSnrDb = 7f,
+                            frameActiveFloorDb = -42f,
+                            minVadSpeechMs = 90,
+                        ),
                     ),
                     listener = object : ContinuousConversation.Listener {
                         override fun onSpeechStart() {
@@ -704,7 +717,9 @@ object WakeHub {
     /** 判定极短无意义碎片词（唤醒后继续等，别打断用户思考） */
     internal fun isFragmentUtterance(clean: String): Boolean {
         val t = clean.trim()
-        return t.isBlank() || t.length <= 1 || t in FRAGMENT_WORDS
+        if (t.isBlank()) return true
+        val core = STRIP_NOISE_CHARS.replace(t, "")
+        return core.isBlank() || core.length <= 1 || core in FRAGMENT_WORDS || FILLER_REPEAT_REGEX.matches(core)
     }
 
     /**

@@ -83,6 +83,7 @@ class SettingsRepository(private val context: Context) {
         val kidCustomTopic = stringPreferencesKey("kid_custom_topic")
         val kidHelpEnabled = booleanPreferencesKey("kid_help_enabled")
         val updateSource = stringPreferencesKey("update_source")
+        val speakerIdEnabled = booleanPreferencesKey("speaker_id_enabled")
     }
 
     val settings: Flow<AiSettings> = context.dataStore.data.map { p ->
@@ -155,6 +156,7 @@ class SettingsRepository(private val context: Context) {
             kidCustomTopic = p[Keys.kidCustomTopic] ?: defaults.kidCustomTopic,
             kidHelpEnabled = p[Keys.kidHelpEnabled] ?: defaults.kidHelpEnabled,
             updateSource = p[Keys.updateSource] ?: defaults.updateSource,
+            speakerIdEnabled = p[Keys.speakerIdEnabled] ?: defaults.speakerIdEnabled,
         )
     }
 
@@ -223,6 +225,7 @@ class SettingsRepository(private val context: Context) {
             p[Keys.kidCustomTopic] = settings.kidCustomTopic
             p[Keys.kidHelpEnabled] = settings.kidHelpEnabled
             p[Keys.updateSource] = settings.updateSource
+            p[Keys.speakerIdEnabled] = settings.speakerIdEnabled
         }
         // 时间配置即时生效：不要让校时/报时等下一轮读取设置
         TimeSync.applySettings(settings)

@@ -143,6 +143,7 @@ fun SparkModeScreen(
     val classicStream by vm.classicCallStream.collectAsState()
     val classicKidQuiz by vm.kidQuiz.collectAsState()
     val ttsState by TtsPlayer.state.collectAsState()
+    val liveSpeaker by vm.liveSpeaker.collectAsState()
     var showClassicCall by remember { mutableStateOf(false) }
 
     val showDuplexCall = duplexUi.active
@@ -853,6 +854,8 @@ fun SparkModeScreen(
                     asrKey = settings.asrKey,
                     dialect = settings.effectiveCallDialect(),
                     bargeInSensitivity = settings.voiceBargeIn,
+                    activeSpeakerName = if (settings.speakerIdEnabled) liveSpeaker?.speakerName else null,
+                    onIdentifyAudio = { file -> vm.identifyVoiceFile(file) },
                     onJudge = { text -> vm.judgeTurnComplete(text) },
                     onTranscript = { text ->
                         // 与按住说话同一套自动纠正（本地热词 + AI 智能纠错）后直接问答
@@ -978,6 +981,15 @@ private fun ChatStream(
                             }
                         }
                         Spacer(Modifier.height((4 * scale).dp))
+                    }
+                    msg.speakerName?.takeIf { it.isNotBlank() }?.let { who ->
+                        Text(
+                            text = "🎙️ $who",
+                            color = SparkColors.accent,
+                            fontSize = (9 * scale).sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(bottom = (2 * scale).dp),
+                        )
                     }
                     Text(
                         text = msg.text,

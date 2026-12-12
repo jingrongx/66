@@ -139,10 +139,16 @@ class AiClient(private val settings: AiSettings) {
     }
 
     /**
-     * 无结构化输出的普通对话（随手记生成游记、纯聊天场景），返回模型原文。
-     * 不带 response_format/tool，兼容所有 OpenAI 兼容服务商。
+     * 无结构化输出的普通对话（纠错器、断句裁判、记忆总结、纯聊天场景），返回模型原文。
+     * 不带 response_format/tool，支持按场景禁用服务端搜索/标题生成并限制 max_tokens 以换取极速响应。
      */
-    suspend fun chatPlain(messages: List<OutMessage>, thinking: Boolean): Result<String> =
+    suspend fun chatPlain(
+        messages: List<OutMessage>,
+        thinking: Boolean,
+        maxTokens: Int? = null,
+        allowWebTools: Boolean = false,
+        requestTitle: Boolean = false,
+    ): Result<String> =
         withContext(Dispatchers.IO) {
             guard {
                 val turn = requestOnce(
@@ -150,6 +156,9 @@ class AiClient(private val settings: AiSettings) {
                     thinking = thinking && isDeepSeek,
                     withJson = false,
                     withTools = false,
+                    maxTokens = maxTokens,
+                    allowWebTools = allowWebTools,
+                    requestTitle = requestTitle,
                 )
                 turn.content?.takeIf { it.isNotBlank() }
                     ?: throw ApiException("这次没有生成出内容，请重试一次")
@@ -588,10 +597,16 @@ class AiClient(private val settings: AiSettings) {
         thinking: Boolean,
         withJson: Boolean,
         withTools: Boolean,
+        maxTokens: Int? = null,
+        allowWebTools: Boolean = true,
+        requestTitle: Boolean = true,
     ): ChatTurn {
         val body = buildJsonObject {
             put("model", settings.model)
             put("messages", messagesJson)
+            if (maxTokens != null && maxTokens > 0) {
+                put("max_tokens", maxTokens)
+            }
             if (withJson) {
                 put("response_format", json.encodeToJsonElement(ResponseFormat("json_object")))
             }
@@ -601,14 +616,16 @@ class AiClient(private val settings: AiSettings) {
                 if (thinking) {
                     put("reasoning_effort", settings.reasoningEffort.ifBlank { "high" })
                 }
-                put("title", buildJsonObject { put("enabled", true) })
+                if (requestTitle) {
+                    put("title", buildJsonObject { put("enabled", true) })
+                }
                 if (settings.safetyCheckEnabled) {
                     put("safety_check", buildJsonObject { put("level", "high") })
                 }
             }
-            if (withTools || (isDeepSeek && settings.searchEnabled)) {
+            if (withTools || (allowWebTools && isDeepSeek && settings.searchEnabled)) {
                 val toolList = buildJsonArray {
-                    if (isDeepSeek && settings.searchEnabled) {
+                    if (allowWebTools && isDeepSeek && settings.searchEnabled) {
                         add(buildJsonObject { put("type", "deepseek_web_search") })
                         add(buildJsonObject { put("type", "deepseek_read_url") })
                     }

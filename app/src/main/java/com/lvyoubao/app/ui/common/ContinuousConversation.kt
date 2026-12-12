@@ -124,6 +124,10 @@ class ContinuousConversation(
         val sustainMarginDb: Float = 0f,
         /** 说话期间的 RNNoise 人声概率保活门槛：模型确认仍在说人话时绝不轻易断句 */
         val sustainVadMin: Float = 0.40f,
+        /** 可选：切段后对 WAV 进行能量+Silero VAD 二次质检与首尾静音裁剪（null=关闭） */
+        val segmentFilter: AudioSegmentFilter.Config? = null,
+        /** 是否使用端侧 0.61MB Silero VAD 模型辅助过滤非人声噪声 */
+        val enableSileroVadGate: Boolean = true,
     )
 
     companion object {
@@ -329,6 +333,11 @@ class ContinuousConversation(
      * （每次重建 AudioRecord，约 1.5 秒窗口）；最终失败才回调一次 onError。
      */
     fun start() {
+        if (config.enableSileroVadGate && config.segmentFilter != null) {
+            thread(isDaemon = true, name = "vad-warm") {
+                SileroVadGate.warmUp(context)
+            }
+        }
         synchronized(stateLock) {
             if (running || starting) return
             stopRequested = false
@@ -821,14 +830,16 @@ class ContinuousConversation(
             noiseFloorDb + maxOf(3f, config.onsetMarginDb - config.sustainMarginDb),
             config.minOnsetDb - config.sustainMarginDb,
         )
-        val vadSupport = denoiseVad >= config.sustainVadMin && db >= noiseFloorDb + 3f
-        // 峰值回落只作为高噪环境下的极端兜底：不得误杀清晰高于底噪或明确为人声的段
+        val vadSupport = denoiseVad >= config.sustainVadMin &&
+            db >= maxOf(noiseFloorDb + 7f, config.minOnsetDb - 6f)
+        // 峰值回落兜底：即使在极安静房间里（底噪 -66dB），一旦能量显著低于本段峰值且已离开人声核心，
+        // 也要按时进入静音断句，防止远处微弱风扇/底音无限期把单段录音拖死到 25~30 秒
         val peakSilent = inSpeech &&
             config.peakDropDb > 0f &&
-            noiseFloorDb > -40f &&
-            denoiseVad < 0.35f &&
+            (now - speechStartAt >= 500L) &&
             db < speechPeakDb - config.peakDropDb &&
-            db < noiseFloorDb + 12f
+            db < maxOf(noiseFloorDb + 9f, config.minOnsetDb - 4f) &&
+            denoiseVad < 0.45f
         val vadVeto = !inSpeech && denoiseVad >= 0f && denoiseVad < config.standbyVadMin
         val isVoice = if (inSpeech) {
             (db >= sustainDb || vadSupport) && !peakSilent
@@ -927,13 +938,60 @@ class ContinuousConversation(
         segment = ByteArrayOutputStream()
         segmentSamples = 0
         if (speechMs < config.minSpeechMs) return // 太短当噪声丢弃
+
+        val filterCfg = config.segmentFilter
+        val rawSnrDb = speechPeakDb - segmentNoiseDb
+        var finalWav: ByteArray? = null
+        var finalSnrDb = rawSnrDb
+
+        if (filterCfg != null) {
+            val pcm16 = ShortArray(data.size / 2) { i ->
+                val lo = data[i * 2].toInt() and 0xFF
+                val hi = data[i * 2 + 1].toInt()
+                ((hi shl 8) or lo).toShort()
+            }
+            val vadProbs = if (config.enableSileroVadGate) {
+                SileroVadGate.computeWindowProbs(context, pcm16)
+            } else null
+            when (
+                val outcome = AudioSegmentFilter.analyzeAndTrim(
+                    pcm16 = pcm16,
+                    noiseFloorDb = segmentNoiseDb,
+                    vadWindowProbs = vadProbs,
+                    config = filterCfg,
+                )
+            ) {
+                is AudioSegmentFilter.Outcome.Rejected -> {
+                    val m = outcome.metrics
+                    LogStore.log(
+                        "conv",
+                        "拦截无效录音（${speechMs}ms peak=${m.peakDb.toInt()}dB p90=${m.p90Db.toInt()}dB " +
+                            "active=${m.activeMs}ms snr=${m.activeSnrDb.toInt()}dB" +
+                            (m.vadSpeechMs?.let { " vad=${it}ms" }.orEmpty()) +
+                            "）：${outcome.reason}",
+                    )
+                    return
+                }
+                is AudioSegmentFilter.Outcome.Accepted -> {
+                    finalWav = AudioSegmentFilter.pcm16ToWav(outcome.trimmedPcm16)
+                    finalSnrDb = outcome.metrics.activeSnrDb
+                    if (outcome.trimmedDurationMs < speechMs * 0.85f) {
+                        LogStore.log(
+                            "conv",
+                            "裁剪首尾静音：${speechMs}ms → ${outcome.trimmedDurationMs}ms " +
+                                "(p90=${outcome.metrics.p90Db.toInt()}dB activeSnr=${finalSnrDb.toInt()}dB)",
+                        )
+                    }
+                }
+            }
+        }
+
         runCatching { listener.onSpeechEnd() }
-        val wav = pcmToWav(data)
+        val wav = finalWav ?: pcmToWav(data)
         val file = File(context.cacheDir, "conv_${System.currentTimeMillis()}.wav")
-        val snrDb = speechPeakDb - segmentNoiseDb
         runCatching {
             FileOutputStream(file).use { it.write(wav) }
-            listener.onUtteranceWithMeta(file, snrDb, fromTts)
+            listener.onUtteranceWithMeta(file, finalSnrDb, fromTts)
         }.onFailure {
             listener.onError("录音保存失败，请重试")
         }

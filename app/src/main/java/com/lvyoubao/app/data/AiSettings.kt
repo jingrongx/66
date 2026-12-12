@@ -79,6 +79,9 @@ data class AiSettings(
     // ===== 应用内更新下载线路 =====
     // gitee=默认国内直连 / github=GitHub 加速代理 / auto=Gitee 优先失败换 GitHub
     val updateSource: String = "gitee",
+
+    // ===== 端侧声纹识别（用户身份识别） =====
+    val speakerIdEnabled: Boolean = false,
 ) {
     /** 经典串行通话是否走免按模式（需硅基流动 ASR Key，且通话 ASR 模型未选纯系统离线识别） */
     fun isCallHandsFreeSupported(): Boolean =

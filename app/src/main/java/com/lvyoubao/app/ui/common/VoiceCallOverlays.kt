@@ -72,7 +72,12 @@ import kotlinx.coroutines.delay
 import java.util.Locale
 
 /** 通话会话流的一条消息：user=识别稿（右侧），assistant=回答（左侧）；streaming=还在收字 */
-data class DuplexTurnUi(val role: String, val text: String, val streaming: Boolean = false)
+data class DuplexTurnUi(
+    val role: String,
+    val text: String,
+    val streaming: Boolean = false,
+    val speakerName: String? = null,
+)
 
 /**
  * 经典串行通话「免按」驱动数据：统一为豆包全双工同款界面（VAD 自动断句、说完自动问；
@@ -86,6 +91,10 @@ data class HandsFreeUi(
     val dialect: Boolean,
     /** 允许的语音打断灵敏度（0=半双工，1/2=按硬件AEC/耳机自动启用语音打断） */
     val bargeInSensitivity: Int = 1,
+    /** 当前声纹识别出的活跃说话人（为空时不额外展示） */
+    val activeSpeakerName: String? = null,
+    /** 与云端转写并发执行的端侧声纹识别入口 */
+    val onIdentifyAudio: (suspend (java.io.File) -> Unit)? = null,
     /** 语义完整性裁决：true=完整 false=不完整 null=判不了（继续等静默预算） */
     val onJudge: suspend (String) -> Boolean?,
     /** 一轮话说完（可能多段拼接，已过过滤与裁决），调用方负责发送 */
@@ -504,12 +513,26 @@ fun DoubaoCallOverlay(
                     val t = turns[idx]
                     val body = if (t.streaming && t.text.isBlank()) "…" else t.text
                     if (t.role == "user") {
-                        Surface(
-                            color = Color(0xFFD8EEF8),
-                            shape = RoundedCornerShape(18.dp),
-                            modifier = Modifier.fillMaxWidth().wrapContentWidth(Alignment.End),
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalAlignment = Alignment.End,
                         ) {
-                            Text(body, fontSize = 22.sp, color = Color(0xFF0B3A55), modifier = Modifier.padding(16.dp))
+                            t.speakerName?.takeIf { it.isNotBlank() }?.let { who ->
+                                Text(
+                                    "🎙️ $who",
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.padding(end = 6.dp, bottom = 2.dp),
+                                )
+                            }
+                            Surface(
+                                color = Color(0xFFD8EEF8),
+                                shape = RoundedCornerShape(18.dp),
+                                modifier = Modifier.wrapContentWidth(Alignment.End),
+                            ) {
+                                Text(body, fontSize = 22.sp, color = Color(0xFF0B3A55), modifier = Modifier.padding(16.dp))
+                            }
                         }
                     } else {
                         Surface(
@@ -723,6 +746,7 @@ fun SerialCallOverlay(
                 dialect = handsFree.dialect,
                 bargeInSensitivity = effectiveBargeIn,
                 judgeCompleteness = { text -> handsFree.onJudge(text) },
+                onIdentifyAudio = handsFree.onIdentifyAudio,
                 listener = object : HandsFreeCallSession.Listener {
                     override fun onTranscript(text: String) {
                         hfNoticeMsg = null
@@ -767,6 +791,7 @@ fun SerialCallOverlay(
                         DuplexTurnUi(
                             role = m.role,
                             text = if (m.role == "user") m.text else callTranscriptText(m),
+                            speakerName = if (m.role == "user") m.speakerName else null,
                         ),
                     )
                 }
@@ -780,7 +805,8 @@ fun SerialCallOverlay(
         } else {
             DoubaoDuplexClient.State.LISTENING
         }
-        val serialStatus = when {
+        val speakerTag = handsFree?.activeSpeakerName?.takeIf { it.isNotBlank() }?.let { "🎙️ $it · " }.orEmpty()
+        val serialStatus = speakerTag + when {
             sending -> "正在帮你想…"
             ttsSpeaking -> if (effectiveBargeIn > 0) "正在回答 · 可直接说话打断" else "正在回答…"
             speechPhase == CallSpeechPhase.HEARING -> "正在听你说…"

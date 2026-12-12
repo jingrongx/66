@@ -577,6 +577,9 @@ fun SettingsScreen(
                         }
                     }
 
+                    // ==================== 4.6 用户身份识别（离线声纹） ====================
+                    VoicePrintSection(app = app, state = state, vm = vm)
+
                     // ==================== 5. 常用地址管理 ====================
                     SettingsSectionTitle("常用地址管理", SectionAccent.Emerald)
                     SettingsCard {

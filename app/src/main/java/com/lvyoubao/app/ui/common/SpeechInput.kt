@@ -18,6 +18,8 @@ import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -365,6 +367,11 @@ object SpeechInput {
     @Volatile
     private var lastWarmAt = 0L
 
+    /** 预热声纹/ASR 连接池与 DNS/TLS（进入通话页或开始说话时异步触发） */
+    fun warmUp() {
+        warmConnectionAsync()
+    }
+
     /** 录音期间预热连接：只建连不发业务请求（401/404 都无所谓，连接池已经拿到连接了） */
     private fun warmConnectionAsync() {
         val now = System.currentTimeMillis()
@@ -392,6 +399,7 @@ object SpeechInput {
         asrKey: String,
         dialect: Boolean = false,
         postRollMs: Long = 400L,
+        onBeforeDeleteAudio: (suspend (File) -> Unit)? = null,
     ): Result<String> {
         if (postRollMs > 0) {
             kotlinx.coroutines.delay(postRollMs)
@@ -412,7 +420,16 @@ object SpeechInput {
             Result.failure(SpeechException(SpeechFailure.NOT_HEARD, message = "没录到声音，请贴近手机再说一次"))
         } else {
             val tAsr = android.os.SystemClock.elapsedRealtime()
-            val r = transcribeFile(recording.file, asrKey, dialect)
+            val r = coroutineScope {
+                val identifyJob = onBeforeDeleteAudio?.let { cb ->
+                    async(Dispatchers.Default) { runCatching { cb(recording.file) } }
+                }
+                val transJob = async(Dispatchers.IO) {
+                    transcribeFile(recording.file, asrKey, dialect)
+                }
+                identifyJob?.await()
+                transJob.await()
+            }
             val asrCost = android.os.SystemClock.elapsedRealtime() - tAsr
             LogStore.log(
                 "asr",
@@ -477,7 +494,9 @@ object SpeechInput {
                     val parsed = runCatching {
                         json.decodeFromString<TranscribeResponse>(text).text
                     }.getOrDefault("")
-                    parsed.trim().ifBlank { throw SpeechException(SpeechFailure.NOT_HEARD, message = "没听清楚，请再试一次") }
+                    cleanAsrTranscript(parsed).ifBlank {
+                        throw SpeechException(SpeechFailure.NOT_HEARD, message = "没听清楚，请再试一次")
+                    }
                 }
             }.recoverCatching { e ->
                 if (e is IllegalStateException) throw e // 含 SpeechException：分类已带好，原样上抛
@@ -495,6 +514,32 @@ object SpeechInput {
             .readTimeout(60, TimeUnit.SECONDS)
             .build()
     }
+
+    /**
+     * 清洗云端 ASR 转写结果：
+     * - 去掉 SenseVoice 偶尔夹带的控制标签（如 `<|zh|>`, `<|NEUTRAL|>`）
+     * - 去掉情绪 Emoji / 符号字符（如 `😡`、`😊` 等非文本字符），避免进对话与被 TTS 读出异常
+     */
+    internal fun cleanAsrTranscript(raw: String): String {
+        if (raw.isBlank()) return ""
+        val noTags = ASR_TAG_REGEX.replace(raw, " ")
+        val sb = StringBuilder(noTags.length)
+        var i = 0
+        while (i < noTags.length) {
+            val cp = noTags.codePointAt(i)
+            val charCount = Character.charCount(cp)
+            val type = Character.getType(cp)
+            val drop = cp in 0x1F000..0x1FFFF || // Emoji 补充平面
+                cp in 0x2600..0x27BF ||        // 杂项符号 / Dingbats
+                cp == 0xFE0F || cp == 0x200D ||  // 变体选择符与 ZWJ
+                type == Character.OTHER_SYMBOL.toInt()
+            if (!drop) sb.appendCodePoint(cp)
+            i += charCount
+        }
+        return sb.toString().replace(Regex("\\s+"), " ").trim()
+    }
+
+    private val ASR_TAG_REGEX = Regex("<\\|[^|<>]+\\|>")
 
     @Serializable
     private data class TranscribeResponse(val text: String = "")

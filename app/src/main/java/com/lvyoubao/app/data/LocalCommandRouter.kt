@@ -30,6 +30,15 @@ object LocalCommandRouter {
 
     fun needsAiCommandCheck(text: String): Boolean = ACTION_HINTS.any { text.contains(it) }
 
+    /** 是否已明确命中本机确定性快指令（挂断/音量/电量/定时/头部止停）：命中则直行秒回，免去多余 AI 纠错等待 */
+    fun isInstantLocalCommand(text: String): Boolean =
+        matchByeFast(text) ||
+            matchBatteryQuestion(text) ||
+            matchVolumeFast(text) != null ||
+            matchTimerFast(text) != null ||
+            RobotIntent.matchStopFast(text) ||
+            RobotIntent.matchHeadFast(text) != null
+
     /** 本地计时短句匹配：「15分钟后提醒我关火」→ (900, "关火")；否定或取消交给后续分支 */
     fun matchTimerFast(text: String): Pair<Int, String>? {
         val t = text.trim().trimEnd('。', '！', '!', '.', '，', ',')

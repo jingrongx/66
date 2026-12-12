@@ -78,6 +78,16 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
     private val sessions = app.sessionStore
     private val memory = app.memoryStore
     private val noteStore = app.noteStore
+    private val speakerRecognizer = app.speakerRecognizer
+    private val voiceprintStore = app.voiceprintStore
+    /** 端侧声纹识别出的当前活跃说话人（用于顶部与气泡实时显示） */
+    val liveSpeaker = voiceprintStore.liveSpeaker
+
+    /** 与云端 ASR 并发执行的端侧声纹识别 */
+    suspend fun identifyVoiceFile(file: File) {
+        val enabled = repo.settings.firstOrNull()?.speakerIdEnabled ?: false
+        speakerRecognizer.processAudioFileForIdentity(file, enabled)
+    }
     // 语音自动发送用应用级 Context 调 send（定位/工具/存储都用得着，不需要 Activity）
     private val appContext: Context = app.applicationContext
 
@@ -193,6 +203,7 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
         holdTalk.release(
             settings = voiceSettings,
             prepareCorpus = { HotwordCorrector.buildIfNeeded(sessionList.value, quickNotes, memoryFacts) },
+            onIdentifyAudio = { file -> identifyVoiceFile(file) },
             onTranscript = { spoken ->
                 handleHoldTalkTranscript(context, voiceSettings, spoken, autoSend)
             },
@@ -514,25 +525,42 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
             val callSettings = settingsValue.resolveLlmSettings(settingsValue.callLlmModel)
             HotwordCorrector.buildIfNeeded(sessionList.value, quickNotes, memoryFacts)
             val draft = HotwordCorrector.correct(text)
-            val canPolish = draft.length >= 4 && callSettings.apiKey.isNotBlank()
+            EdgeTts.warmUp()
+            val canPolish = draft.length >= 4 &&
+                callSettings.apiKey.isNotBlank() &&
+                !LocalCommandRouter.isInstantLocalCommand(draft)
             val recent = if (canPolish) recentDialogue() else ""
             val facts = if (canPolish) memory.profileFacts().take(8).joinToString("；") else ""
+            val callDialect = settingsValue.effectiveCallDialect()
 
-            // 短问句：同步纠错，纠错稿进模型（代价 +1~2 秒，换专有名词不被答错）
+            // 通话问句（≤ CALL_SYNC_POLISH_MAX 字）：限时同步 AI 纠错，纠错稿真正进模型
             if (canPolish && draft.length <= CALL_SYNC_POLISH_MAX) {
-                val polished = VoicePolish.correct(callSettings, draft, recent, facts)
+                val polished = VoicePolish.correct(
+                    settings = callSettings,
+                    draft = draft,
+                    recent = recent,
+                    facts = facts,
+                    dialectOverride = callDialect,
+                    timeoutMs = 2_200L,
+                )
                 val finalText = polished ?: draft
-                LogStore.log("call", "短问句同步纠错：$draft → $finalText")
+                LogStore.log("call", "通话同步纠错：$draft → $finalText")
                 send(context, directQuestion = finalText, voiceTurn = true, isCallTurn = true)
                 return@launch
             }
 
             send(context, directQuestion = draft, voiceTurn = true, isCallTurn = true)
-            // 长句异步纠错：结果回来就地改气泡；期间用户若又问了一句则作废（按原稿比对）
+            // 超长叙述句异步纠错：结果回来就地改气泡
             if (canPolish) {
                 launch {
-                    val polished = VoicePolish.correct(callSettings, draft, recent, facts)
-                        ?: return@launch
+                    val polished = VoicePolish.correct(
+                        settings = callSettings,
+                        draft = draft,
+                        recent = recent,
+                        facts = facts,
+                        dialectOverride = callDialect,
+                        timeoutMs = 6_000L,
+                    ) ?: return@launch
                     val sid = currentSessionId.value ?: return@launch
                     sessions.updateLastUser(sid, draft, polished)
                 }
@@ -847,7 +875,13 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                     }
                     .orEmpty()
                 val facts = memory.profileFacts().take(8).joinToString("；")
-                val polished = VoicePolish.correct(settingsValue, draft, recent, facts) ?: return@launch
+                val polished = VoicePolish.correct(
+                    settings = settingsValue,
+                    draft = draft,
+                    recent = recent,
+                    facts = facts,
+                    dialectOverride = rawSettings.effectiveVoiceDialect(),
+                ) ?: return@launch
                 // 用户没动过输入框、也还没发送才回填；动过就尊重用户的版本
                 if (_ui.value.question == draft && !_ui.value.sending) {
                     _ui.update { it.copy(question = polished) }
@@ -1085,6 +1119,9 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                 if (hadImage) "（看看这个）" else "（附件）"
             }
             val sentImagePaths = imageAttachments.mapNotNull { it.localPath }
+            val currentSpeaker = if (isVoiceInput && rawSettings.speakerIdEnabled) {
+                voiceprintStore.currentSpeakerName()
+            } else null
             sessions.appendMessage(
                 sessionId,
                 SessionMessage(
@@ -1093,12 +1130,29 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                     hadImage = hadImage,
                     imagePaths = sentImagePaths,
                     ts = now,
+                    speakerName = currentSpeaker,
                 ),
             )
 
             val clearDraftUi: (UiState) -> UiState = { s ->
                 if (directQuestion == null) s.copy(sending = false, question = "", attachments = emptyList(), error = null)
                 else s.copy(sending = false, error = null)
+            }
+
+            // 口头声纹身份指令（「记住我的声音，我是爸爸」「我是谁」）：本地完成并语音确认
+            if (imageAttachments.isEmpty() && textFiles.isEmpty()) {
+                val speakerReply = speakerRecognizer.handleVoiceCommand(question, rawSettings.speakerIdEnabled)
+                if (speakerReply != null) {
+                    val willSpeak = liveSpeakEnabled || rawSettings.autoSpeak
+                    if (willSpeak) _speech.value = Speech.STREAMING
+                    sessions.appendMessage(
+                        sessionId,
+                        SessionMessage(role = "assistant", text = speakerReply, ts = System.currentTimeMillis()),
+                    )
+                    _ui.update(clearDraftUi)
+                    if (willSpeak) TtsPlayer.speak(context, speakerReply)
+                    return@launch
+                }
             }
 
             // 本地快路与本机动作统一路由（时间/日期/电量/音量/计时闹钟/记事/查记忆/机器人动作）：
@@ -1211,6 +1265,13 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                 if (memoryBlock.isNotBlank()) {
                     appendLine()
                     append(memoryBlock)
+                }
+                if (rawSettings.speakerIdEnabled) {
+                    val speakerBlock = voiceprintStore.promptContextBlock()
+                    if (speakerBlock.isNotBlank()) {
+                        appendLine()
+                        append(speakerBlock)
+                    }
                 }
             }
 
@@ -1822,15 +1883,8 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
         /** 相册一次最多选几张（发送时的真正上限由各供应商预设 maxImages 把控） */
         const val MAX_PICK_IMAGES = 4
 
-        /**
-         * 免按通话里「短问句」的长度上限：不超过它的转写稿走**同步** AI 纠错。
-         *
-         * 为什么短句要同步：v0.9.105 把纠错整体改成异步回填后，它只改气泡文本、模型拿到的
-         * 还是错字——「啤酒浸膏」识别成「啤酒敬高」照着答就跑偏。专有名词恰恰集中在短问句里
-         * （「X是什么」「X怎么用」），这类答错比慢 1~2 秒糟糕得多。
-         * 长句（叙述性的）错一两个字不影响主旨，继续异步，保首字延迟。
-         */
-        const val CALL_SYNC_POLISH_MAX = 20
+        /** 免按通话同步 AI 纠错长度上限（放宽至 50 字以覆盖常见口语问句，配合 2.2 秒快速兜底） */
+        const val CALL_SYNC_POLISH_MAX = 50
 
         /**
          * 历史窗口字符预算：从最新往旧连续装入，超出部分由滚动摘要压缩兜底。

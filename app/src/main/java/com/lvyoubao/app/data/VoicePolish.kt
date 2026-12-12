@@ -8,57 +8,57 @@ package com.lvyoubao.app.data
  */
 object VoicePolish {
 
-    /** 纠错返回 null = 不改（Key 缺失/太短/超时/护栏否决），调用方用原稿继续 */
+    /**
+     * 纠错返回 null = 不改（Key 缺失/太短/超时/护栏否决），调用方用原稿继续。
+     * @param dialectOverride 显式覆盖当前通道方言模式（如通话选 TeleSpeech 时传 effectiveCallDialect()）
+     * @param timeoutMs 超时毫秒数（通话同步路径建议 2200ms 快速兜底，按住草稿路径可 6000ms）
+     */
     suspend fun correct(
         settings: AiSettings,
         draft: String,
         recent: String,
         facts: String,
+        dialectOverride: Boolean? = null,
+        timeoutMs: Long = 6_000L,
     ): String? {
         if (settings.apiKey.isBlank()) return null
         if (draft.length < 4) return null
-        val isDialect = settings.dialectMode
+        val isDialect = dialectOverride ?: settings.dialectMode
         val prompt = buildString {
-            appendLine("【最近对话】（专有名词写法的参考来源）")
-            appendLine(recent.ifBlank { "（无）" })
+            if (recent.isNotBlank()) {
+                appendLine("【最近对话（供核对专有名词）】")
+                appendLine(recent)
+            }
             if (facts.isNotBlank()) appendLine("【用户常用词】$facts")
             val learned = HotwordCorrector.learnedFixBlock()
             if (learned.isNotBlank()) {
-                appendLine()
                 append(learned)
+                appendLine()
             }
             if (isDialect) {
-                appendLine()
-                appendLine("【特别说明】用户开启了方言口音识别（TeleSpeech-ASR），语音稿可能包含方言口音发音偏差或方言通假字；允许修正明显的发音错别字，但严禁根据上下文无端篡改提问主题！")
+                appendLine("【方言识别模式】说话含地方口音偏误，可修正同音/近音错别字，严禁篡改原意。")
             }
-            appendLine()
-            appendLine("【刚识别出的语音稿】$draft")
+            appendLine("【语音原稿】$draft")
             append(
-                "任务：语音识别纠错。只把语音稿里明显的识别错误改掉：同音错字、近音错字、数字混写" +
-                    "（如「90酸」改「酒石酸」）、粘连断句、多余标点；专有名词（地名/药名/人名/景点）" +
-                    "优先参考最近对话里出现的正确字形写法。\n" +
-                    "【铁律原则】\n" +
-                    "1.严禁语义篡改：你只是听觉纠错器，绝对不能顺着上下文话题脑补或改变用户的提问主旨！" +
-                    "严禁把原句里的词汇替换为上一轮对话中讨论的词汇（例如上一轮在讨论颜色，绝不能把本句涉及味道、酸甜的词改成颜色）；\n" +
-                    "2.只输出纠正后的语音稿原文，一个字都不能多、一个字都不能少；\n" +
-                    "3.绝不回答问题、绝不补充任何内容、绝不解释；\n" +
-                    "4.拿不准的一律保持原样（宁可不改，不可改错）；\n" +
-                    "5.改动幅度必须很小，且改动后的词在发音上必须与原稿高度相近（同音或近音）。",
+                "只修正明显同音/近音错字、数字混写（如90酸→酒石酸）和粘连错词；" +
+                    "严禁回答、严禁顺着上下文脑补改变提问主题，拿不准一律原样输出。",
             )
         }
+        val budgetTokens = (draft.length * 2 + 40).coerceIn(64, 220)
         val reply = try {
-            kotlinx.coroutines.withTimeout(8_000) {
+            kotlinx.coroutines.withTimeout(timeoutMs) {
                 AiClient(settings).chatPlain(
                     listOf(
                         OutMessage(
                             "system",
-                            "你是语音识别纠错器，唯一的职责是把语音稿里的识别错字改对。" +
-                                "只输出纠正后的语音稿原文本身；绝不回答问题、绝不解释、绝不加引号或任何多余文字。" +
-                                "你不是助手，是纠错过滤器。",
+                            "你是极速语音纠错过滤器。只输出修正后的语音原文，绝不解释、不问答、不加引号。",
                         ),
                         OutMessage("user", prompt),
                     ),
                     thinking = false,
+                    maxTokens = budgetTokens,
+                    allowWebTools = false,
+                    requestTitle = false,
                 ).getOrNull()
             }
         } catch (_: kotlinx.coroutines.TimeoutCancellationException) {
@@ -107,7 +107,7 @@ object VoicePolish {
     suspend fun judgeComplete(settings: AiSettings, text: String): Boolean? {
         if (settings.apiKey.isBlank()) return null
         val reply = try {
-            kotlinx.coroutines.withTimeout(6_000) {
+            kotlinx.coroutines.withTimeout(3_500) {
                 AiClient(settings).chatPlain(
                     listOf(
                         OutMessage(
@@ -116,15 +116,14 @@ object VoicePolish {
                         ),
                         OutMessage(
                             "user",
-                            "判断下面这段用户语音转写稿是否语义完整——即它能否作为一句独立的指令或提问直接答复，" +
-                                "而不像话说到一半被停顿截断。\n" +
-                                "【语音稿】$text\n" +
-                                "判断要点：句尾是否悬空（如「我想」「然后」「帮我查一下」后面没有了）、宾语或关键信息是否缺失、" +
-                                "是否明显未说完。不要因为「话说得简短」就判不完整——简短但独立成立就是完整。\n" +
-                                "只回答两个字：完整 或 不完整。",
+                            "判断下面这段语音稿能否作为一句独立提问直接答复（非半截悬空）。" +
+                                "\n【语音稿】$text\n只回答两个字：完整 或 不完整。",
                         ),
                     ),
                     thinking = false,
+                    maxTokens = 12,
+                    allowWebTools = false,
+                    requestTitle = false,
                 ).getOrNull()
             }
         } catch (_: kotlinx.coroutines.TimeoutCancellationException) {

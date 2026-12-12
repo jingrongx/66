@@ -75,6 +75,7 @@ data class SparkMessage(
     val photos: List<Bitmap> = emptyList(),
     val mapCard: MapCardData? = null,
     val hanziCard: HanziCardData? = null,
+    val speakerName: String? = null,
 )
 
 /** 待发送照片：解码转正后的位图 + 视觉模型要的 base64 dataUrl */
@@ -96,12 +97,20 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
          * 与 [com.lvyoubao.app.ui.ChatViewModel.CALL_SYNC_POLISH_MAX] 保持同值——
          * 三种模式共用一条通话链路，两处口径漂移就是两种手感。
          */
-        const val CALL_SYNC_POLISH_MAX = 20
+        const val CALL_SYNC_POLISH_MAX = 50
     }
 
     private val repo = app.settingsRepository
     private val memory = app.memoryStore
     private val notes = app.noteStore
+    private val speakerRecognizer = app.speakerRecognizer
+    private val voiceprintStore = app.voiceprintStore
+    val liveSpeaker = voiceprintStore.liveSpeaker
+
+    suspend fun identifyVoiceFile(file: java.io.File) {
+        val enabled = settings.value.speakerIdEnabled
+        speakerRecognizer.processAudioFileForIdentity(file, enabled)
+    }
     private val appContext = app.applicationContext
 
     val settings: StateFlow<AiSettings> = repo.settings
@@ -605,6 +614,7 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
         val voiceSettings = settings.value.let { it.copy(dialectMode = it.effectiveVoiceDialect()) }
         holdTalk.release(
             settings = voiceSettings,
+            onIdentifyAudio = { file -> identifyVoiceFile(file) },
             onTranscript = { clean ->
                 val pending = _pendingPhotos.value
                 _pendingPhotos.value = emptyList()
@@ -659,9 +669,13 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
             // 儿童闯关必须先于纠错：ASR 稿「第一个」被 VoicePolish 改写就判不准了
             if (consumeKidAnswer(text.trim())) return@launch
             val draft = HotwordCorrector.correct(text.trim())
+            EdgeTts.warmUp()
             val cur = settings.value
             val callSettings = cur.resolveLlmSettings(cur.callLlmModel)
-            val canPolish = draft.length >= 4 && callSettings.apiKey.isNotBlank()
+            val canPolish = draft.length >= 4 &&
+                callSettings.apiKey.isNotBlank() &&
+                !LocalCommandRouter.isInstantLocalCommand(draft)
+            val callDialect = cur.effectiveCallDialect()
 
             if (canPolish && draft.length <= CALL_SYNC_POLISH_MAX) {
                 val facts = memory.profileFacts().take(8).joinToString("；")
@@ -670,9 +684,16 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
                     .joinToString("\n") { m ->
                         (if (m.role == "user") "用户" else "助手") + "：" + m.text.take(80)
                     }
-                val polished = com.lvyoubao.app.data.VoicePolish.correct(callSettings, draft, recent, facts)
+                val polished = com.lvyoubao.app.data.VoicePolish.correct(
+                    settings = callSettings,
+                    draft = draft,
+                    recent = recent,
+                    facts = facts,
+                    dialectOverride = callDialect,
+                    timeoutMs = 2_200L,
+                )
                 val finalText = polished ?: draft
-                LogStore.log("call", "短问句同步纠错：$draft → $finalText")
+                LogStore.log("call", "通话同步纠错：$draft → $finalText")
                 answerVoiceQuestion(finalText, isCallTurn = true)
                 return@launch
             }
@@ -686,8 +707,14 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
                         .joinToString("\n") { m ->
                             (if (m.role == "user") "用户" else "助手") + "：" + m.text.take(80)
                         }
-                    val polished = com.lvyoubao.app.data.VoicePolish.correct(callSettings, draft, recent, facts)
-                        ?: return@launch
+                    val polished = com.lvyoubao.app.data.VoicePolish.correct(
+                        settings = callSettings,
+                        draft = draft,
+                        recent = recent,
+                        facts = facts,
+                        dialectOverride = callDialect,
+                        timeoutMs = 6_000L,
+                    ) ?: return@launch
                     SparkChatStore.updateLastUser(draft, polished)
                 }
             }
@@ -802,11 +829,29 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
             return
         }
         ScreenAwake.keepOn()
-        appendMessage(SparkMessage(role = "user", text = clean, photos = photos.map { it.bitmap }))
+        val curSettings = settings.value
+        val activeSpeaker = if (curSettings.speakerIdEnabled) voiceprintStore.currentSpeakerName() else null
+        appendMessage(
+            SparkMessage(
+                role = "user",
+                text = clean,
+                photos = photos.map { it.bitmap },
+                speakerName = activeSpeaker,
+            ),
+        )
         _showEyes.value = false
+
+        val speakerReply = if (photos.isEmpty()) {
+            speakerRecognizer.handleVoiceCommand(clean, curSettings.speakerIdEnabled)
+        } else null
+        if (speakerReply != null) {
+            activeTurnId++
+            appendMessage(SparkMessage("assistant", speakerReply))
+            speakHint(appContext, speakerReply)
+            return
+        }
         _eyeState.value = SparkEyeState.THINKING
 
-        val curSettings = settings.value
         val outcome = LocalCommandRouter.tryHandle(
             context = appContext,
             settings = curSettings,
@@ -993,6 +1038,13 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
                     if (facts.isNotEmpty()) {
                         appendLine("【关于用户】")
                         facts.take(10).forEach { appendLine("- $it") }
+                    }
+                }
+                if (rawSettings.speakerIdEnabled) {
+                    val speakerBlock = voiceprintStore.promptContextBlock()
+                    if (speakerBlock.isNotBlank()) {
+                        appendLine()
+                        append(speakerBlock)
                     }
                 }
             }

@@ -12,6 +12,8 @@ import com.lvyoubao.app.data.SessionStore
 import com.lvyoubao.app.data.SettingsRepository
 import com.lvyoubao.app.data.TrackStore
 import com.lvyoubao.app.data.observation.ObservationStore
+import com.lvyoubao.app.data.speaker.SpeakerRecognizer
+import com.lvyoubao.app.data.speaker.VoiceprintStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
@@ -24,6 +26,8 @@ class TravelApp : Application() {
     val observationStore: ObservationStore by lazy { ObservationStore(this) }
     val trackStore: TrackStore by lazy { TrackStore(this) }
     val noteStore: NoteStore by lazy { NoteStore(this) }
+    val voiceprintStore: VoiceprintStore by lazy { VoiceprintStore(this) }
+    val speakerRecognizer: SpeakerRecognizer by lazy { SpeakerRecognizer(this, voiceprintStore) }
 
     override fun onCreate() {
         super.onCreate()
@@ -37,7 +41,11 @@ class TravelApp : Application() {
         // 不能等 Flow 异步到达——否则启动后第一句会用默认口径答。
         runCatching {
             kotlinx.coroutines.runBlocking {
-                com.lvyoubao.app.data.TimeSync.applySettings(settingsRepository.settings.first())
+                val initSettings = settingsRepository.settings.first()
+                com.lvyoubao.app.data.TimeSync.applySettings(initSettings)
+                if (initSettings.speakerIdEnabled) {
+                    speakerRecognizer.warmUpAsync()
+                }
             }
         }
         // 通话 FC 的共享倒计时到点要开口说话，先喂 applicationContext

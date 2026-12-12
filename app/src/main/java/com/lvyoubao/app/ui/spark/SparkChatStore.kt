@@ -94,7 +94,14 @@ object SparkChatStore {
                 BitmapFactory.decodeFile(path, opt)
             }.getOrNull()
         }
-        return SparkMessage(role = role, text = text, photos = bitmaps, mapCard = mapCard)
+        return SparkMessage(
+            role = role,
+            text = text,
+            photos = bitmaps,
+            mapCard = mapCard,
+            hanziCard = hanziCard,
+            speakerName = speakerName,
+        )
     }
 
     /** 照片落盘（和普通模式共用 filesDir/sent_images，切模式互相看得到） */
@@ -127,6 +134,7 @@ object SparkChatStore {
                     hadImage = paths.isNotEmpty(),
                     imagePaths = paths,
                     ts = ts,
+                    speakerName = msg.speakerName,
                 ),
             )
         }
