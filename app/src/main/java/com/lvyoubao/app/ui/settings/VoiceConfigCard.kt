@@ -2,6 +2,7 @@ package com.lvyoubao.app.ui.settings
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,14 +15,18 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lvyoubao.app.data.VoiceModelOptions
+import com.lvyoubao.app.data.duplex.AecManager
 import com.lvyoubao.app.ui.SettingsViewModel
 
 private data class EngineOption(val id: String, val label: String, val enabled: Boolean = true)
@@ -38,8 +43,17 @@ private data class VoiceOption(val id: String, val label: String)
 @Composable
 internal fun VoiceConfigCard(state: SettingsViewModel.UiState, vm: SettingsViewModel) {
     val p = LocalSettingsPalette.current
+    val context = LocalContext.current
+    val aecRevision by AecManager.policyRevision.collectAsState()
     val d = state.draft
     val fieldBg = if (p.isDark) Color(0xFF0F172A) else Color(0xFFFFFFFF)
+
+    val aecOptions = listOf(
+        VoiceOption(AecManager.MODE_AUTO, "智能混合 ｜硬件AEC优先，失效或卓易通自动切 SpeexDSP（推荐）"),
+        VoiceOption(AecManager.MODE_SOFTWARE, "软件 AEC (SpeexDSP) ｜媒体高音质外放 · 端侧频域消回声"),
+        VoiceOption(AecManager.MODE_HARDWARE, "仅硬件通信 AEC ｜强走系统通话链 · 极低 CPU 占用"),
+        VoiceOption(AecManager.MODE_OFF, "关闭 AEC ｜高音质半双工 · 播报中仅按按钮打断"),
+    )
 
     val engines = listOf(
         EngineOption("doubao", "豆包全双工 ｜端到端直出语音·免按键插话·可打断（推荐）"),
@@ -302,6 +316,45 @@ internal fun VoiceConfigCard(state: SettingsViewModel.UiState, vm: SettingsViewM
                     itemPaddingH = 10,
                     itemPaddingV = 5,
                 )
+            }
+
+            Spacer(Modifier.height(10.dp))
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                CsLabel("回声消除 (AEC)", Modifier.weight(1f))
+                CsHint("解决外放与 TTS 共存自激")
+            }
+            Spacer(Modifier.height(4.dp))
+            SettingsDropdown(
+                options = aecOptions,
+                selected = aecOptions.firstOrNull { it.id == d.aecMode } ?: aecOptions.first(),
+                label = { it.label },
+                onSelect = { opt -> vm.updateDraft { it.copy(aecMode = opt.id) } },
+            )
+            Spacer(Modifier.height(4.dp))
+            val aecSummary = androidx.compose.runtime.remember(d.aecMode, aecRevision) {
+                AecManager.diagnosticSummary(context)
+            }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    aecSummary,
+                    color = p.faint,
+                    fontSize = 10.sp,
+                    lineHeight = 14.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                if (AecManager.hwAecMarkedUnreliable) {
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        "重置硬件检测",
+                        color = p.accent,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(4.dp))
+                            .clickable { AecManager.markHardwareAecUnreliable(false) }
+                            .padding(horizontal = 4.dp, vertical = 2.dp),
+                    )
+                }
             }
 
             if (d.callEngine == "classic") {

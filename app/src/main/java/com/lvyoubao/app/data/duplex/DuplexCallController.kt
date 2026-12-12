@@ -600,6 +600,7 @@ class DuplexCallController(
                 }
                 if (tracker.onAsr(ev.text, isFinal = ev.isFinal, nowMs = now)) {
                     LogStore.log("duplex", "拦截自述回声 ASR：${ev.text.take(40)}")
+                    if (ev.isFinal) AecManager.recordHardwareEchoLeak(client.isHardwareAecActive)
                     syncTurns()
                     client.cancelResponse()
                     return
@@ -668,10 +669,12 @@ class DuplexCallController(
                 lastVoiceAt = now
                 if (tracker.onTurnDone(ev.asr, ev.answer, nowMs = now)) {
                     LogStore.log("duplex", "丢弃回声轮次落库：${ev.asr.take(40)}")
+                    AecManager.recordHardwareEchoLeak(client.isHardwareAecActive)
                     pendingMapCards.clear()
                     syncTurns()
                     return
                 }
+                if (ev.asr.isNotBlank()) AecManager.recordCleanHumanSpeech()
                 syncTurns()
                 if (ev.answer.isNotBlank()) {
                     val handledLocally = ev.asr.isNotBlank() &&

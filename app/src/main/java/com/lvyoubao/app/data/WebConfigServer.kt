@@ -1,0 +1,902 @@
+package com.lvyoubao.app.data
+
+import android.content.Context
+import android.os.Build
+import com.lvyoubao.app.KeepAliveService
+import com.lvyoubao.app.TravelApp
+import com.lvyoubao.app.data.duplex.AecManager
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.floatOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.io.BufferedInputStream
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.URLEncoder
+import java.security.SecureRandom
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+
+@Serializable
+data class WebConfigPresetInfo(
+    val id: String,
+    val label: String,
+    val baseUrl: String,
+    val defaultModel: String,
+    val supportsThinkingToggle: Boolean,
+    val apiKeyUrl: String,
+)
+
+@Serializable
+data class WebConfigDeviceInfo(
+    val deviceModel: String,
+    val androidRelease: String,
+    val lanIp: String,
+    val isZhuoyi: Boolean,
+    val isLandscapeRobot: Boolean,
+    val hwAecDeclared: Boolean,
+    val hwAecUnreliable: Boolean,
+    val speexNativeReady: Boolean,
+    val aecSummary: String,
+    val voiceprintCount: Int,
+)
+
+@Serializable
+data class WebConfigFields(
+    val presetId: String = ProviderPresets.first().id,
+    val baseUrl: String = ProviderPresets.first().baseUrl,
+    val apiKey: String = "",
+    val model: String = ProviderPresets.first().defaultModel,
+    val thinking: Boolean = false,
+    val reasoningEffort: String = "high",
+    val searchEnabled: Boolean = true,
+    val safetyCheckEnabled: Boolean = true,
+    val answerStyle: String = "concise",
+    val themeMode: String = "system",
+    val amapKey: String = "",
+    val asrKey: String = "",
+    val mapMirrorUrl: String = "",
+    val deviceName: String = "",
+    val dialectMode: Boolean = false,
+    val asrAutoSendEnabled: Boolean = false,
+    val asrAutoSendSeconds: Int = -1,
+    val largeTextMode: Boolean = false,
+    val largeTextFontScale: Float = 1.0f,
+    val sparkMode: Boolean = false,
+    val sparkFontScale: Float = 1.0f,
+    val sparkScreenOffSec: Int = 30,
+    val homeAddress: String = "",
+    val autoSpeak: Boolean = false,
+    val keepAliveEnabled: Boolean = false,
+    val bootStartEnabled: Boolean = false,
+    val robotEnabled: Boolean = false,
+    val robotHost: String = "",
+    val proactiveReminders: Boolean = true,
+    val voiceBargeIn: Int = 1,
+    val screenOrientation: String = DeviceProfile.defaultOrientation,
+    val ttsReuseSocket: Boolean = true,
+    val wakeWordEnabled: Boolean = true,
+    val wakeAction: String = "chat",
+    val savedProviders: Map<String, ProviderCredentials> = emptyMap(),
+    val duplexApiKey: String = "",
+    val duplexVoice: String = "zh_female_vv_jupiter_bigtts",
+    val duplexDialect: String = "",
+    val duplexMusic: Boolean = false,
+    val duplexMaxCallMin: Int = 0,
+    val duplexIdleHangupSec: Int = 0,
+    val savedAddresses: List<SavedAddress> = emptyList(),
+    val voiceAsrModel: String = "",
+    val voiceLlmModel: String = "",
+    val voiceTtsModel: String = "",
+    val callEngine: String = "doubao",
+    val callSpeakerphone: Boolean = true,
+    val callAsrModel: String = "",
+    val callLlmModel: String = "",
+    val callTtsModel: String = "",
+    val timeAutoSync: Boolean = true,
+    val timeZoneMode: String = "auto",
+    val timeSyncIntervalMin: Int = 10,
+    val kidLearningEnabled: Boolean = false,
+    val kidQuizEvery: Int = 3,
+    val kidAgeStage: String = "preschool",
+    val kidSubjects: List<String> = listOf("语文", "数学", "英语"),
+    val kidCustomTopic: String = "",
+    val kidHelpEnabled: Boolean = true,
+    val updateSource: String = "gitee",
+    val speakerIdEnabled: Boolean = false,
+    val aecMode: String = "auto",
+) {
+    companion object {
+        fun fromSettings(s: AiSettings): WebConfigFields {
+            // 确保当前主服务商在 savedProviders 视图中也同步最新 URL/Key/Model，方便网页端 8 家 tab 一致读写
+            val syncedProviders = s.savedProviders.toMutableMap().apply {
+                if (s.presetId in listOf("deepseek", "doubao", "zhipu", "moonshot", "qwen", "custom")) {
+                    put(
+                        s.presetId,
+                        ProviderCredentials(baseUrl = s.baseUrl, apiKey = s.apiKey, model = s.model),
+                    )
+                }
+            }
+            return WebConfigFields(
+                presetId = s.presetId,
+                baseUrl = s.baseUrl,
+                apiKey = s.apiKey,
+                model = s.model,
+                thinking = s.thinking,
+                reasoningEffort = s.reasoningEffort,
+                searchEnabled = s.searchEnabled,
+                safetyCheckEnabled = s.safetyCheckEnabled,
+                answerStyle = s.answerStyle,
+                themeMode = s.themeMode,
+                amapKey = s.amapKey,
+                asrKey = s.asrKey,
+                mapMirrorUrl = s.mapMirrorUrl,
+                deviceName = s.deviceName,
+                dialectMode = s.dialectMode,
+                asrAutoSendEnabled = s.asrAutoSendEnabled,
+                asrAutoSendSeconds = s.asrAutoSendSeconds,
+                largeTextMode = s.largeTextMode,
+                largeTextFontScale = s.largeTextFontScale,
+                sparkMode = s.sparkMode,
+                sparkFontScale = s.sparkFontScale,
+                sparkScreenOffSec = s.sparkScreenOffSec,
+                homeAddress = s.homeAddress,
+                autoSpeak = s.autoSpeak,
+                keepAliveEnabled = s.keepAliveEnabled,
+                bootStartEnabled = s.bootStartEnabled,
+                robotEnabled = s.robotEnabled,
+                robotHost = s.robotHost,
+                proactiveReminders = s.proactiveReminders,
+                voiceBargeIn = s.voiceBargeIn,
+                screenOrientation = s.screenOrientation,
+                ttsReuseSocket = s.ttsReuseSocket,
+                wakeWordEnabled = s.wakeWordEnabled,
+                wakeAction = s.wakeAction,
+                savedProviders = syncedProviders,
+                duplexApiKey = s.duplexApiKey,
+                duplexVoice = s.duplexVoice,
+                duplexDialect = s.duplexDialect,
+                duplexMusic = s.duplexMusic,
+                duplexMaxCallMin = s.duplexMaxCallMin,
+                duplexIdleHangupSec = s.duplexIdleHangupSec,
+                savedAddresses = s.savedAddresses,
+                voiceAsrModel = s.voiceAsrModel,
+                voiceLlmModel = s.voiceLlmModel,
+                voiceTtsModel = s.voiceTtsModel,
+                callEngine = s.callEngine,
+                callSpeakerphone = s.callSpeakerphone,
+                callAsrModel = s.callAsrModel,
+                callLlmModel = s.callLlmModel,
+                callTtsModel = s.callTtsModel,
+                timeAutoSync = s.timeAutoSync,
+                timeZoneMode = s.timeZoneMode,
+                timeSyncIntervalMin = s.timeSyncIntervalMin,
+                kidLearningEnabled = s.kidLearningEnabled,
+                kidQuizEvery = s.kidQuizEvery,
+                kidAgeStage = s.kidAgeStage,
+                kidSubjects = s.kidSubjects.toList(),
+                kidCustomTopic = s.kidCustomTopic,
+                kidHelpEnabled = s.kidHelpEnabled,
+                updateSource = s.updateSource,
+                speakerIdEnabled = s.speakerIdEnabled,
+                aecMode = s.aecMode,
+            )
+        }
+    }
+}
+
+@Serializable
+data class WebConfigSnapshot(
+    val ok: Boolean = true,
+    val settings: WebConfigFields,
+    val device: WebConfigDeviceInfo,
+    val presets: List<WebConfigPresetInfo>,
+)
+
+@Serializable
+data class WebTestProviderReq(
+    val presetId: String = "",
+    val baseUrl: String = "",
+    val apiKey: String = "",
+    val model: String = "",
+)
+
+@Serializable
+data class WebTestAmapReq(val amapKey: String = "")
+
+@Serializable
+data class WebTestRobotReq(val robotHost: String = "")
+
+@Serializable
+data class WebAuthReq(val token: String = "")
+
+@Serializable
+data class WebApiResult(
+    val ok: Boolean,
+    val message: String = "",
+    val models: List<String> = emptyList(),
+)
+
+/**
+ * 局部/全量安全合并：仅覆盖请求 JSON 对象中实际存在的字段。
+ * 既支持网页端一次性全量提交（允许将字符串清空、将地址列表删空），
+ * 也支持仅修改单个字段的局部补丁而不误伤其他未传字段。
+ */
+object WebConfigCodec {
+
+    val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    }
+
+    fun applyPatch(current: AiSettings, obj: JsonObject): AiSettings {
+        fun str(k: String, fallback: String): String =
+            if (k in obj) obj[k]?.jsonPrimitive?.content ?: "" else fallback
+
+        fun bool(k: String, fallback: Boolean): Boolean =
+            if (k in obj) obj[k]?.jsonPrimitive?.booleanOrNull ?: fallback else fallback
+
+        fun int(k: String, fallback: Int): Int =
+            if (k in obj) obj[k]?.jsonPrimitive?.intOrNull ?: fallback else fallback
+
+        fun float(k: String, fallback: Float): Float =
+            if (k in obj) obj[k]?.jsonPrimitive?.floatOrNull ?: fallback else fallback
+
+        val newSavedProviders = if ("savedProviders" in obj) {
+            runCatching {
+                json.decodeFromJsonElement<Map<String, ProviderCredentials>>(obj["savedProviders"]!!)
+            }.getOrDefault(current.savedProviders)
+        } else {
+            current.savedProviders
+        }
+
+        val newAddresses = if ("savedAddresses" in obj) {
+            runCatching {
+                json.decodeFromJsonElement<List<SavedAddress>>(obj["savedAddresses"]!!)
+                    .filter { it.label.isNotBlank() || it.address.isNotBlank() }
+                    .take(12)
+            }.getOrDefault(current.savedAddresses)
+        } else {
+            current.savedAddresses
+        }
+
+        val newSubjects = if ("kidSubjects" in obj) {
+            runCatching {
+                obj["kidSubjects"]!!.jsonArray.mapNotNull { it.jsonPrimitive.content.takeIf { s -> s.isNotBlank() } }
+                    .toSet()
+                    .ifEmpty { setOf("语文") }
+            }.getOrDefault(current.kidSubjects)
+        } else {
+            current.kidSubjects
+        }
+
+        val nextPreset = str("presetId", current.presetId)
+        val rawBase = str("baseUrl", current.baseUrl)
+        val rawKey = str("apiKey", current.apiKey)
+        val rawModel = str("model", current.model)
+
+        // 若当前主服务商在 savedProviders 里同时被提交，让两者保持同步
+        val activeCred = newSavedProviders[nextPreset]
+        val finalBase = if ("baseUrl" in obj) rawBase else (activeCred?.baseUrl ?: rawBase)
+        val finalKey = if ("apiKey" in obj) rawKey else (activeCred?.apiKey ?: rawKey)
+        val finalModel = if ("model" in obj) rawModel else (activeCred?.model?.ifBlank { rawModel } ?: rawModel)
+
+        val finalProviders = newSavedProviders.toMutableMap().apply {
+            if (nextPreset in listOf("deepseek", "doubao", "zhipu", "moonshot", "qwen", "custom")) {
+                put(nextPreset, ProviderCredentials(baseUrl = finalBase, apiKey = finalKey, model = finalModel))
+            }
+        }
+
+        val newLargeMode = bool("largeTextMode", current.largeTextMode)
+        var newSparkMode = bool("sparkMode", current.sparkMode)
+        if ("largeTextMode" in obj && newLargeMode && !("sparkMode" in obj)) {
+            newSparkMode = false
+        }
+        val finalLargeMode = if ("sparkMode" in obj && newSparkMode) false else newLargeMode
+
+        val newHomeAddress = if ("savedAddresses" in obj) {
+            newAddresses.firstOrNull { it.label == "家" }?.address
+                ?: newAddresses.firstOrNull()?.address
+                ?: ""
+        } else {
+            str("homeAddress", current.homeAddress)
+        }
+
+        val rawVoiceAsr = str("voiceAsrModel", current.voiceAsrModel)
+        val newDialect = if ("dialectMode" in obj) {
+            bool("dialectMode", current.dialectMode)
+        } else if ("voiceAsrModel" in obj) {
+            rawVoiceAsr == "telespeech"
+        } else {
+            current.dialectMode
+        }
+
+        return current.copy(
+            presetId = nextPreset,
+            baseUrl = finalBase.trim(),
+            apiKey = finalKey.trim(),
+            model = finalModel.trim(),
+            thinking = bool("thinking", current.thinking),
+            reasoningEffort = str("reasoningEffort", current.reasoningEffort).let {
+                if (it in listOf("low", "high", "max")) it else "high"
+            },
+            searchEnabled = bool("searchEnabled", current.searchEnabled),
+            safetyCheckEnabled = bool("safetyCheckEnabled", current.safetyCheckEnabled),
+            answerStyle = str("answerStyle", current.answerStyle).let {
+                if (it in listOf("concise", "medium", "detailed")) it else "concise"
+            },
+            themeMode = str("themeMode", current.themeMode).let {
+                if (it in listOf("system", "light", "dark")) it else "system"
+            },
+            amapKey = str("amapKey", current.amapKey).trim(),
+            asrKey = str("asrKey", current.asrKey).trim(),
+            mapMirrorUrl = str("mapMirrorUrl", current.mapMirrorUrl).trim(),
+            deviceName = str("deviceName", current.deviceName).trim(),
+            dialectMode = newDialect,
+            asrAutoSendEnabled = bool("asrAutoSendEnabled", current.asrAutoSendEnabled),
+            asrAutoSendSeconds = int("asrAutoSendSeconds", current.asrAutoSendSeconds),
+            largeTextMode = finalLargeMode,
+            largeTextFontScale = float("largeTextFontScale", current.largeTextFontScale).coerceIn(0.85f, 3.0f),
+            sparkMode = newSparkMode,
+            sparkFontScale = float("sparkFontScale", current.sparkFontScale).coerceIn(0.85f, 3.0f),
+            sparkScreenOffSec = int("sparkScreenOffSec", current.sparkScreenOffSec).coerceIn(0, 3600),
+            homeAddress = newHomeAddress.trim(),
+            autoSpeak = bool("autoSpeak", current.autoSpeak),
+            keepAliveEnabled = bool("keepAliveEnabled", current.keepAliveEnabled),
+            bootStartEnabled = bool("bootStartEnabled", current.bootStartEnabled),
+            robotEnabled = bool("robotEnabled", current.robotEnabled),
+            robotHost = str("robotHost", current.robotHost).trim(),
+            proactiveReminders = bool("proactiveReminders", current.proactiveReminders),
+            voiceBargeIn = int("voiceBargeIn", current.voiceBargeIn).coerceIn(0, 2),
+            screenOrientation = str("screenOrientation", current.screenOrientation).let {
+                if (it in listOf("auto", "landscape", "portrait")) it else DeviceProfile.defaultOrientation
+            },
+            ttsReuseSocket = bool("ttsReuseSocket", current.ttsReuseSocket),
+            wakeWordEnabled = bool("wakeWordEnabled", current.wakeWordEnabled),
+            wakeAction = str("wakeAction", current.wakeAction).let {
+                if (it in listOf("chat", "call")) it else "chat"
+            },
+            savedProviders = finalProviders,
+            duplexApiKey = str("duplexApiKey", current.duplexApiKey).trim(),
+            duplexVoice = str("duplexVoice", current.duplexVoice).ifBlank { "zh_female_vv_jupiter_bigtts" },
+            duplexDialect = str("duplexDialect", current.duplexDialect),
+            duplexMusic = bool("duplexMusic", current.duplexMusic),
+            duplexMaxCallMin = int("duplexMaxCallMin", current.duplexMaxCallMin).coerceIn(0, 120),
+            duplexIdleHangupSec = int("duplexIdleHangupSec", current.duplexIdleHangupSec).coerceIn(0, 1200),
+            savedAddresses = newAddresses,
+            voiceAsrModel = rawVoiceAsr,
+            voiceLlmModel = str("voiceLlmModel", current.voiceLlmModel),
+            voiceTtsModel = str("voiceTtsModel", current.voiceTtsModel),
+            callEngine = str("callEngine", current.callEngine).let {
+                if (it in listOf("doubao", "classic")) it else "doubao"
+            },
+            callSpeakerphone = bool("callSpeakerphone", current.callSpeakerphone),
+            callAsrModel = str("callAsrModel", current.callAsrModel),
+            callLlmModel = str("callLlmModel", current.callLlmModel),
+            callTtsModel = str("callTtsModel", current.callTtsModel),
+            timeAutoSync = bool("timeAutoSync", current.timeAutoSync),
+            timeZoneMode = str("timeZoneMode", current.timeZoneMode).let {
+                if (it in listOf("auto", "beijing", "local", "both")) it else "auto"
+            },
+            timeSyncIntervalMin = int("timeSyncIntervalMin", current.timeSyncIntervalMin).coerceIn(1, 720),
+            kidLearningEnabled = bool("kidLearningEnabled", current.kidLearningEnabled),
+            kidQuizEvery = int("kidQuizEvery", current.kidQuizEvery).coerceIn(1, 20),
+            kidAgeStage = str("kidAgeStage", current.kidAgeStage).ifBlank { "preschool" },
+            kidSubjects = newSubjects,
+            kidCustomTopic = str("kidCustomTopic", current.kidCustomTopic).trim(),
+            kidHelpEnabled = bool("kidHelpEnabled", current.kidHelpEnabled),
+            updateSource = str("updateSource", current.updateSource).let {
+                if (it in listOf("gitee", "github", "auto")) it else "gitee"
+            },
+            speakerIdEnabled = bool("speakerIdEnabled", current.speakerIdEnabled),
+            aecMode = AecManager.normalizeMode(str("aecMode", current.aecMode)),
+        )
+    }
+}
+
+/**
+ * 嵌入式局域网 HTTP 网页配置服务（纯 Socket 实现，零外部 Web 框架依赖，支持 JVM 单测）。
+ */
+class WebConfigServer(
+    private val preferredPort: Int = DEFAULT_PORT,
+    private val htmlProvider: () -> String,
+    private val loadSnapshot: () -> WebConfigSnapshot,
+    private val saveConfig: (patch: JsonObject, remoteIp: String) -> WebConfigSnapshot,
+    private val testProvider: (WebTestProviderReq) -> WebApiResult = { WebApiResult(false, "未实现") },
+    private val testAmap: (String) -> WebApiResult = { WebApiResult(false, "未实现") },
+    private val testRobot: (String) -> WebApiResult = { WebApiResult(false, "未实现") },
+    private val resetAecHealth: () -> WebConfigDeviceInfo,
+    private val loadLogs: () -> List<String> = { emptyList() },
+    private val ipResolver: () -> String? = { DeviceEnvTools.lanIpv4() },
+) {
+    companion object {
+        const val DEFAULT_PORT = 18686
+        private const val TOKEN_CHARS = "23456789abcdefghjkmnpqrstuvwxyz"
+        private const val COOKIE_NAME = "lyb_cfg_token"
+        private const val MAX_BODY_BYTES = 512 * 1024
+
+        internal fun generateToken(len: Int = 8): String {
+            val rnd = SecureRandom()
+            return buildString(len) {
+                repeat(len) { append(TOKEN_CHARS[rnd.nextInt(TOKEN_CHARS.length)]) }
+            }
+        }
+    }
+
+    data class Endpoint(val host: String, val port: Int, val token: String, val url: String)
+
+    private var serverSocket: ServerSocket? = null
+    private var acceptThread: Thread? = null
+    private var workerPool: ExecutorService? = null
+
+    @Volatile
+    private var running = false
+
+    @Volatile
+    var currentToken: String = ""
+        private set
+
+    fun start(): Endpoint? {
+        stop()
+        val ip = ipResolver() ?: return null
+        val ss = try {
+            ServerSocket(preferredPort, 16, InetAddress.getByName("0.0.0.0"))
+        } catch (_: Exception) {
+            try {
+                ServerSocket(0, 16, InetAddress.getByName("0.0.0.0"))
+            } catch (_: Exception) {
+                return null
+            }
+        }
+        val token = generateToken(8)
+        currentToken = token
+        serverSocket = ss
+        running = true
+        val pool = Executors.newFixedThreadPool(4)
+        workerPool = pool
+        acceptThread = Thread({
+            while (running) {
+                val client = try {
+                    ss.accept()
+                } catch (_: Exception) {
+                    break
+                }
+                pool.execute { handleClient(client, token) }
+            }
+        }, "web-config-accept").apply {
+            isDaemon = true
+            start()
+        }
+        val port = ss.localPort
+        return Endpoint(ip, port, token, "http://$ip:$port/?t=$token")
+    }
+
+    fun stop() {
+        running = false
+        currentToken = ""
+        runCatching { serverSocket?.close() }
+        serverSocket = null
+        acceptThread = null
+        workerPool?.shutdownNow()
+        workerPool = null
+    }
+
+    private fun handleClient(client: Socket, token: String) {
+        try {
+            client.soTimeout = 15_000
+            client.use { s ->
+                val input = BufferedInputStream(s.getInputStream())
+                val requestLine = readLine(input) ?: return
+                val parts = requestLine.split(' ')
+                if (parts.size < 2) return
+                val method = parts[0].uppercase(Locale.US)
+                val fullTarget = parts[1]
+                val path = fullTarget.substringBefore('?')
+                val query = fullTarget.substringAfter('?', "")
+
+                val headers = HashMap<String, String>()
+                while (true) {
+                    val line = readLine(input) ?: break
+                    if (line.isEmpty()) break
+                    val idx = line.indexOf(':')
+                    if (idx > 0) {
+                        headers[line.substring(0, idx).trim().lowercase(Locale.US)] =
+                            line.substring(idx + 1).trim()
+                    }
+                }
+
+                val contentLength = headers["content-length"]?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+                val bodyBytes = if (contentLength > 0 && contentLength <= MAX_BODY_BYTES) {
+                    val buf = ByteArray(contentLength)
+                    var off = 0
+                    while (off < contentLength) {
+                        val n = input.read(buf, off, contentLength - off)
+                        if (n < 0) break
+                        off += n
+                    }
+                    if (off == contentLength) buf else buf.copyOf(off)
+                } else ByteArray(0)
+                val body = if (bodyBytes.isNotEmpty()) String(bodyBytes, Charsets.UTF_8) else ""
+                val remoteIp = s.inetAddress?.hostAddress ?: "unknown"
+
+                val queryToken = parseQueryParam(query, "t")
+                val headerToken = headers["x-config-token"]
+                val cookieToken = parseCookie(headers["cookie"], COOKIE_NAME)
+                val authed = queryToken == token || headerToken == token || cookieToken == token
+
+                when {
+                    method == "GET" && (path == "/" || path == "/index.html") -> {
+                        val extraHeaders = if (queryToken == token) {
+                            listOf("Set-Cookie: $COOKIE_NAME=$token; Path=/; HttpOnly; SameSite=Lax")
+                        } else {
+                            emptyList()
+                        }
+                        writeResponse(
+                            s = s,
+                            status = "200 OK",
+                            contentType = "text/html; charset=utf-8",
+                            body = htmlProvider().toByteArray(Charsets.UTF_8),
+                            extraHeaders = extraHeaders,
+                        )
+                    }
+
+                    method == "GET" && path == "/favicon.ico" -> {
+                        writeResponse(s, "204 No Content", "text/plain", ByteArray(0))
+                    }
+
+                    method == "POST" && path == "/api/auth" -> {
+                        val req = runCatching { WebConfigCodec.json.decodeFromString<WebAuthReq>(body) }.getOrNull()
+                        if (req != null && req.token.trim().equals(token, ignoreCase = true)) {
+                            writeJson(
+                                s = s,
+                                status = "200 OK",
+                                jsonText = """{"ok":true}""",
+                                extraHeaders = listOf("Set-Cookie: $COOKIE_NAME=$token; Path=/; HttpOnly; SameSite=Lax"),
+                            )
+                        } else {
+                            writeJson(s, "401 Unauthorized", """{"ok":false,"error":"访问口令不正确"}""")
+                        }
+                    }
+
+                    !authed -> {
+                        writeJson(s, "401 Unauthorized", """{"ok":false,"error":"需要口令校验"}""")
+                    }
+
+                    method == "GET" && path == "/api/config" -> {
+                        val snapshot = loadSnapshot()
+                        writeJson(s, "200 OK", WebConfigCodec.json.encodeToString(snapshot))
+                    }
+
+                    method == "POST" && path == "/api/config" -> {
+                        val obj = runCatching {
+                            WebConfigCodec.json.parseToJsonElement(body).jsonObject
+                        }.getOrNull()
+                        if (obj == null) {
+                            writeJson(s, "400 Bad Request", """{"ok":false,"error":"无效的 JSON 配置载荷"}""")
+                        } else {
+                            val patchObj = (obj["settings"] as? JsonObject) ?: obj
+                            val updated = saveConfig(patchObj, remoteIp)
+                            writeJson(s, "200 OK", WebConfigCodec.json.encodeToString(updated))
+                        }
+                    }
+
+                    method == "POST" && path == "/api/test-provider" -> {
+                        val req = runCatching {
+                            WebConfigCodec.json.decodeFromString<WebTestProviderReq>(body)
+                        }.getOrNull() ?: WebTestProviderReq()
+                        val res = testProvider(req)
+                        writeJson(s, "200 OK", WebConfigCodec.json.encodeToString(res))
+                    }
+
+                    method == "POST" && path == "/api/test-amap" -> {
+                        val req = runCatching {
+                            WebConfigCodec.json.decodeFromString<WebTestAmapReq>(body)
+                        }.getOrNull() ?: WebTestAmapReq()
+                        val res = testAmap(req.amapKey)
+                        writeJson(s, "200 OK", WebConfigCodec.json.encodeToString(res))
+                    }
+
+                    method == "POST" && path == "/api/test-robot" -> {
+                        val req = runCatching {
+                            WebConfigCodec.json.decodeFromString<WebTestRobotReq>(body)
+                        }.getOrNull() ?: WebTestRobotReq()
+                        val res = testRobot(req.robotHost)
+                        writeJson(s, "200 OK", WebConfigCodec.json.encodeToString(res))
+                    }
+
+                    method == "POST" && path == "/api/aec-reset" -> {
+                        val dev = resetAecHealth()
+                        writeJson(s, "200 OK", WebConfigCodec.json.encodeToString(dev))
+                    }
+
+                    method == "GET" && path == "/api/logs" -> {
+                        val list = loadLogs()
+                        writeJson(s, "200 OK", WebConfigCodec.json.encodeToString(list))
+                    }
+
+                    else -> {
+                        writeJson(s, "404 Not Found", """{"ok":false,"error":"Not Found"}""")
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            // 单个客户端异常断开不影响其它浏览器访问
+        }
+    }
+
+    private fun parseQueryParam(query: String, key: String): String? {
+        if (query.isEmpty()) return null
+        return query.split('&')
+            .firstOrNull { it.startsWith("$key=") }
+            ?.substring(key.length + 1)
+    }
+
+    private fun parseCookie(cookieHeader: String?, name: String): String? {
+        if (cookieHeader.isNullOrBlank()) return null
+        return cookieHeader.split(';')
+            .map { it.trim() }
+            .firstOrNull { it.startsWith("$name=") }
+            ?.substring(name.length + 1)
+    }
+
+    private fun writeJson(
+        s: Socket,
+        status: String,
+        jsonText: String,
+        extraHeaders: List<String> = emptyList(),
+    ) {
+        writeResponse(
+            s = s,
+            status = status,
+            contentType = "application/json; charset=utf-8",
+            body = jsonText.toByteArray(Charsets.UTF_8),
+            extraHeaders = extraHeaders,
+        )
+    }
+
+    private fun writeResponse(
+        s: Socket,
+        status: String,
+        contentType: String,
+        body: ByteArray,
+        extraHeaders: List<String> = emptyList(),
+    ) {
+        val sb = StringBuilder()
+        sb.append("HTTP/1.1 ").append(status).append("\r\n")
+        sb.append("Content-Type: ").append(contentType).append("\r\n")
+        sb.append("Content-Length: ").append(body.size).append("\r\n")
+        sb.append("Cache-Control: no-store\r\n")
+        for (h in extraHeaders) {
+            sb.append(h).append("\r\n")
+        }
+        sb.append("Connection: close\r\n\r\n")
+        s.getOutputStream().apply {
+            write(sb.toString().toByteArray(Charsets.UTF_8))
+            if (body.isNotEmpty()) write(body)
+            flush()
+        }
+    }
+
+    private fun readLine(input: BufferedInputStream): String? {
+        val sb = StringBuilder()
+        while (true) {
+            val b = input.read()
+            if (b < 0) return if (sb.isEmpty()) null else sb.toString()
+            if (b == '\n'.code) break
+            if (b != '\r'.code) sb.append(b.toChar())
+            if (sb.length > 8 * 1024) return null
+        }
+        return sb.toString()
+    }
+}
+
+/**
+ * 进程级网页配置管理器：挂在应用全局生命周期上，关闭设置页后仍可继续在电脑/手机浏览器修改配置，
+ * 直到用户主动关闭开关或退出应用。
+ */
+object WebConfigManager {
+
+    data class Status(
+        val running: Boolean = false,
+        val url: String? = null,
+        val token: String = "",
+        val port: Int = 0,
+        val error: String? = null,
+        val lastSavedNote: String? = null,
+    )
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val _status = MutableStateFlow(Status())
+    val status: StateFlow<Status> = _status.asStateFlow()
+
+    private val httpClient = OkHttpClient.Builder()
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .readTimeout(8, TimeUnit.SECONDS)
+        .build()
+
+    private var server: WebConfigServer? = null
+    private var cachedHtml: String? = null
+
+    fun setEnabled(app: TravelApp, enabled: Boolean) {
+        if (enabled) start(app) else stop()
+    }
+
+    @Synchronized
+    fun start(app: TravelApp) {
+        if (server != null && _status.value.running) return
+        _status.value = Status(running = false, error = null)
+        scope.launch {
+            val html = cachedHtml ?: runCatching {
+                app.assets.open("web_config.html").bufferedReader(Charsets.UTF_8).use { it.readText() }
+            }.getOrNull()?.also { cachedHtml = it }
+            if (html.isNullOrBlank()) {
+                _status.value = Status(running = false, error = "缺少内置网页配置页面资源")
+                return@launch
+            }
+            val srv = WebConfigServer(
+                preferredPort = WebConfigServer.DEFAULT_PORT,
+                htmlProvider = { html },
+                loadSnapshot = { buildSnapshot(app) },
+                saveConfig = { patch, remoteIp ->
+                    val current = runBlocking { app.settingsRepository.settings.first() }
+                    val updated = WebConfigCodec.applyPatch(current, patch)
+                    runBlocking { app.settingsRepository.save(updated) }
+                    if (updated.keepAliveEnabled != current.keepAliveEnabled) {
+                        if (updated.keepAliveEnabled) KeepAliveService.start(app)
+                        else KeepAliveService.stop(app)
+                    }
+                    val nowLabel = SimpleDateFormat("HH:mm:ss", Locale.CHINA).format(Date())
+                    val note = "最近保存：$nowLabel 来自 $remoteIp"
+                    _status.value = _status.value.copy(lastSavedNote = note)
+                    LogStore.log("webcfg", "网页端保存配置成功（$remoteIp）")
+                    buildSnapshot(app, updated)
+                },
+                testProvider = { req -> runTestProvider(req) },
+                testAmap = { key -> runTestAmap(key) },
+                testRobot = { host -> runTestRobot(host) },
+                resetAecHealth = {
+                    AecManager.markHardwareAecUnreliable(false)
+                    buildDeviceInfo(app)
+                },
+                loadLogs = { LogStore.recentLines(80) },
+            )
+            val endpoint = srv.start()
+            if (endpoint == null) {
+                _status.value = Status(
+                    running = false,
+                    error = "未能获取到可用的 Wi-Fi 局域网地址，请先连接同一 Wi-Fi 或手机热点后再试。",
+                )
+            } else {
+                synchronized(this@WebConfigManager) {
+                    server?.stop()
+                    server = srv
+                }
+                _status.value = Status(
+                    running = true,
+                    url = endpoint.url,
+                    token = endpoint.token,
+                    port = endpoint.port,
+                    error = null,
+                    lastSavedNote = null,
+                )
+                LogStore.log("webcfg", "HTTP 网页配置服务已开启：${endpoint.url}")
+            }
+        }
+    }
+
+    @Synchronized
+    fun stop() {
+        val had = server != null
+        server?.stop()
+        server = null
+        _status.value = Status()
+        if (had) LogStore.log("webcfg", "HTTP 网页配置服务已关闭")
+    }
+
+    private fun buildSnapshot(app: TravelApp, settingsOverride: AiSettings? = null): WebConfigSnapshot {
+        val s = settingsOverride ?: runBlocking { app.settingsRepository.settings.first() }
+        return WebConfigSnapshot(
+            ok = true,
+            settings = WebConfigFields.fromSettings(s),
+            device = buildDeviceInfo(app),
+            presets = ProviderPresets.map {
+                WebConfigPresetInfo(
+                    id = it.id,
+                    label = it.label,
+                    baseUrl = it.baseUrl,
+                    defaultModel = it.defaultModel,
+                    supportsThinkingToggle = it.supportsThinkingToggle,
+                    apiKeyUrl = it.apiKeyUrl,
+                )
+            },
+        )
+    }
+
+    private fun buildDeviceInfo(app: TravelApp): WebConfigDeviceInfo = WebConfigDeviceInfo(
+        deviceModel = "${Build.MANUFACTURER} ${Build.MODEL}",
+        androidRelease = "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})",
+        lanIp = DeviceEnvTools.lanIpv4().orEmpty(),
+        isZhuoyi = DeviceProfile.isZhuoyiContainer(app),
+        isLandscapeRobot = DeviceProfile.isLandscapeRobot,
+        hwAecDeclared = AecManager.isHardwareAecDeclared(),
+        hwAecUnreliable = AecManager.hwAecMarkedUnreliable,
+        speexNativeReady = AecManager.isSpeexNativeReady(),
+        aecSummary = AecManager.diagnosticSummary(app),
+        voiceprintCount = app.voiceprintStore.profiles.value.size,
+    )
+
+    private fun runTestProvider(req: WebTestProviderReq): WebApiResult {
+        val base = req.baseUrl.trim().trimEnd('/')
+        val key = req.apiKey.trim()
+        if (base.isBlank()) return WebApiResult(false, "还没填接口地址（Base URL）")
+        if (key.isBlank()) return WebApiResult(false, "还没填 API Key")
+        val probe = AiSettings(
+            presetId = req.presetId.ifBlank { "custom" },
+            baseUrl = base,
+            apiKey = key,
+            model = req.model.trim(),
+        )
+        val res = runBlocking { AiClient(probe).listModels() }
+        return res.fold(
+            onSuccess = { models ->
+                WebApiResult(
+                    ok = true,
+                    message = if (models.isEmpty()) "连接成功，但服务端没有返回模型列表"
+                    else "连接成功，可用模型：${models.joinToString("、")}",
+                    models = models,
+                )
+            },
+            onFailure = { e -> WebApiResult(false, "连接失败：${e.message}") },
+        )
+    }
+
+    private fun runTestAmap(rawKey: String): WebApiResult {
+        val key = rawKey.trim()
+        if (key.isBlank()) return WebApiResult(false, "还没填高德 Web 服务 Key")
+        return runCatching {
+            val url = "https://restapi.amap.com/v3/geocode/geo?address=" +
+                URLEncoder.encode("杭州市西湖区文三路", "UTF-8") + "&key=$key"
+            val req = Request.Builder().url(url).get().build()
+            httpClient.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) error("HTTP ${resp.code}")
+                val status = Regex("\"status\":\"(\\d)\"").find(body)?.groupValues?.get(1)
+                val info = Regex("\"info\":\"([^\"]*)\"").find(body)?.groupValues?.get(1).orEmpty()
+                if (status == "1") WebApiResult(true, "高德 Key 可用 ✓ 已返回坐标")
+                else WebApiResult(false, "高德 Key 不可用：$info")
+            }
+        }.getOrElse { WebApiResult(false, "高德 Key 测试失败：${it.message}") }
+    }
+
+    private fun runTestRobot(rawHost: String): WebApiResult {
+        val target = RobotClient.normalizeHost(rawHost) ?: "127.0.0.1"
+        val res = runBlocking { RobotClient(target).ping() }
+        return res.fold(
+            onSuccess = { name -> WebApiResult(true, "✓ 已连接：$name ($target)") },
+            onFailure = { e -> WebApiResult(false, "✗ 连接失败：${e.message ?: "连不上"}") },
+        )
+    }
+}

@@ -72,6 +72,16 @@ data class SyncableConfig(
     val kidSubjects: List<String>? = null,
     val kidCustomTopic: String = "",
     val kidHelpEnabled: Boolean? = null,
+    // 全量补齐字段（可空/空串默认，兼容旧版二维码）
+    val screenOrientation: String = "",
+    val sparkScreenOffSec: Int? = null,
+    val ttsReuseSocket: Boolean? = null,
+    val wakeAction: String = "",
+    val duplexDialect: String? = null,
+    val duplexMusic: Boolean? = null,
+    val updateSource: String = "",
+    val speakerIdEnabled: Boolean? = null,
+    val aecMode: String = "",
 )
 
 object ConfigSyncCodec {
@@ -134,6 +144,15 @@ object ConfigSyncCodec {
         kidSubjects = s.kidSubjects.toList(),
         kidCustomTopic = s.kidCustomTopic,
         kidHelpEnabled = s.kidHelpEnabled,
+        screenOrientation = s.screenOrientation,
+        sparkScreenOffSec = s.sparkScreenOffSec,
+        ttsReuseSocket = s.ttsReuseSocket,
+        wakeAction = s.wakeAction,
+        duplexDialect = s.duplexDialect,
+        duplexMusic = s.duplexMusic,
+        updateSource = s.updateSource,
+        speakerIdEnabled = s.speakerIdEnabled,
+        aecMode = s.aecMode,
     )
 
     /** 把配置合并回 AiSettings（只覆盖载荷里非空的字段） */
@@ -196,6 +215,15 @@ object ConfigSyncCodec {
         kidSubjects = c.kidSubjects?.toSet()?.ifEmpty { s.kidSubjects } ?: s.kidSubjects,
         kidCustomTopic = c.kidCustomTopic.ifEmpty { s.kidCustomTopic },
         kidHelpEnabled = c.kidHelpEnabled ?: s.kidHelpEnabled,
+        screenOrientation = c.screenOrientation.ifEmpty { s.screenOrientation },
+        sparkScreenOffSec = c.sparkScreenOffSec ?: s.sparkScreenOffSec,
+        ttsReuseSocket = c.ttsReuseSocket ?: s.ttsReuseSocket,
+        wakeAction = c.wakeAction.ifEmpty { s.wakeAction },
+        duplexDialect = c.duplexDialect ?: s.duplexDialect,
+        duplexMusic = c.duplexMusic ?: s.duplexMusic,
+        updateSource = c.updateSource.ifEmpty { s.updateSource },
+        speakerIdEnabled = c.speakerIdEnabled ?: s.speakerIdEnabled,
+        aecMode = c.aecMode.ifEmpty { s.aecMode },
     )
 
     fun encodeJson(c: SyncableConfig): String = json.encodeToString(c)

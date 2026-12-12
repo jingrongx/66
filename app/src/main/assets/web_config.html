@@ -1,0 +1,1329 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>旅游宝 · 网页控制台</title>
+<style>
+  :root {
+    --bg: #0b1120;
+    --panel: #111827;
+    --card: #161f33;
+    --inset: #0d1526;
+    --border: #263248;
+    --text: #f1f5f9;
+    --text2: #cbd5e1;
+    --muted: #94a3b8;
+    --accent: #06b6d4;
+    --accent-hover: #0891b2;
+    --accent-soft: rgba(6, 182, 212, 0.14);
+    --danger: #f87171;
+    --ok: #34d399;
+    --warn: #fbbf24;
+    --radius: 12px;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: #f1f5f9;
+      --panel: #ffffff;
+      --card: #ffffff;
+      --inset: #f8fafc;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --text2: #334155;
+      --muted: #64748b;
+      --accent: #0891b2;
+      --accent-hover: #0e7490;
+      --accent-soft: rgba(8, 145, 178, 0.10);
+      --danger: #dc2626;
+      --ok: #059669;
+      --warn: #d97706;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.5;
+  }
+  .hidden { display: none !important; }
+  .app { display: flex; min-height: 100vh; }
+  .sidebar {
+    width: 248px;
+    background: var(--panel);
+    border-right: 1px solid var(--border);
+    padding: 18px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    position: sticky;
+    top: 0;
+    height: 100vh;
+    overflow-y: auto;
+  }
+  .brand { font-size: 17px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+  .brand small { font-size: 11px; color: var(--accent); background: var(--accent-soft); padding: 2px 8px; border-radius: 99px; font-weight: 600; }
+  .search-box {
+    width: 100%;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--inset);
+    color: var(--text);
+    font-size: 13px;
+  }
+  .nav-list { display: flex; flex-direction: column; gap: 4px; flex: 1; }
+  .nav-btn {
+    text-align: left;
+    padding: 9px 12px;
+    border-radius: 8px;
+    border: none;
+    background: transparent;
+    color: var(--text2);
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .nav-btn:hover { background: var(--accent-soft); }
+  .nav-btn.active { background: var(--accent); color: #fff; font-weight: 600; }
+  .main {
+    flex: 1;
+    padding: 20px 24px 90px;
+    max-width: 960px;
+    margin: 0 auto;
+    width: 100%;
+  }
+  .topbar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 18px;
+    padding-bottom: 14px;
+    border-bottom: 1px solid var(--border);
+  }
+  .status-pill {
+    font-size: 12px;
+    padding: 4px 10px;
+    border-radius: 99px;
+    background: var(--inset);
+    border: 1px solid var(--border);
+    color: var(--muted);
+  }
+  .status-pill.dirty { border-color: var(--warn); color: var(--warn); }
+  .status-pill.ok { border-color: var(--ok); color: var(--ok); }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 16px 18px;
+    margin-bottom: 16px;
+  }
+  .card-title {
+    font-size: 15px;
+    font-weight: 700;
+    margin: 0 0 4px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .card-sub { font-size: 12px; color: var(--muted); margin-bottom: 14px; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  .field { margin-bottom: 12px; }
+  .field label { display: block; font-size: 12px; font-weight: 600; color: var(--text2); margin-bottom: 5px; }
+  .field .hint { font-size: 11px; color: var(--muted); margin-top: 4px; }
+  input[type="text"], input[type="password"], input[type="number"], select, textarea {
+    width: 100%;
+    padding: 9px 11px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--inset);
+    color: var(--text);
+    font-size: 13px;
+    font-family: inherit;
+  }
+  input.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+  .input-row { display: flex; gap: 8px; align-items: center; }
+  .input-row input { flex: 1; }
+  .switch-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .switch-row:last-child { border-bottom: none; padding-bottom: 0; }
+  .switch-row .title { font-size: 13px; font-weight: 600; }
+  .switch-row .desc { font-size: 11px; color: var(--muted); margin-top: 2px; }
+  input[type="checkbox"].toggle {
+    appearance: none;
+    width: 42px;
+    height: 24px;
+    background: var(--border);
+    border-radius: 99px;
+    position: relative;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background .2s;
+  }
+  input[type="checkbox"].toggle::after {
+    content: "";
+    position: absolute;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    background: #fff;
+    top: 3px;
+    left: 3px;
+    transition: transform .2s;
+  }
+  input[type="checkbox"].toggle:checked { background: var(--accent); }
+  input[type="checkbox"].toggle:checked::after { transform: translateX(18px); }
+  .btn {
+    padding: 8px 14px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--inset);
+    color: var(--text);
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .btn:hover { opacity: .9; }
+  .btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn-danger { color: var(--danger); border-color: var(--danger); background: transparent; }
+  .btn-sm { padding: 5px 10px; font-size: 12px; }
+  .tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+  .tab-btn {
+    padding: 6px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--inset);
+    color: var(--text2);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .tab-btn.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip {
+    padding: 5px 10px;
+    border-radius: 99px;
+    border: 1px solid var(--border);
+    background: var(--inset);
+    font-size: 12px;
+    cursor: pointer;
+    user-select: none;
+  }
+  .chip.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: 600; }
+  .addr-row { display: flex; gap: 8px; margin-bottom: 8px; align-items: center; }
+  .addr-row .lbl { width: 92px; flex-shrink: 0; }
+  .addr-row .val { flex: 1; }
+  .save-bar {
+    position: fixed;
+    bottom: 0;
+    left: 248px;
+    right: 0;
+    background: var(--panel);
+    border-top: 1px solid var(--border);
+    padding: 12px 24px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    z-index: 20;
+  }
+  .diag-box {
+    background: var(--inset);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+    font-size: 12px;
+    margin-bottom: 10px;
+  }
+  pre.log-box {
+    background: var(--inset);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px;
+    font-size: 11px;
+    max-height: 280px;
+    overflow: auto;
+    white-space: pre-wrap;
+    word-break: break-all;
+    margin: 0;
+  }
+  .auth-wrap {
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+  }
+  .auth-card { width: 100%; max-width: 380px; }
+  .msg-ok { color: var(--ok); font-size: 12px; margin-top: 6px; }
+  .msg-err { color: var(--danger); font-size: 12px; margin-top: 6px; }
+  @media (max-width: 780px) {
+    .app { flex-direction: column; }
+    .sidebar {
+      width: 100%;
+      height: auto;
+      position: static;
+      border-right: none;
+      border-bottom: 1px solid var(--border);
+      padding: 12px;
+    }
+    .nav-list { flex-direction: row; flex-wrap: nowrap; overflow-x: auto; padding-bottom: 4px; }
+    .nav-btn { white-space: nowrap; }
+    .grid2 { grid-template-columns: 1fr; }
+    .main { padding: 14px 12px 84px; }
+    .save-bar { left: 0; padding: 10px 12px; }
+  }
+</style>
+</head>
+<body>
+
+<div id="authView" class="auth-wrap hidden">
+  <div class="card auth-card">
+    <h2 style="margin:0 0 6px;">旅游宝 · 网页配置鉴权</h2>
+    <div class="card-sub">请输入手机/车机「设置 → 跨设备配置」中显示的 8 位访问口令</div>
+    <div class="field">
+      <label>访问口令</label>
+      <input id="authInput" type="text" class="mono" placeholder="例如：ab3k9x2p" autocomplete="off">
+    </div>
+    <button class="btn btn-primary" style="width:100%;" onclick="submitAuth()">验证并进入</button>
+    <div id="authMsg" class="msg-err"></div>
+  </div>
+</div>
+
+<div id="appView" class="app hidden">
+  <aside class="sidebar">
+    <div class="brand">旅游宝 <small>Web控制台</small></div>
+    <input id="searchInput" class="search-box" type="text" placeholder="搜索配置项，如：AEC、微软、高德…" oninput="filterBlocks()">
+    <div class="nav-list" id="navList">
+      <button class="nav-btn active" data-sec="all" onclick="switchSection('all')">全部配置</button>
+      <button class="nav-btn" data-sec="mode" onclick="switchSection('mode')">模式与常用地址</button>
+      <button class="nav-btn" data-sec="cred" onclick="switchSection('cred')">8家服务商密钥</button>
+      <button class="nav-btn" data-sec="llm" onclick="switchSection('llm')">对话大模型调度</button>
+      <button class="nav-btn" data-sec="voice" onclick="switchSection('voice')">语音·通话·AEC</button>
+      <button class="nav-btn" data-sec="wake" onclick="switchSection('wake')">唤醒与提醒偏好</button>
+      <button class="nav-btn" data-sec="kid" onclick="switchSection('kid')">边聊边学</button>
+      <button class="nav-btn" data-sec="sys" onclick="switchSection('sys')">后台·校时·机器人</button>
+      <button class="nav-btn" data-sec="diag" onclick="switchSection('diag')">诊断·日志·备份</button>
+    </div>
+  </aside>
+
+  <main class="main">
+    <div class="topbar">
+      <div>
+        <div style="font-size:18px;font-weight:700;">远程全量配置中心</div>
+        <div id="deviceMeta" style="font-size:12px;color:var(--muted);">正在读取设备信息…</div>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;">
+        <span id="saveStatePill" class="status-pill">已同步</span>
+        <button class="btn btn-sm" onclick="loadConfig()">刷新</button>
+      </div>
+    </div>
+
+    <!-- 1. 模式与常用地址 -->
+    <section class="card cfg-block" data-sec="mode" data-kw="大字模式 灵动模式 字号 息屏 屏幕方向 外观 主题 回答风格 自动朗读 常用地址 导航">
+      <div class="card-title">模式、显示与常用地址</div>
+      <div class="card-sub">开关大字/灵动模式互斥；常用地址用于「回XX」一键导航</div>
+      <div class="switch-row">
+        <div><div class="title">大字模式</div><div class="desc">超大字体 · 语音优先 · 启动默认进大字界面</div></div>
+        <input type="checkbox" class="toggle" id="f_largeTextMode" onchange="onModeToggle('large')">
+      </div>
+      <div class="grid2" style="margin-top:10px;">
+        <div class="field">
+          <label>大字模式字号 (<span id="lbl_largeScale">100%</span>)</label>
+          <input type="range" id="f_largeTextFontScale" min="0.85" max="3.0" step="0.05" oninput="markDirty();el('lbl_largeScale').textContent=Math.round(this.value*100)+'%'">
+        </div>
+        <div class="field">
+          <label>灵动模式字号 (<span id="lbl_sparkScale">100%</span>)</label>
+          <input type="range" id="f_sparkFontScale" min="0.85" max="3.0" step="0.05" oninput="markDirty();el('lbl_sparkScale').textContent=Math.round(this.value*100)+'%'">
+        </div>
+      </div>
+      <div class="switch-row">
+        <div><div class="title">灵动模式</div><div class="desc">手表/小屏适配 · 灵动双眼 · 唤醒即对话</div></div>
+        <input type="checkbox" class="toggle" id="f_sparkMode" onchange="onModeToggle('spark')">
+      </div>
+      <div class="grid2" style="margin-top:10px;">
+        <div class="field">
+          <label>灵动空闲息屏</label>
+          <select id="f_sparkScreenOffSec" onchange="markDirty()">
+            <option value="0">常亮（不息屏）</option>
+            <option value="15">15 秒</option>
+            <option value="30">30 秒（推荐）</option>
+            <option value="60">1 分钟</option>
+            <option value="120">2 分钟</option>
+            <option value="300">5 分钟</option>
+            <option value="600">10 分钟</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>屏幕方向</label>
+          <select id="f_screenOrientation" onchange="markDirty()">
+            <option value="auto">跟随系统</option>
+            <option value="landscape">锁定横屏（横屏机器人推荐）</option>
+            <option value="portrait">锁定竖屏</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>外观主题</label>
+          <select id="f_themeMode" onchange="markDirty()">
+            <option value="system">跟随系统</option>
+            <option value="light">浅色</option>
+            <option value="dark">深色</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>回答风格</label>
+          <select id="f_answerStyle" onchange="markDirty()">
+            <option value="concise">简洁（日常一两句）</option>
+            <option value="medium">中等（3-5 条要点）</option>
+            <option value="detailed">详尽（5-8 条讲全）</option>
+          </select>
+        </div>
+      </div>
+      <div class="switch-row">
+        <div><div class="title">新回答自动朗读</div><div class="desc">普通对话收到文本回复后自动播报</div></div>
+        <input type="checkbox" class="toggle" id="f_autoSpeak" onchange="markDirty()">
+      </div>
+      <div class="field" style="margin-top:12px;">
+        <label>常用地址管理（说「回XX」自动以该地址规划导航）</label>
+        <div id="addrList"></div>
+        <button class="btn btn-sm" onclick="addAddress()">+ 添加地址</button>
+      </div>
+    </section>
+
+    <!-- 2. 8 家服务商密钥 -->
+    <section class="card cfg-block" data-sec="cred" data-kw="API Key 密钥 DeepSeek 豆包 智谱 Kimi 通义千问 自定义 硅基流动 高德地图 测试连接">
+      <div class="card-title">服务商与 API 密钥集中管理</div>
+      <div class="card-sub">每家密钥独立存档，互不干扰；改好后可直接点击测试连通</div>
+      <div class="tabs" id="credTabs"></div>
+      <div id="credBody"></div>
+      <div style="display:flex;gap:8px;align-items:center;margin-top:8px;">
+        <button class="btn btn-sm" onclick="testActiveCredential()">测试当前服务商连接</button>
+        <span id="credTestMsg" style="font-size:12px;"></span>
+      </div>
+    </section>
+
+    <!-- 3. 文本对话大模型 -->
+    <section class="card cfg-block" data-sec="llm" data-kw="主服务商 模型代号 深度思考 thinking reasoning_effort 联网搜索 安全风控">
+      <div class="card-title">常规文本对话与图片大模型</div>
+      <div class="card-sub">主服务商决定文字与图文问答的默认接口</div>
+      <div class="grid2">
+        <div class="field">
+          <label>主服务商</label>
+          <select id="f_presetId" onchange="onMainPresetChange()"></select>
+        </div>
+        <div class="field">
+          <label>主模型代号</label>
+          <input type="text" id="f_model" class="mono" list="modelSuggest" oninput="onMainModelEdit()">
+          <datalist id="modelSuggest"></datalist>
+          <div class="hint" id="modelPickHint"></div>
+        </div>
+      </div>
+      <div class="switch-row" id="row_thinking">
+        <div><div class="title">深度思考模式 (Thinking Mode)</div><div class="desc">DeepSeek 专属推理深度开关</div></div>
+        <input type="checkbox" class="toggle" id="f_thinking" onchange="markDirty();updateConditional()">
+      </div>
+      <div class="field" id="row_reasoningEffort" style="margin-top:8px;">
+        <label>思考强度 (reasoning_effort)</label>
+        <select id="f_reasoningEffort" onchange="markDirty()">
+          <option value="low">低 (low)</option>
+          <option value="high">高 (high)</option>
+          <option value="max">最大 (max)</option>
+        </select>
+      </div>
+      <div class="switch-row">
+        <div><div class="title">联网搜索能力</div><div class="desc">允许回答实时天气、路线、新闻时自动检索</div></div>
+        <input type="checkbox" class="toggle" id="f_searchEnabled" onchange="markDirty()">
+      </div>
+      <div class="switch-row" id="row_safety">
+        <div><div class="title">内容安全风控</div><div class="desc">开启 DeepSeek 官方安全审核（默认开启）</div></div>
+        <input type="checkbox" class="toggle" id="f_safetyCheckEnabled" onchange="markDirty()">
+      </div>
+    </section>
+
+    <!-- 4. 语音、实时通话与 AEC -->
+    <section class="card cfg-block" data-sec="voice" data-kw="AEC 回声消除 SpeexDSP 语音消息 按住说话 实时通话 豆包全双工 经典串行 微软TTS 免提 听筒 方言 音色">
+      <div class="card-title">语音、实时通话与回声消除 (AEC)</div>
+      <div class="card-sub">针对不同手机硬件 AEC 差异，可自由切换智能混合 / SpeexDSP 软件 AEC / 仅硬件 / 关闭</div>
+
+      <div class="diag-box">
+        <div style="font-weight:600;margin-bottom:4px;">当前设备回声消除（AEC）状态</div>
+        <div id="aecDiagText" style="color:var(--text2);line-height:1.6;">读取中…</div>
+        <div style="margin-top:6px;">
+          <button class="btn btn-sm" onclick="resetAecHealth()">重置硬件 AEC 失效标记</button>
+          <span id="aecResetMsg" style="font-size:11px;margin-left:8px;"></span>
+        </div>
+      </div>
+
+      <div class="field">
+        <label>回声消除（AEC）工作模式</label>
+        <select id="f_aecMode" onchange="markDirty()">
+          <option value="auto">智能混合（推荐）— 优先硬件通信 AEC，无效/容器/实测漏音自动切 SpeexDSP 软件 AEC</option>
+          <option value="software">强制软件 AEC (SpeexDSP) — 保持媒体高音质外放，全程端侧消回声（硬件失灵或音质闷必选）</option>
+          <option value="hardware">仅硬件通信 AEC — 强走系统通话链路，CPU 最省（适合老旧低端车机）</option>
+          <option value="off">关闭 AEC（半双工保护）— 不开软件 AEC、不走通信压缩，靠半双工防自激</option>
+        </select>
+      </div>
+
+      <hr style="border:none;border-top:1px solid var(--border);margin:14px 0;">
+      <div style="font-weight:700;font-size:13px;margin-bottom:8px;">A. 语音消息（按住说话）</div>
+      <div class="grid2">
+        <div class="field">
+          <label>语音识别 (ASR)</label>
+          <select id="f_voiceAsrModel" onchange="markDirty()">
+            <option value="sensevoice">SenseVoice（普通话极速首选·免费）</option>
+            <option value="telespeech">TeleSpeech（23种方言口音增强）</option>
+            <option value="deepseek_asr">DeepSeek ASR</option>
+            <option value="system_asr">系统自带离线识别</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>对话大模型 (LLM)</label>
+          <select id="f_voiceLlmModel" onchange="markDirty()">
+            <option value="">跟随主服务商</option>
+            <option value="deepseek-flash">DeepSeek Flash</option>
+            <option value="deepseek-v4-pro">DeepSeek V4 Pro</option>
+            <option value="doubao-1.5-pro">豆包 1.5 Pro</option>
+            <option value="glm-5.3-flash">智谱 GLM 5.3 Flash</option>
+            <option value="kimi-k2.6">Kimi K2.6</option>
+            <option value="qwen3-vl-plus">通义千问 Qwen3-VL</option>
+            <option value="custom-model">自定义模型</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>语音合成 (TTS)</label>
+          <select id="f_voiceTtsModel" onchange="markDirty()">
+            <option value="edge">微软 Edge 云端（晓晓·免费秒播）</option>
+            <option value="cosy">硅基流动 CosyVoice2</option>
+            <option value="deepseek_tts">DeepSeek TTS</option>
+            <option value="system_tts">系统离线 TTS</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>松手后自动发送延时</label>
+          <div class="input-row">
+            <input type="checkbox" class="toggle" id="f_asrAutoSendEnabled" onchange="markDirty();updateConditional()">
+            <select id="f_asrAutoSendSeconds" onchange="markDirty()">
+              <option value="3">3 秒</option>
+              <option value="5">5 秒</option>
+              <option value="7">7 秒</option>
+              <option value="9">9 秒</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <hr style="border:none;border-top:1px solid var(--border);margin:14px 0;">
+      <div style="font-weight:700;font-size:13px;margin-bottom:8px;">B. 实时通话（全屏通话界面）</div>
+      <div class="grid2">
+        <div class="field">
+          <label>通话引擎</label>
+          <select id="f_callEngine" onchange="markDirty();updateConditional()">
+            <option value="doubao">豆包全双工（端到端 S2S · 推荐）</option>
+            <option value="classic">经典串行（ASR → LLM → 微软/云端 TTS）</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>默认声音输出</label>
+          <select id="f_callSpeakerphone" onchange="markDirty()">
+            <option value="true">免提外放（默认）</option>
+            <option value="false">听筒模式</option>
+          </select>
+        </div>
+      </div>
+
+      <div id="doubaoCallPane" class="grid2">
+        <div class="field">
+          <label>全双工音色</label>
+          <select id="f_duplexVoice" onchange="markDirty()">
+            <option value="zh_female_vv_jupiter_bigtts">Vivi 2.0 (女声 · 方言/歌唱)</option>
+            <option value="zh_male_xiaohe_jupiter_bigtts">小何 2.0 (男声 · 方言/歌唱)</option>
+            <option value="zh_male_yunzhou_jupiter_bigtts">云舟 2.0 (沉稳男声)</option>
+            <option value="zh_female_xiaotian_jupiter_bigtts">小天 2.0 (甜美女声)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>全双工方言</label>
+          <select id="f_duplexDialect" onchange="markDirty()">
+            <option value="">普通话（默认）</option>
+            <option value="dongbei">东北话</option>
+            <option value="sichuan">四川话</option>
+            <option value="shaanxi">陕西话</option>
+            <option value="yue">粤语</option>
+            <option value="beijing">北京话</option>
+            <option value="henan">河南话</option>
+            <option value="tianjin">天津话</option>
+            <option value="shanghai">上海话</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>通话超时挂断（分钟，0=关）</label>
+          <select id="f_duplexMaxCallMin" onchange="markDirty()">
+            <option value="0">关闭（默认）</option>
+            <option value="5">5 分钟</option>
+            <option value="10">10 分钟</option>
+            <option value="20">20 分钟</option>
+            <option value="30">30 分钟</option>
+            <option value="60">60 分钟</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>静音超时挂断（秒，0=关）</label>
+          <select id="f_duplexIdleHangupSec" onchange="markDirty()">
+            <option value="0">关闭（默认）</option>
+            <option value="30">30 秒</option>
+            <option value="60">1 分钟</option>
+            <option value="120">2 分钟</option>
+            <option value="300">5 分钟</option>
+            <option value="600">10 分钟</option>
+          </select>
+        </div>
+        <div class="switch-row" style="grid-column:1 / -1;">
+          <div><div class="title">唱歌能力</div><div class="desc">说「唱一首…」会检索曲库开唱</div></div>
+          <input type="checkbox" class="toggle" id="f_duplexMusic" onchange="markDirty()">
+        </div>
+      </div>
+
+      <div id="classicCallPane" class="grid2 hidden">
+        <div class="field">
+          <label>通话 ASR 模型</label>
+          <select id="f_callAsrModel" onchange="markDirty()">
+            <option value="sensevoice">SenseVoice（免按极速首选）</option>
+            <option value="telespeech">TeleSpeech（方言增强）</option>
+            <option value="deepseek_asr">DeepSeek ASR</option>
+            <option value="system_asr">系统自带识别（切为按住说话）</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>通话 LLM 模型</label>
+          <select id="f_callLlmModel" onchange="markDirty()">
+            <option value="">跟随主服务商</option>
+            <option value="deepseek-flash">DeepSeek Flash</option>
+            <option value="deepseek-v4-pro">DeepSeek V4 Pro</option>
+            <option value="doubao-1.5-pro">豆包 1.5 Pro</option>
+            <option value="glm-5.3-flash">智谱 GLM 5.3 Flash</option>
+            <option value="kimi-k2.6">Kimi K2.6</option>
+            <option value="qwen3-vl-plus">通义千问 Qwen3-VL</option>
+            <option value="custom-model">自定义模型</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>通话 TTS 模型</label>
+          <select id="f_callTtsModel" onchange="markDirty()">
+            <option value="edge">微软 Edge 云端（晓晓·免费秒播）</option>
+            <option value="cosy">硅基流动 CosyVoice2</option>
+            <option value="deepseek_tts">DeepSeek TTS</option>
+            <option value="system_tts">系统离线 TTS</option>
+          </select>
+        </div>
+      </div>
+    </section>
+
+    <!-- 5. 唤醒与提醒偏好 -->
+    <section class="card cfg-block" data-sec="wake" data-kw="唤醒词 小源 打断灵敏度 复用长连接 主动提醒 声纹 身份识别">
+      <div class="card-title">唤醒词、打断与声音偏好</div>
+      <div class="card-sub">控制待机「小源小源」唤醒与离线声纹开关</div>
+      <div class="switch-row">
+        <div><div class="title">待机唤醒词监听</div><div class="desc">待机时喊「小源小源」或「嗨小源」直接唤醒</div></div>
+        <input type="checkbox" class="toggle" id="f_wakeWordEnabled" onchange="markDirty()">
+      </div>
+      <div class="grid2" style="margin-top:10px;">
+        <div class="field">
+          <label>唤醒后动作</label>
+          <select id="f_wakeAction" onchange="markDirty()">
+            <option value="chat">单次语音（说完自动提问）</option>
+            <option value="call">直接进入豆包全双工通话</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>语音打断灵敏度（连续对话）</label>
+          <select id="f_voiceBargeIn" onchange="markDirty()">
+            <option value="0">关（纯半双工，不开口打断）</option>
+            <option value="1">标准（推荐）</option>
+            <option value="2">灵敏（更容易打断和唤醒）</option>
+          </select>
+        </div>
+      </div>
+      <div class="switch-row">
+        <div><div class="title">语音播报复用长连接</div><div class="desc">首句出声更快；个别设备没声时可关闭</div></div>
+        <input type="checkbox" class="toggle" id="f_ttsReuseSocket" onchange="markDirty()">
+      </div>
+      <div class="switch-row">
+        <div><div class="title">主动提醒</div><div class="desc">电量低或充满时空闲主动提醒</div></div>
+        <input type="checkbox" class="toggle" id="f_proactiveReminders" onchange="markDirty()">
+      </div>
+      <div class="switch-row">
+        <div><div class="title">用户身份识别（离线声纹）</div><div class="desc" id="voiceprintCountDesc">本机声纹识别开关（成员声音档案需在手机端按住录音录入）</div></div>
+        <input type="checkbox" class="toggle" id="f_speakerIdEnabled" onchange="markDirty()">
+      </div>
+    </section>
+
+    <!-- 6. 边聊边学 -->
+    <section class="card cfg-block" data-sec="kid" data-kw="边聊边学 出题 难度 学科 主题 求助">
+      <div class="card-title">边聊边学（全年龄段）</div>
+      <div class="card-sub">聊天每隔几轮插一道小测验，支持语数外到专业学科</div>
+      <div class="switch-row">
+        <div><div class="title">开启边聊边学</div><div class="desc">通话与按住说话模式均生效</div></div>
+        <input type="checkbox" class="toggle" id="f_kidLearningEnabled" onchange="markDirty();updateConditional()">
+      </div>
+      <div id="kidPane" style="margin-top:10px;">
+        <div class="grid2">
+          <div class="field">
+            <label>出题节奏</label>
+            <select id="f_kidQuizEvery" onchange="markDirty()">
+              <option value="2">每聊 2 轮出 1 题</option>
+              <option value="3">每聊 3 轮出 1 题（默认）</option>
+              <option value="5">每聊 5 轮出 1 题</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>难度年龄档</label>
+            <select id="f_kidAgeStage" onchange="markDirty()">
+              <option value="preschool">学龄前 4-6 岁</option>
+              <option value="lower">小学低年级 (1-3 年级)</option>
+              <option value="higher">小学高年级 (4-6 年级)</option>
+              <option value="middle">初中</option>
+              <option value="high">高中</option>
+              <option value="college">大学</option>
+              <option value="pro">专业 / 博士</option>
+            </select>
+          </div>
+        </div>
+        <div class="field">
+          <label>出题学科（可多选）</label>
+          <div class="chips" id="kidSubjectsChips"></div>
+        </div>
+        <div class="field">
+          <label>额外主题（可留空）</label>
+          <input type="text" id="f_kidCustomTopic" placeholder="如：恐龙、赛车、二十四节气" oninput="markDirty()">
+        </div>
+        <div class="switch-row">
+          <div><div class="title">允许求助 AI</div><div class="desc">说「我不知道」或点求助按钮由老师讲解（本次不得分）</div></div>
+          <input type="checkbox" class="toggle" id="f_kidHelpEnabled" onchange="markDirty()">
+        </div>
+      </div>
+    </section>
+
+    <!-- 7. 后台、时间、更新与机器人 -->
+    <section class="card cfg-block" data-sec="sys" data-kw="后台常驻 开机自启 时间 校时 时区 更新 镜像 机器人 xrobotctl">
+      <div class="card-title">后台保活、校时、更新与机器人控制</div>
+      <div class="card-sub">随身设备 / 车机 / 机器人常用系统配置</div>
+      <div class="switch-row">
+        <div><div class="title">后台常驻运行</div><div class="desc">前台服务保活，通知栏常驻</div></div>
+        <input type="checkbox" class="toggle" id="f_keepAliveEnabled" onchange="markDirty()">
+      </div>
+      <div class="switch-row">
+        <div><div class="title">开机自启</div><div class="desc">开机完成后自动拉起常驻服务</div></div>
+        <input type="checkbox" class="toggle" id="f_bootStartEnabled" onchange="markDirty()">
+      </div>
+      <div class="switch-row">
+        <div><div class="title">自动网络校时</div><div class="desc">开机/回前台/问时间时对表；无 root 自动偏移补偿</div></div>
+        <input type="checkbox" class="toggle" id="f_timeAutoSync" onchange="markDirty()">
+      </div>
+      <div class="grid2" style="margin-top:10px;">
+        <div class="field">
+          <label>报时区制</label>
+          <select id="f_timeZoneMode" onchange="markDirty()">
+            <option value="auto">自动（同北京只报一个，境外报两个）</option>
+            <option value="beijing">只报北京时间</option>
+            <option value="local">只报当地设备时间</option>
+            <option value="both">永远北京 + 当地都报</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>校时间隔</label>
+          <select id="f_timeSyncIntervalMin" onchange="markDirty()">
+            <option value="3">每 3 分钟</option>
+            <option value="10">每 10 分钟（默认）</option>
+            <option value="30">每 30 分钟</option>
+            <option value="120">每 2 小时</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>更新下载线路</label>
+          <select id="f_updateSource" onchange="markDirty()">
+            <option value="gitee">Gitee 国内直连（默认）</option>
+            <option value="github">GitHub 加速代理</option>
+            <option value="auto">自动（Gitee 优先失败切 GitHub）</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>离线地图镜像前缀（可选）</label>
+          <input type="text" id="f_mapMirrorUrl" class="mono" placeholder="https://example.com/maps" oninput="markDirty()">
+        </div>
+      </div>
+
+      <hr style="border:none;border-top:1px solid var(--border);margin:12px 0;">
+      <div class="switch-row">
+        <div><div class="title">语音指挥机器人</div><div class="desc">通过 xrobotctl 中枢执行移动/转向/抬头/急停</div></div>
+        <input type="checkbox" class="toggle" id="f_robotEnabled" onchange="markDirty()">
+      </div>
+      <div class="field" style="margin-top:8px;">
+        <label>机器人中枢地址（本机填 127.0.0.1）</label>
+        <div class="input-row">
+          <input type="text" id="f_robotHost" class="mono" placeholder="192.168.3.102 或 127.0.0.1" oninput="markDirty()">
+          <button class="btn btn-sm" onclick="testRobot()">检测连通</button>
+        </div>
+        <div id="robotTestMsg" style="font-size:12px;margin-top:4px;"></div>
+      </div>
+    </section>
+
+    <!-- 8. 诊断、日志与导入导出 -->
+    <section class="card cfg-block" data-sec="diag" data-kw="诊断 日志 导入 导出 JSON 备份">
+      <div class="card-title">设备诊断、实时日志与配置备份</div>
+      <div class="card-sub">排查 AEC 效果、Edge TTS 连线或整机导出配置 JSON</div>
+      <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px;">
+        <button class="btn btn-sm" onclick="refreshLogs()">刷新最近运行日志</button>
+        <button class="btn btn-sm" onclick="exportJson()">导出配置 JSON</button>
+        <label class="btn btn-sm" style="margin:0;cursor:pointer;">
+          导入配置 JSON <input type="file" accept=".json,application/json" style="display:none;" onchange="importJson(event)">
+        </label>
+      </div>
+      <pre id="logOutput" class="log-box">点击「刷新最近运行日志」加载手机最新调试日志…</pre>
+    </section>
+  </main>
+
+  <div class="save-bar">
+    <div id="saveBarMsg" style="font-size:12px;color:var(--muted);">所有配置修改后点右侧保存即可实时同步至设备</div>
+    <div style="display:flex;gap:8px;">
+      <button class="btn" onclick="loadConfig()">放弃未保存</button>
+      <button class="btn btn-primary" onclick="saveConfig()">💾 保存并应用到设备</button>
+    </div>
+  </div>
+</div>
+
+<script>
+const el = id => document.getElementById(id);
+const SUBJECTS = ["语文","数学","英语","科学常识","历史","地理","艺术音乐","生活常识","易经","道家国学","中医","航空航天","经济外贸","语言学","编程与人工智能","体育"];
+const CRED_TABS = [
+  { id:"deepseek", label:"DeepSeek", urlLabel:"接口地址 (Base URL)", keyLabel:"API Key", urlPh:"https://api.deepseek.com" },
+  { id:"doubao", label:"豆包", urlLabel:"接口地址 (Base URL / Ark)", keyLabel:"API Key (X-Api-Key)", urlPh:"https://ark.cn-beijing.volces.com/api/v3", hasDuplex:true },
+  { id:"zhipu", label:"智谱 GLM", urlLabel:"接口地址 (Base URL)", keyLabel:"API Key", urlPh:"https://open.bigmodel.cn/api/paas/v4" },
+  { id:"moonshot", label:"Kimi", urlLabel:"接口地址 (Base URL)", keyLabel:"API Key", urlPh:"https://api.moonshot.cn/v1" },
+  { id:"qwen", label:"通义千问", urlLabel:"接口地址 (Base URL)", keyLabel:"API Key (DashScope)", urlPh:"https://dashscope.aliyuncs.com/compatible-mode/v1" },
+  { id:"custom", label:"自定义", urlLabel:"自定义接口地址", keyLabel:"API Key (可选)", urlPh:"https://api.example.com/v1" },
+  { id:"silicon", label:"硅基流动", noUrl:true, keyLabel:"语音服务 Key (SenseVoice / TeleSpeech / CosyVoice2)" },
+  { id:"amap", label:"高德地图", noUrl:true, keyLabel:"高德 Web 服务 Key (search_poi / 导航)" }
+];
+const MODEL_MAP = {
+  deepseek: ["deepseek-flash","deepseek-v4-pro"],
+  doubao: ["doubao-1.5-vision-pro","doubao-1.5-pro-32k","doubao-1.5-lite-32k"],
+  zhipu: ["glm-5.3-flash","glm-4-plus"],
+  moonshot: ["kimi-k2.6","moonshot-v1-auto"],
+  qwen: ["qwen3-vl-plus","qwen-turbo"],
+  custom: ["custom-model"]
+};
+
+let state = { settings: null, device: null, presets: [], activeCredTab: "deepseek", showKey: false, dirty: false, sec: "all" };
+let token = new URLSearchParams(location.search).get("t") || localStorage.getItem("lyb_cfg_token") || "";
+if (token) localStorage.setItem("lyb_cfg_token", token);
+
+function apiHeaders() {
+  const h = { "Content-Type": "application/json; charset=utf-8" };
+  if (token) h["X-Config-Token"] = token;
+  return h;
+}
+
+async function apiFetch(url, opts = {}) {
+  opts.headers = Object.assign(apiHeaders(), opts.headers || {});
+  const res = await fetch(url, opts);
+  if (res.status === 401) {
+    el("appView").classList.add("hidden");
+    el("authView").classList.remove("hidden");
+    throw new Error("AUTH_REQUIRED");
+  }
+  return res;
+}
+
+async function submitAuth() {
+  const t = el("authInput").value.trim();
+  if (!t) { el("authMsg").textContent = "请输入口令"; return; }
+  el("authMsg").textContent = "验证中…";
+  try {
+    const res = await fetch("/api/auth", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: t })
+    });
+    if (!res.ok) { el("authMsg").textContent = "口令不正确，请对照设备屏幕核对"; return; }
+    token = t;
+    localStorage.setItem("lyb_cfg_token", token);
+    el("authMsg").textContent = "";
+    await loadConfig();
+  } catch (e) {
+    el("authMsg").textContent = "连接失败：" + e.message;
+  }
+}
+
+async function loadConfig() {
+  try {
+    const res = await apiFetch("/api/config");
+    const data = await res.json();
+    state.settings = data.settings;
+    state.device = data.device;
+    state.presets = data.presets || [];
+    el("authView").classList.add("hidden");
+    el("appView").classList.remove("hidden");
+    renderAll();
+    setDirty(false, "已与设备同步 ✓");
+  } catch (e) {
+    if (e.message !== "AUTH_REQUIRED") alert("读取配置失败：" + e.message);
+  }
+}
+
+function markDirty() { setDirty(true, "有未保存更改"); }
+function setDirty(dirty, msg) {
+  state.dirty = dirty;
+  const pill = el("saveStatePill");
+  pill.textContent = msg;
+  pill.className = "status-pill " + (dirty ? "dirty" : "ok");
+  el("saveBarMsg").textContent = dirty ? "修改尚未写入设备，请点击右侧「保存并应用到设备」" : msg;
+}
+
+function switchSection(sec) {
+  state.sec = sec;
+  document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.sec === sec));
+  filterBlocks();
+}
+
+function filterBlocks() {
+  const kw = el("searchInput").value.trim().toLowerCase();
+  document.querySelectorAll(".cfg-block").forEach(secEl => {
+    const matchSec = kw ? true : (state.sec === "all" || secEl.dataset.sec === state.sec);
+    const matchKw = !kw || (secEl.dataset.kw + " " + secEl.innerText).toLowerCase().includes(kw);
+    secEl.classList.toggle("hidden", !(matchSec && matchKw));
+  });
+}
+
+function renderAll() {
+  const s = state.settings;
+  const d = state.device;
+  el("deviceMeta").textContent = `${d.deviceModel} · ${d.androidRelease} · IP ${d.lanIp || "-"}${d.isZhuoyi ? " · 卓易通容器" : ""}`;
+  el("aecDiagText").textContent = `${d.aecSummary} | 硬件AEC声明=${d.hwAecDeclared ? "是" : "否"}${d.hwAecUnreliable ? "(已标记失效)" : ""} | SpeexDSP原生=${d.speexNativeReady ? "就绪" : "回退"}`;
+  el("voiceprintCountDesc").textContent = `本机已录入 ${d.voiceprintCount} 位成员声纹（录入声样需在手机设置中长按完成）`;
+
+  el("f_largeTextMode").checked = !!s.largeTextMode;
+  el("f_largeTextFontScale").value = s.largeTextFontScale || 1;
+  el("lbl_largeScale").textContent = Math.round((s.largeTextFontScale || 1) * 100) + "%";
+  el("f_sparkMode").checked = !!s.sparkMode;
+  el("f_sparkFontScale").value = s.sparkFontScale || 1;
+  el("lbl_sparkScale").textContent = Math.round((s.sparkFontScale || 1) * 100) + "%";
+  el("f_sparkScreenOffSec").value = String(s.sparkScreenOffSec ?? 30);
+  el("f_screenOrientation").value = s.screenOrientation || "auto";
+  el("f_themeMode").value = s.themeMode || "system";
+  el("f_answerStyle").value = s.answerStyle || "concise";
+  el("f_autoSpeak").checked = !!s.autoSpeak;
+  renderAddresses();
+
+  const presetSel = el("f_presetId");
+  presetSel.innerHTML = ["deepseek","doubao","zhipu","moonshot","qwen","custom"].map(id => {
+    const p = state.presets.find(x => x.id === id);
+    return `<option value="${id}">${p ? p.label : id}</option>`;
+  }).join("");
+  presetSel.value = s.presetId || "deepseek";
+  el("f_model").value = s.model || "";
+  el("f_thinking").checked = !!s.thinking;
+  el("f_reasoningEffort").value = s.reasoningEffort || "high";
+  el("f_searchEnabled").checked = !!s.searchEnabled;
+  el("f_safetyCheckEnabled").checked = s.safetyCheckEnabled !== false;
+  updateModelSuggest();
+
+  el("f_aecMode").value = s.aecMode || "auto";
+  el("f_voiceAsrModel").value = s.voiceAsrModel || "sensevoice";
+  el("f_voiceLlmModel").value = s.voiceLlmModel || "";
+  el("f_voiceTtsModel").value = s.voiceTtsModel || "edge";
+  el("f_asrAutoSendEnabled").checked = (s.asrAutoSendSeconds ?? -1) >= 0;
+  el("f_asrAutoSendSeconds").value = String((s.asrAutoSendSeconds >= 3 && s.asrAutoSendSeconds <= 9) ? s.asrAutoSendSeconds : 5);
+  el("f_callEngine").value = s.callEngine || "doubao";
+  el("f_callSpeakerphone").value = String(s.callSpeakerphone !== false);
+  el("f_duplexVoice").value = s.duplexVoice || "zh_female_vv_jupiter_bigtts";
+  el("f_duplexDialect").value = s.duplexDialect || "";
+  el("f_duplexMaxCallMin").value = String(s.duplexMaxCallMin || 0);
+  el("f_duplexIdleHangupSec").value = String(s.duplexIdleHangupSec || 0);
+  el("f_duplexMusic").checked = !!s.duplexMusic;
+  el("f_callAsrModel").value = s.callAsrModel || "sensevoice";
+  el("f_callLlmModel").value = s.callLlmModel || "";
+  el("f_callTtsModel").value = s.callTtsModel || "edge";
+
+  el("f_wakeWordEnabled").checked = s.wakeWordEnabled !== false;
+  el("f_wakeAction").value = s.wakeAction || "chat";
+  el("f_voiceBargeIn").value = String(s.voiceBargeIn ?? 1);
+  el("f_ttsReuseSocket").checked = s.ttsReuseSocket !== false;
+  el("f_proactiveReminders").checked = s.proactiveReminders !== false;
+  el("f_speakerIdEnabled").checked = !!s.speakerIdEnabled;
+
+  el("f_kidLearningEnabled").checked = !!s.kidLearningEnabled;
+  el("f_kidQuizEvery").value = String(s.kidQuizEvery || 3);
+  el("f_kidAgeStage").value = s.kidAgeStage || "preschool";
+  el("f_kidCustomTopic").value = s.kidCustomTopic || "";
+  el("f_kidHelpEnabled").checked = s.kidHelpEnabled !== false;
+  renderSubjectChips();
+
+  el("f_keepAliveEnabled").checked = !!s.keepAliveEnabled;
+  el("f_bootStartEnabled").checked = !!s.bootStartEnabled;
+  el("f_timeAutoSync").checked = s.timeAutoSync !== false;
+  el("f_timeZoneMode").value = s.timeZoneMode || "auto";
+  el("f_timeSyncIntervalMin").value = String(s.timeSyncIntervalMin || 10);
+  el("f_updateSource").value = s.updateSource || "gitee";
+  el("f_mapMirrorUrl").value = s.mapMirrorUrl || "";
+  el("f_robotEnabled").checked = !!s.robotEnabled;
+  el("f_robotHost").value = s.robotHost || "";
+
+  renderCredTabs();
+  renderCredBody();
+  updateConditional();
+}
+
+function onModeToggle(which) {
+  if (which === "large" && el("f_largeTextMode").checked) {
+    el("f_sparkMode").checked = false;
+    el("f_autoSpeak").checked = true;
+  }
+  if (which === "spark" && el("f_sparkMode").checked) {
+    el("f_largeTextMode").checked = false;
+  }
+  markDirty();
+}
+
+function updateConditional() {
+  const pid = el("f_presetId").value;
+  el("row_thinking").classList.toggle("hidden", pid !== "deepseek");
+  el("row_reasoningEffort").classList.toggle("hidden", pid !== "deepseek" || !el("f_thinking").checked);
+  el("row_safety").classList.toggle("hidden", pid !== "deepseek");
+  const isClassic = el("f_callEngine").value === "classic";
+  el("doubaoCallPane").classList.toggle("hidden", isClassic);
+  el("classicCallPane").classList.toggle("hidden", !isClassic);
+  el("kidPane").classList.toggle("hidden", !el("f_kidLearningEnabled").checked);
+  el("f_asrAutoSendSeconds").disabled = !el("f_asrAutoSendEnabled").checked;
+}
+
+function updateModelSuggest() {
+  const pid = el("f_presetId").value;
+  const list = MODEL_MAP[pid] || [];
+  el("modelSuggest").innerHTML = list.map(m => `<option value="${m}">`).join("");
+  el("modelPickHint").textContent = list.length ? "建议模型：" + list.join(" / ") : "";
+}
+
+function onMainPresetChange() {
+  const s = state.settings;
+  const oldId = s.presetId;
+  s.savedProviders = s.savedProviders || {};
+  s.savedProviders[oldId] = { baseUrl: s.baseUrl, apiKey: s.apiKey, model: el("f_model").value.trim() };
+
+  const newId = el("f_presetId").value;
+  s.presetId = newId;
+  const p = state.presets.find(x => x.id === newId);
+  const restored = s.savedProviders[newId] || {};
+  s.baseUrl = restored.baseUrl || (p ? p.baseUrl : "");
+  s.apiKey = restored.apiKey || "";
+  s.model = restored.model || (p ? p.defaultModel : "");
+  el("f_model").value = s.model;
+  updateModelSuggest();
+  renderCredBody();
+  updateConditional();
+  markDirty();
+}
+
+function onMainModelEdit() {
+  const s = state.settings;
+  s.model = el("f_model").value;
+  s.savedProviders = s.savedProviders || {};
+  const cur = s.savedProviders[s.presetId] || { baseUrl: s.baseUrl, apiKey: s.apiKey, model: "" };
+  cur.model = s.model;
+  s.savedProviders[s.presetId] = cur;
+  markDirty();
+}
+
+function renderCredTabs() {
+  el("credTabs").innerHTML = CRED_TABS.map(t =>
+    `<button class="tab-btn ${state.activeCredTab === t.id ? "active" : ""}" onclick="state.activeCredTab='${t.id}';el('credTestMsg').textContent='';renderCredTabs();renderCredBody()">${t.label}</button>`
+  ).join("");
+}
+
+function getCred(id) {
+  const s = state.settings;
+  if (id === s.presetId) return { baseUrl: s.baseUrl || "", apiKey: s.apiKey || "", model: s.model || "" };
+  const p = state.presets.find(x => x.id === id);
+  const saved = (s.savedProviders || {})[id];
+  return { baseUrl: (saved && saved.baseUrl) ? saved.baseUrl : (p ? p.baseUrl : ""), apiKey: saved ? (saved.apiKey || "") : "", model: saved ? (saved.model || "") : "" };
+}
+
+function setCred(id, field, val) {
+  const s = state.settings;
+  s.savedProviders = s.savedProviders || {};
+  const cur = getCred(id);
+  cur[field] = val;
+  s.savedProviders[id] = cur;
+  if (id === s.presetId) {
+    if (field === "baseUrl") s.baseUrl = val;
+    if (field === "apiKey") s.apiKey = val;
+    if (field === "model") { s.model = val; el("f_model").value = val; }
+  }
+  markDirty();
+}
+
+function renderCredBody() {
+  const id = state.activeCredTab;
+  const meta = CRED_TABS.find(x => x.id === id);
+  const s = state.settings;
+  const typeAttr = state.showKey ? "text" : "password";
+  const eyeBtn = `<button class="btn btn-sm" type="button" onclick="state.showKey=!state.showKey;renderCredBody()">${state.showKey ? "隐藏" : "显示"}</button>`;
+  if (id === "silicon") {
+    el("credBody").innerHTML = `<div class="field"><label>${meta.keyLabel}</label><div class="input-row"><input id="c_asrKey" type="${typeAttr}" class="mono" value="${esc(s.asrKey || "")}" oninput="state.settings.asrKey=this.value;markDirty()">${eyeBtn}</div></div>`;
+  } else if (id === "amap") {
+    el("credBody").innerHTML = `<div class="field"><label>${meta.keyLabel}</label><div class="input-row"><input id="c_amapKey" type="${typeAttr}" class="mono" value="${esc(s.amapKey || "")}" oninput="state.settings.amapKey=this.value;markDirty()">${eyeBtn}</div></div>`;
+  } else {
+    const c = getCred(id);
+    let html = `<div class="field"><label>${meta.urlLabel}</label><input type="text" class="mono" placeholder="${meta.urlPh}" value="${esc(c.baseUrl)}" oninput="setCred('${id}','baseUrl',this.value)"></div>
+      <div class="field"><label>${meta.keyLabel}</label><div class="input-row"><input type="${typeAttr}" class="mono" value="${esc(c.apiKey)}" oninput="setCred('${id}','apiKey',this.value)">${eyeBtn}</div></div>`;
+    if (meta.hasDuplex) {
+      html += `<div class="field"><label>实时语音 Key (Seeduplex 全双工专用)</label><div class="input-row"><input type="${typeAttr}" class="mono" value="${esc(s.duplexApiKey || "")}" oninput="state.settings.duplexApiKey=this.value;markDirty()">${eyeBtn}</div></div>`;
+    }
+    el("credBody").innerHTML = html;
+  }
+}
+
+function renderAddresses() {
+  const list = state.settings.savedAddresses || [];
+  el("addrList").innerHTML = list.map((a, idx) => `
+    <div class="addr-row">
+      <input type="text" class="lbl" maxlength="6" placeholder="标签" value="${esc(a.label || "")}" oninput="state.settings.savedAddresses[${idx}].label=this.value;markDirty()">
+      <input type="text" class="val" placeholder="输入详细地址" value="${esc(a.address || "")}" oninput="state.settings.savedAddresses[${idx}].address=this.value;markDirty()">
+      <button class="btn btn-sm btn-danger" onclick="state.settings.savedAddresses.splice(${idx},1);renderAddresses();markDirty()">删除</button>
+    </div>`).join("");
+}
+
+function addAddress() {
+  state.settings.savedAddresses = state.settings.savedAddresses || [];
+  if (state.settings.savedAddresses.length >= 12) return;
+  state.settings.savedAddresses.push({ label: state.settings.savedAddresses.length === 0 ? "家" : "", address: "" });
+  renderAddresses();
+  markDirty();
+}
+
+function renderSubjectChips() {
+  const active = new Set(state.settings.kidSubjects || []);
+  el("kidSubjectsChips").innerHTML = SUBJECTS.map(sub =>
+    `<span class="chip ${active.has(sub) ? "active" : ""}" onclick="toggleSubject('${sub}')">${sub}</span>`
+  ).join("");
+}
+
+function toggleSubject(sub) {
+  const set = new Set(state.settings.kidSubjects || []);
+  if (set.has(sub)) { if (set.size > 1) set.delete(sub); } else set.add(sub);
+  state.settings.kidSubjects = Array.from(set);
+  renderSubjectChips();
+  markDirty();
+}
+
+function collectSettingsPayload() {
+  const s = Object.assign({}, state.settings);
+  s.largeTextMode = el("f_largeTextMode").checked;
+  s.largeTextFontScale = parseFloat(el("f_largeTextFontScale").value) || 1.0;
+  s.sparkMode = el("f_sparkMode").checked;
+  s.sparkFontScale = parseFloat(el("f_sparkFontScale").value) || 1.0;
+  s.sparkScreenOffSec = parseInt(el("f_sparkScreenOffSec").value, 10) || 0;
+  s.screenOrientation = el("f_screenOrientation").value;
+  s.themeMode = el("f_themeMode").value;
+  s.answerStyle = el("f_answerStyle").value;
+  s.autoSpeak = el("f_autoSpeak").checked;
+
+  s.presetId = el("f_presetId").value;
+  const activeCred = getCred(s.presetId);
+  s.baseUrl = activeCred.baseUrl;
+  s.apiKey = activeCred.apiKey;
+  s.model = el("f_model").value.trim();
+  s.thinking = el("f_thinking").checked;
+  s.reasoningEffort = el("f_reasoningEffort").value;
+  s.searchEnabled = el("f_searchEnabled").checked;
+  s.safetyCheckEnabled = el("f_safetyCheckEnabled").checked;
+
+  s.aecMode = el("f_aecMode").value;
+  s.voiceAsrModel = el("f_voiceAsrModel").value;
+  s.dialectMode = s.voiceAsrModel === "telespeech";
+  s.voiceLlmModel = el("f_voiceLlmModel").value;
+  s.voiceTtsModel = el("f_voiceTtsModel").value;
+  s.asrAutoSendEnabled = el("f_asrAutoSendEnabled").checked;
+  s.asrAutoSendSeconds = s.asrAutoSendEnabled ? (parseInt(el("f_asrAutoSendSeconds").value, 10) || 5) : -1;
+
+  s.callEngine = el("f_callEngine").value;
+  s.callSpeakerphone = el("f_callSpeakerphone").value === "true";
+  s.duplexVoice = el("f_duplexVoice").value;
+  s.duplexDialect = el("f_duplexDialect").value;
+  s.duplexMaxCallMin = parseInt(el("f_duplexMaxCallMin").value, 10) || 0;
+  s.duplexIdleHangupSec = parseInt(el("f_duplexIdleHangupSec").value, 10) || 0;
+  s.duplexMusic = el("f_duplexMusic").checked;
+  s.callAsrModel = el("f_callAsrModel").value;
+  s.callLlmModel = el("f_callLlmModel").value;
+  s.callTtsModel = el("f_callTtsModel").value;
+
+  s.wakeWordEnabled = el("f_wakeWordEnabled").checked;
+  s.wakeAction = el("f_wakeAction").value;
+  s.voiceBargeIn = parseInt(el("f_voiceBargeIn").value, 10);
+  s.ttsReuseSocket = el("f_ttsReuseSocket").checked;
+  s.proactiveReminders = el("f_proactiveReminders").checked;
+  s.speakerIdEnabled = el("f_speakerIdEnabled").checked;
+
+  s.kidLearningEnabled = el("f_kidLearningEnabled").checked;
+  s.kidQuizEvery = parseInt(el("f_kidQuizEvery").value, 10) || 3;
+  s.kidAgeStage = el("f_kidAgeStage").value;
+  s.kidCustomTopic = el("f_kidCustomTopic").value.trim();
+  s.kidHelpEnabled = el("f_kidHelpEnabled").checked;
+
+  s.keepAliveEnabled = el("f_keepAliveEnabled").checked;
+  s.bootStartEnabled = el("f_bootStartEnabled").checked;
+  s.timeAutoSync = el("f_timeAutoSync").checked;
+  s.timeZoneMode = el("f_timeZoneMode").value;
+  s.timeSyncIntervalMin = parseInt(el("f_timeSyncIntervalMin").value, 10) || 10;
+  s.updateSource = el("f_updateSource").value;
+  s.mapMirrorUrl = el("f_mapMirrorUrl").value.trim();
+  s.robotEnabled = el("f_robotEnabled").checked;
+  s.robotHost = el("f_robotHost").value.trim();
+  return s;
+}
+
+async function saveConfig() {
+  const payload = collectSettingsPayload();
+  el("saveBarMsg").textContent = "正在保存到设备…";
+  try {
+    const res = await apiFetch("/api/config", { method: "POST", body: JSON.stringify({ settings: payload }) });
+    const data = await res.json();
+    if (data.ok) {
+      state.settings = data.settings;
+      state.device = data.device;
+      renderAll();
+      setDirty(false, "✓ 已保存并即时生效");
+    } else {
+      alert("保存失败：" + (data.error || "未知错误"));
+    }
+  } catch (e) {
+    if (e.message !== "AUTH_REQUIRED") alert("保存失败：" + e.message);
+  }
+}
+
+async function testActiveCredential() {
+  const id = state.activeCredTab;
+  const msg = el("credTestMsg");
+  msg.className = "";
+  msg.textContent = "测试中…";
+  try {
+    let res;
+    if (id === "amap") {
+      res = await apiFetch("/api/test-amap", { method: "POST", body: JSON.stringify({ amapKey: state.settings.amapKey || "" }) });
+    } else if (id === "silicon") {
+      res = await apiFetch("/api/test-provider", {
+        method: "POST",
+        body: JSON.stringify({ presetId: "silicon", baseUrl: "https://api.siliconflow.cn/v1", apiKey: state.settings.asrKey || "", model: "Qwen/Qwen3-8B" })
+      });
+    } else {
+      const c = getCred(id);
+      const p = state.presets.find(x => x.id === id);
+      res = await apiFetch("/api/test-provider", {
+        method: "POST",
+        body: JSON.stringify({ presetId: id, baseUrl: c.baseUrl, apiKey: c.apiKey, model: c.model || (p ? p.defaultModel : "") })
+      });
+    }
+    const r = await res.json();
+    msg.className = r.ok ? "msg-ok" : "msg-err";
+    msg.textContent = r.message;
+  } catch (e) {
+    msg.className = "msg-err";
+    msg.textContent = "请求异常：" + e.message;
+  }
+}
+
+async function testRobot() {
+  const msg = el("robotTestMsg");
+  msg.className = "";
+  msg.textContent = "检测中…";
+  try {
+    const res = await apiFetch("/api/test-robot", { method: "POST", body: JSON.stringify({ robotHost: el("f_robotHost").value }) });
+    const r = await res.json();
+    msg.className = r.ok ? "msg-ok" : "msg-err";
+    msg.textContent = r.message;
+  } catch (e) {
+    msg.className = "msg-err";
+    msg.textContent = "检测异常：" + e.message;
+  }
+}
+
+async function resetAecHealth() {
+  const msg = el("aecResetMsg");
+  msg.textContent = "重置中…";
+  try {
+    const res = await apiFetch("/api/aec-reset", { method: "POST", body: "{}" });
+    const dev = await res.json();
+    state.device = dev;
+    el("aecDiagText").textContent = `${dev.aecSummary} | 硬件AEC声明=${dev.hwAecDeclared ? "是" : "否"}${dev.hwAecUnreliable ? "(已标记失效)" : ""} | SpeexDSP原生=${dev.speexNativeReady ? "就绪" : "回退"}`;
+    msg.className = "msg-ok";
+    msg.textContent = "已重置 ✓";
+  } catch (e) {
+    msg.className = "msg-err";
+    msg.textContent = e.message;
+  }
+}
+
+async function refreshLogs() {
+  try {
+    const res = await apiFetch("/api/logs");
+    const lines = await res.json();
+    el("logOutput").textContent = Array.isArray(lines) && lines.length ? lines.join("\n") : "（暂无日志）";
+  } catch (e) {
+    el("logOutput").textContent = "加载失败：" + e.message;
+  }
+}
+
+function exportJson() {
+  const payload = collectSettingsPayload();
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "lvyoubao_config.json";
+  a.click();
+}
+
+function importJson(evt) {
+  const file = evt.target.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    try {
+      const obj = JSON.parse(reader.result);
+      state.settings = Object.assign({}, state.settings, obj.settings || obj);
+      renderAll();
+      markDirty();
+    } catch (e) {
+      alert("配置文件解析失败：" + e.message);
+    }
+  };
+  reader.readAsText(file);
+}
+
+function esc(s) {
+  return String(s).replace(/&/g,"&amp;").replace(/"/g,"&quot;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+}
+
+window.addEventListener("keydown", e => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+    e.preventDefault();
+    if (!el("appView").classList.contains("hidden")) saveConfig();
+  }
+});
+
+loadConfig();
+</script>
+</body>
+</html>

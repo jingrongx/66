@@ -23,6 +23,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -132,6 +133,7 @@ internal class DuplexAudioEngine(
         val targetSpeaker: Boolean,
         val hasExternal: Boolean,
         val outputMode: DuplexOutputMode,
+        val aecPlan: AecManager.AecPlan,
     )
 
     private val voipLadder = listOf(
@@ -165,8 +167,12 @@ internal class DuplexAudioEngine(
     @Volatile private var desiredSpeakerphone = true
     @Volatile private var userOverrodeSpeakerphone = false
     @Volatile private var activeOutputMode: DuplexOutputMode? = null
+    @Volatile private var activeAecPlan: AecManager.AecPlan? = null
     @Volatile private var stopped = false
     private var speakerVolumeSynced = false
+
+    val isHardwareAecActive: Boolean
+        get() = activeAecPlan?.enableHardwareAec == true
 
     private var aec: AcousticEchoCanceler? = null
     private var ns: NoiseSuppressor? = null
@@ -175,6 +181,7 @@ internal class DuplexAudioEngine(
     private var captureJob: Job? = null
     private var playbackJob: Job? = null
     private var switchJob: Job? = null
+    private var policyJob: Job? = null
     @Volatile private var capturing = false
     @Volatile private var captureGen = 0
 
@@ -186,11 +193,32 @@ internal class DuplexAudioEngine(
     @Volatile private var playbackEpoch = 0L
     @Volatile private var lastWriteDoneMs = 0L
 
-    // 软件回声消除：卓易通容器下系统 AEC 不可用、播放走 USAGE_MEDIA 无硬件参考线，
-    // 只能自己把下行播报作为参考从上行里抵消，才能同时保住免提外放与语音打断。
+    // 软件回声消除：SpeexDSP（150ms MDF + 残余抑制，Kotlin NLMS 兜底）
+    // 只在当前 AEC 策略允许软件 AEC（如卓易通免提、无硬件 AEC 或硬件实测失效）时激活。
     private val softwareAec = SoftwareAec()
     @Volatile private var aecHasReference = false
     @Volatile private var aecLastRefMs = 0L
+
+    init {
+        policyJob = scope.launch(Dispatchers.Main) {
+            AecManager.policyRevision.drop(1).collect {
+                if (stopped) return@collect
+                val next = computeDesiredRoute()
+                val prevPlan = activeAecPlan
+                if (prevPlan != null &&
+                    (next.outputMode != activeOutputMode ||
+                        next.aecPlan.enableHardwareAec != prevPlan.enableHardwareAec ||
+                        next.aecPlan.enableSoftwareAec != prevPlan.enableSoftwareAec)
+                ) {
+                    logDuplex("AEC 策略变更，触发热切换：${next.aecPlan.reason}")
+                    switchJob?.cancel()
+                    switchJob = scope.launch(Dispatchers.Main) {
+                        hotSwitchOutputMode(forceRebind = true)
+                    }
+                }
+            }
+        }
+    }
 
     private fun logDuplex(msg: String) {
         Log.i(TAG, msg)
@@ -208,11 +236,27 @@ internal class DuplexAudioEngine(
             hasExternal = hasExternal,
             userOverrode = userOverrodeSpeakerphone,
         )
-        val mode = CallAudioRouter.resolveDuplexOutputMode(
+        val aecPlan = AecManager.resolvePlan(
+            mode = AecManager.configuredMode,
             isZhuoyi = isZhuoyi,
-            targetSpeaker = targetSpeaker,
+            isLandscapeRobot = DeviceProfile.isLandscapeRobot,
+            hasExternalOutput = hasExternal,
+            speakerphone = targetSpeaker,
+            hwDeclared = AecManager.isHardwareAecDeclared(),
+            hwUnreliable = AecManager.hwAecMarkedUnreliable,
+            isDuplex = true,
         )
-        return RoutePlan(targetSpeaker = targetSpeaker, hasExternal = hasExternal, outputMode = mode)
+        val mode = if (aecPlan.useCommunicationRoute) {
+            DuplexOutputMode.VOICE_COMMUNICATION
+        } else {
+            DuplexOutputMode.MEDIA_SPEAKER_BYPASS
+        }
+        return RoutePlan(
+            targetSpeaker = targetSpeaker,
+            hasExternal = hasExternal,
+            outputMode = mode,
+            aecPlan = aecPlan,
+        )
     }
 
     /** 启动音频前注入默认输出方向（true=免提外放，false=听筒） */
@@ -267,11 +311,12 @@ internal class DuplexAudioEngine(
         )
     }
 
-    private suspend fun hotSwitchOutputMode() {
+    private suspend fun hotSwitchOutputMode(forceRebind: Boolean = false) {
         switchMutex.withLock {
             if (stopped) return
             val plan = computeDesiredRoute()
-            if (plan.outputMode == activeOutputMode) return
+            val prevPlan = activeAecPlan
+            if (!forceRebind && plan.outputMode == activeOutputMode && plan.aecPlan == prevPlan) return
             val am = audioManager ?: return
 
             // 1. 停旧播放轨与旧录音，阻止旧 voip 通道继续占用宿主路由
@@ -338,6 +383,7 @@ internal class DuplexAudioEngine(
         if (prevAudioMode == null) prevAudioMode = am.mode
         if (prevSpeakerphoneOn == null) prevSpeakerphoneOn = CallAudioRouter.isSpeakerOutputActive(am)
         activeOutputMode = plan.outputMode
+        activeAecPlan = plan.aecPlan
 
         when (plan.outputMode) {
             DuplexOutputMode.MEDIA_SPEAKER_BYPASS -> {
@@ -415,32 +461,40 @@ internal class DuplexAudioEngine(
         }
     }
 
-    /** 将处理完（48k 或 16k）的 ShortArray 帧转为 16k 小端 PCM ByteArray */
-    private fun to16kPcmBytes(src: ShortArray, factor: Int): ByteArray {
+    /** 将处理完（48k 或 16k）的 ShortArray 帧转为 16k ShortArray */
+    private fun to16kShorts(src: ShortArray, factor: Int): ShortArray {
         val f = factor.coerceAtLeast(1)
+        if (f == 1) return src
         val outSamples = src.size / f
-        val out = ByteArray(outSamples * 2)
-        var o = 0
+        val out = ShortArray(outSamples)
         var i = 0
+        var o = 0
         while (i + f <= src.size) {
-            val v = if (f == 1) {
-                src[i].toInt()
-            } else {
-                var sum = 0
-                var k = 0
-                while (k < f) {
-                    sum += src[i + k].toInt()
-                    k++
-                }
-                (sum / f).coerceIn(-32768, 32767)
+            var sum = 0
+            var k = 0
+            while (k < f) {
+                sum += src[i + k].toInt()
+                k++
             }
-            out[o] = (v and 0xff).toByte()
-            out[o + 1] = ((v shr 8) and 0xff).toByte()
-            o += 2
+            out[o++] = (sum / f).coerceIn(-32768, 32767).toShort()
             i += f
         }
         return out
     }
+
+    private fun shortsToPcmBytes(src: ShortArray): ByteArray {
+        val out = ByteArray(src.size * 2)
+        for (i in src.indices) {
+            val v = src[i].toInt()
+            out[i * 2] = (v and 0xff).toByte()
+            out[i * 2 + 1] = ((v shr 8) and 0xff).toByte()
+        }
+        return out
+    }
+
+    /** 将处理完（48k 或 16k）的 ShortArray 帧转为 16k 小端 PCM ByteArray */
+    private fun to16kPcmBytes(src: ShortArray, factor: Int): ByteArray =
+        shortsToPcmBytes(to16kShorts(src, factor))
 
     private suspend fun startCaptureWithRetry(): Boolean {
         repeat(3) { attempt ->
@@ -487,9 +541,10 @@ internal class DuplexAudioEngine(
             return advanceCfg()
         }
         recorder = rec
-        // 显式打开系统 AEC 与 NS（切到 MIC 后必须自己开，压掉稳态噪声与扬声器回声）
+        val plan = activeAecPlan ?: computeDesiredRoute().also { activeAecPlan = it.aecPlan }.aecPlan
+        // 按 AEC 策略决定是否开启系统硬件 AEC（软件或关闭模式下不启用硬件 AEC，避免双处理失真）
         val aecAvail = AcousticEchoCanceler.isAvailable()
-        if (aecAvail) {
+        if (aecAvail && plan.enableHardwareAec) {
             aec = runCatching { AcousticEchoCanceler.create(rec.audioSessionId) }.getOrNull()
             runCatching { aec?.enabled = true }
         }
@@ -500,13 +555,13 @@ internal class DuplexAudioEngine(
         }
         denoiseSession?.close()
         denoiseSession = RnNoise.createSession()
-        // AEC 诊断：一次打全采集源 / 系统 mode / 实际外放路由 / AEC 创建与启用状态。
-        // 硬件 AEC（高通 Fluence）只有在 MODE_IN_COMMUNICATION + 播放走 USAGE_VOICE_COMMUNICATION 时才拿到远端参考。
+        // AEC 诊断：一次打全采集源 / 系统 mode / 实际外放路由 / 策略方案 / 硬件&软件 AEC 状态。
         val diagAm = audioManager
         logDuplex(
             "开始采集 ${cfg.label}（source=${cfg.source}, 采集session=${rec.audioSessionId}, " +
                 "sysMode=${diagAm?.mode}, speakerActive=${diagAm?.let { CallAudioRouter.isSpeakerOutputActive(it) }}, " +
-                "输出模式=$activeOutputMode, AEC avail=$aecAvail created=${aec != null} enabled=${aec?.enabled == true}, " +
+                "输出模式=$activeOutputMode, 策略=${plan.reason}, " +
+                "hwAEC avail=$aecAvail enabled=${aec?.enabled == true}, swAEC=${plan.enableSoftwareAec}, " +
                 "NS=${ns?.enabled == true}, RNNoise=${denoiseSession != null}）",
         )
         capturing = true
@@ -551,11 +606,25 @@ internal class DuplexAudioEngine(
                         hpPrevOut = y
                         frame[i] = y.toInt().coerceIn(-32768, 32767).toShort()
                     }
-                    // 2. RNNoise 48kHz 神经降噪：压制非稳态人声背景/电视杂音
-                    sessionDenoise?.processInPlace(frame, cfg.rate)
+                    // 2. 确定软件 AEC 是否在本帧生效，并保证“先线性 AEC、再非线性 RNNoise”的科学信号顺序
+                    val nowMs = System.currentTimeMillis()
+                    val useSwAec = (activeAecPlan?.enableSoftwareAec == true) &&
+                        aecHasReference && (nowMs - aecLastRefMs < 1_500L)
+                    val pcm16 = if (useSwAec) {
+                        val raw16 = to16kShorts(frame, cfg.rate / TARGET_RATE)
+                        val echoCleaned = softwareAec.processShorts(raw16, nowMs)
+                        sessionDenoise?.processInPlace(echoCleaned, TARGET_RATE)
+                        if (frames % 50 == 0) {
+                            logDuplex("软件AEC 工作中：${softwareAec.stats()}")
+                        }
+                        shortsToPcmBytes(echoCleaned)
+                    } else {
+                        // 硬件 AEC 或耳机/关闭态：直接 48k RNNoise 神经降噪 → 降采样 16k
+                        sessionDenoise?.processInPlace(frame, cfg.rate)
+                        to16kPcmBytes(frame, cfg.rate / TARGET_RATE)
+                    }
 
-                    // 3. 降采样至 16kHz 20ms PCM16LE 上行，并测峰值供削顶降级
-                    val pcm16 = to16kPcmBytes(frame, cfg.rate / TARGET_RATE)
+                    // 3. 测峰值供削顶降级，并上行发送
                     var peak = 0
                     var i = 0
                     while (i < pcm16.size) {
@@ -582,15 +651,7 @@ internal class DuplexAudioEngine(
                         }
                         secPeak = 0
                     }
-                    // 软件 AEC：有下行播报参考时，把回声从上行里抵消；参考过期（没在播）则直通。
-                    // 参考过期阈值 1.5s，覆盖播报结束后的尾音与缓冲残余。
-                    val nowMs = System.currentTimeMillis()
-                    val aecActive = aecHasReference && nowMs - aecLastRefMs < 1_500L
-                    val upstream = if (aecActive) softwareAec.process(pcm16, nowMs) else pcm16
-                    if (aecActive && frames % 50 == 0) {
-                        logDuplex("软件AEC 工作中：${softwareAec.stats()}")
-                    }
-                    onPcmFrame(upstream)
+                    onPcmFrame(pcm16)
                 }
             }
             Log.d(TAG, "采集循环结束 ${cfg.label}")
@@ -716,9 +777,9 @@ internal class DuplexAudioEngine(
         if (playbackJob?.isActive == true) return
         playbackJob = scope.launch(Dispatchers.IO) {
             while (isActive && !stopped) {
-                val (payload, target) = synchronized(playLock) {
-                    val active = activePlayback ?: return@synchronized null to null
-                    val pcm = pcmQueue.poll() ?: return@synchronized null to active
+                val (raw24, payload, target) = synchronized(playLock) {
+                    val active = activePlayback ?: return@synchronized Triple(null, null, null)
+                    val pcm = pcmQueue.poll() ?: return@synchronized Triple(null, null, active)
                     writingPlaybackChunk = true
                     val bytes = if (active.upsampleTo48k) {
                         val (up, nextCarry) = upsample24kTo48k(pcm, playCarrySample)
@@ -727,9 +788,9 @@ internal class DuplexAudioEngine(
                     } else {
                         pcm
                     }
-                    bytes to active
+                    Triple(pcm, bytes, active)
                 }
-                if (payload == null || target == null) {
+                if (raw24 == null || payload == null || target == null) {
                     delay(10)
                     continue
                 }
@@ -746,6 +807,14 @@ internal class DuplexAudioEngine(
                         target.writtenFrames += w / 2L
                     }
                     lastWriteDoneMs = System.currentTimeMillis()
+                    if (offset > 0 && activeAecPlan?.enableSoftwareAec == true) {
+                        val head = runCatching {
+                            target.track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                        }.getOrDefault(target.writtenFrames)
+                        val queuedTrackFrames = (target.writtenFrames - head).coerceIn(0L, target.sampleRate * 3L)
+                        val queued16k = ((queuedTrackFrames * 16_000L) / target.sampleRate).toInt()
+                        feedAecReference(raw24, queued16k, lastWriteDoneMs)
+                    }
                 } finally {
                     writingPlaybackChunk = false
                 }
@@ -756,14 +825,11 @@ internal class DuplexAudioEngine(
     /** 喂入一段 24k PCM16LE 音频（来自下行 delta 的 Base64 解码结果） */
     fun enqueuePlayback(pcm: ByteArray) {
         if (pcm.isEmpty() || stopped) return
-        // 下行 24k 播报作为 AEC 参考（降到 16k 与上行对齐）。必须在上采样/入队前喂，
-        // 因为 pcmQueue 里 MEDIA bypass 会被改成 48k；用原始 24k 源降采样最准确。
-        feedAecReference(pcm)
         synchronized(playLock) { pcmQueue.add(pcm) }
     }
 
-    /** 24k → 16k 线性插值降采样（3:2），喂给软件 AEC 作参考 */
-    private fun feedAecReference(pcm24: ByteArray) {
+    /** 24k → 16k 线性插值降采样（3:2），在真正写入 AudioTrack 后带队列深度喂给软件 AEC */
+    private fun feedAecReference(pcm24: ByteArray, queuedSamples16k: Int, nowMs: Long) {
         val inSamples = pcm24.size / 2
         if (inSamples == 0) return
         val outSamples = inSamples * 2 / 3
@@ -776,10 +842,10 @@ internal class DuplexAudioEngine(
             val srcPos = n * 3
             val i0 = srcPos / 2
             val frac = srcPos % 2
-            val s0 = if (i0 + 1 < pcm24.size) {
+            val s0 = if (i0 * 2 + 1 < pcm24.size) {
                 ((pcm24[i0 * 2 + 1].toInt() shl 8) or (pcm24[i0 * 2].toInt() and 0xFF)).toShort().toInt()
             } else 0
-            val s1 = if (i0 + 3 < pcm24.size) {
+            val s1 = if (i0 * 2 + 3 < pcm24.size) {
                 ((pcm24[i0 * 2 + 3].toInt() shl 8) or (pcm24[i0 * 2 + 2].toInt() and 0xFF)).toShort().toInt()
             } else s0
             val v = if (frac == 0) s0 else (s0 + s1) / 2
@@ -788,9 +854,9 @@ internal class DuplexAudioEngine(
             o += 2
             n++
         }
-        softwareAec.feedReference(out)
+        softwareAec.feedReference(out, queuedSamples16k, nowMs)
         aecHasReference = true
-        aecLastRefMs = System.currentTimeMillis()
+        aecLastRefMs = nowMs
     }
 
     /** 插话打断：立刻停掉当前播报，丢弃未播缓冲（对应 response.cancel 的本地侧） */
@@ -864,6 +930,8 @@ internal class DuplexAudioEngine(
 
     fun stop() {
         stopped = true
+        policyJob?.cancel()
+        policyJob = null
         switchJob?.cancel()
         switchJob = null
         captureGen++
@@ -879,7 +947,7 @@ internal class DuplexAudioEngine(
         synchronized(playLock) {
             pcmQueue.clear()
         }
-        softwareAec.reset()
+        softwareAec.close()
         aecHasReference = false
         aecLastRefMs = 0L
         releasePlaybackTrack()

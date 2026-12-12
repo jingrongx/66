@@ -67,6 +67,11 @@ object LogStore {
         return out
     }
 
+    /** 取出最近 [limit] 条内存日志（按时间正序），供本机/网页诊断查看 */
+    fun recentLines(limit: Int = 60): List<String> = synchronized(lines) {
+        if (lines.size <= limit) lines.toList() else lines.drop(lines.size - limit)
+    }
+
     fun clear() {
         synchronized(lines) { lines.clear() }
         runCatching { logFile?.delete() }

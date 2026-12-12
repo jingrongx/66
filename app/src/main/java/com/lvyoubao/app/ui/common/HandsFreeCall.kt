@@ -3,6 +3,7 @@ package com.lvyoubao.app.ui.common
 import android.content.Context
 import android.os.SystemClock
 import com.lvyoubao.app.data.LogStore
+import com.lvyoubao.app.data.duplex.AecManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -24,8 +25,10 @@ class HandsFreeCallSession(
     private val scope: CoroutineScope,
     private val asrKey: String,
     private val dialect: Boolean,
-    /** 允许播报期间采集打断候选段：0=纯半双工，>0=硬件AEC/耳机/听筒下支持开口打断+EchoGuard裁决 */
+    /** 允许播报期间采集打断候选段：0=纯半双工，>0=硬件AEC/软件AEC/耳机/听筒下支持开口打断+EchoGuard裁决 */
     private val bargeInSensitivity: Int = 0,
+    /** 是否启用端侧 SpeexDSP 软件 AEC（当硬件 AEC 不可用/失效或走媒体绕过通道时为 true） */
+    private val enableSoftwareAec: Boolean = false,
     /** 语义完整性裁决：true=完整 false=不完整 null=判不了（继续等静默预算） */
     private val judgeCompleteness: suspend (String) -> Boolean?,
     private val listener: Listener,
@@ -95,6 +98,7 @@ class HandsFreeCallSession(
                 denoise = true,
                 segmentFilter = AudioSegmentFilter.Config(),
                 enableSileroVadGate = true,
+                enableSoftwareAec = enableSoftwareAec,
             ),
             listener = object : ContinuousConversation.Listener {
                 override fun onSpeechStart() {
@@ -300,8 +304,12 @@ class HandsFreeCallSession(
         }
         if (echoHit) {
             LogStore.log("call", "免按：转写与播报内容重合，判回声丢弃「$text」")
+            if (duringTts) {
+                AecManager.recordHardwareEchoLeak(engine?.isHardwareAecEnabled == true)
+            }
             return null
         }
+        AecManager.recordCleanHumanSpeech()
         return text
     }
 

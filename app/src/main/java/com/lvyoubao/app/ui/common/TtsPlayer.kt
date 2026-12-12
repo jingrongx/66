@@ -13,6 +13,8 @@ import android.os.SystemClock
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import com.lvyoubao.app.data.CallAudioRouter
+import com.lvyoubao.app.data.duplex.AecManager
+import com.lvyoubao.app.data.duplex.DuplexAudioEngine
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.LinkedBlockingQueue
@@ -178,6 +180,10 @@ object TtsPlayer {
     private var prevCallAudioMode: Int? = null
     private var prevCallSpeakerphone: Boolean? = null
     private val callFocusSession = CallAudioRouter.AudioFocusSession()
+    @Volatile
+    private var callUseVoiceCommStream = false
+    @Volatile
+    private var callSpeakerVolumeSynced = false
 
     /** DeepSeek TTS 用的主对话 Key（复用 apiKey；与硅基流动 cloudKey 分开存） */
     @Volatile
@@ -195,18 +201,22 @@ object TtsPlayer {
     fun setCallMode(active: Boolean, context: Context? = null, defaultSpeakerphone: Boolean = true) {
         if (active) {
             callMode = true
+            callSpeakerVolumeSynced = false
             if (context != null) {
                 callContext = context.applicationContext
                 setCallSpeakerphone(context, defaultSpeakerphone)
             } else {
                 callSpeakerphone = defaultSpeakerphone
-                _useVoiceCallStream.value = !defaultSpeakerphone
+                callUseVoiceCommStream = !defaultSpeakerphone
+                _useVoiceCallStream.value = callUseVoiceCommStream
             }
             ttsLog("通话播报模式：开（默认${if (callSpeakerphone) "免提外放" else "听筒"}）")
         } else {
             if (!callMode && prevCallAudioMode == null && prevCallSpeakerphone == null) return
             callMode = false
             callSpeakerphone = true
+            callUseVoiceCommStream = false
+            callSpeakerVolumeSynced = false
             _useVoiceCallStream.value = false
             restoreCallAudioRoute()
             callContext = null
@@ -218,9 +228,19 @@ object TtsPlayer {
     fun setCallSpeakerphone(context: Context, speakerphone: Boolean) {
         callContext = context.applicationContext
         callSpeakerphone = speakerphone
-        _useVoiceCallStream.value = callMode && !speakerphone
-        if (!callMode) return
+        if (!callMode) {
+            callUseVoiceCommStream = false
+            _useVoiceCallStream.value = false
+            return
+        }
         applyCallSpeakerRouteInternal(context.applicationContext)
+    }
+
+    /** 当 AEC 策略发生变化（如检测到硬件 AEC 漏音自动切换软件 AEC）时刷新通话音频路由 */
+    fun refreshCallAudioRoute() {
+        if (!callMode) return
+        val ctx = callContext ?: return
+        applyCallSpeakerRouteInternal(ctx)
     }
 
     private fun ensureCallAudioRouteIfNeeded(context: Context? = null) {
@@ -232,7 +252,11 @@ object TtsPlayer {
     private fun applyCallSpeakerRouteInternal(ctx: Context) {
         val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
         callAudioManager = am
-        if (!callSpeakerphone) {
+        val plan = AecManager.currentPlan(ctx, speakerphone = callSpeakerphone, isDuplex = false)
+        val useVoiceComm = plan.useCommunicationRoute
+        callUseVoiceCommStream = useVoiceComm
+        _useVoiceCallStream.value = callMode && useVoiceComm
+        if (useVoiceComm) {
             if (prevCallAudioMode == null) prevCallAudioMode = am.mode
             if (prevCallSpeakerphone == null) {
                 prevCallSpeakerphone = CallAudioRouter.isSpeakerOutputActive(am)
@@ -244,18 +268,37 @@ object TtsPlayer {
             val hasExt = CallAudioRouter.hasExternalAudioOutput(am)
             val detail = CallAudioRouter.applyCommunicationRoute(
                 am = am,
-                enableSpeaker = false,
+                enableSpeaker = callSpeakerphone,
                 hasExternal = hasExt,
                 userOverrode = true,
             )
-            ttsLog("经典通话声道切换：听筒（mode=${am.mode}, $detail）")
+            if (callSpeakerphone && !hasExt && !callSpeakerVolumeSynced) {
+                callSpeakerVolumeSynced = true
+                syncCallSpeakerVolumeIfNeeded(am)
+            }
+            ttsLog("经典通话声道：${if (callSpeakerphone) "免提外放(通信AEC)" else "听筒"}（mode=${am.mode}, $detail, 策略=${plan.reason}）")
         } else {
-            restoreCallAudioRoute()
-            ttsLog("经典通话声道切换：免提外放（mode=${am.mode}）")
+            restoreCallAudioRoute(keepManager = false)
+            ttsLog("经典通话声道：媒体外放（mode=${am.mode}, 策略=${plan.reason}）")
         }
     }
 
-    private fun restoreCallAudioRoute() {
+    private fun syncCallSpeakerVolumeIfNeeded(am: AudioManager) {
+        val minVoice = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            runCatching { am.getStreamMinVolume(AudioManager.STREAM_VOICE_CALL) }.getOrDefault(1)
+        } else 1
+        val maxVoice = runCatching { am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL) }.getOrDefault(0)
+        val curVoice = runCatching { am.getStreamVolume(AudioManager.STREAM_VOICE_CALL) }.getOrDefault(0)
+        val maxMusic = runCatching { am.getStreamMaxVolume(AudioManager.STREAM_MUSIC) }.getOrDefault(0)
+        val curMusic = runCatching { am.getStreamVolume(AudioManager.STREAM_MUSIC) }.getOrDefault(0)
+        val target = DuplexAudioEngine.computeSyncedVoiceVolume(curVoice, minVoice, maxVoice, curMusic, maxMusic)
+        if (target != null) {
+            runCatching { am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, target, 0) }
+            ttsLog("经典通话外放音量同步：$curVoice → $target/$maxVoice")
+        }
+    }
+
+    private fun restoreCallAudioRoute(keepManager: Boolean = false) {
         callFocusSession.abandon()
         val am = callAudioManager ?: return
         CallAudioRouter.clearCommunicationRoute(am, restoreSpeaker = prevCallSpeakerphone)
@@ -264,11 +307,11 @@ object TtsPlayer {
             runCatching { am.mode = mode }
             prevCallAudioMode = null
         }
-        callAudioManager = null
+        if (!keepManager) callAudioManager = null
     }
 
     private fun activeAudioStreamType(): Int =
-        if (callMode && !callSpeakerphone) AudioManager.STREAM_VOICE_CALL else AudioManager.STREAM_MUSIC
+        if (callMode && callUseVoiceCommStream) AudioManager.STREAM_VOICE_CALL else AudioManager.STREAM_MUSIC
 
     private fun buildConfiguredAudioTrack(
         useVoiceCall: Boolean,
@@ -602,6 +645,7 @@ object TtsPlayer {
         runCatching { player?.release() }
         player = null
         runCatching { systemTts?.stop() }
+        AecManager.resetTtsReference()
         currentText = null
         clearEchoRisk()
         if (_state.value !is State.Idle) _state.value = State.Idle
@@ -1169,8 +1213,21 @@ object TtsPlayer {
                     activeTrack.write(up, off, up.size - off, AudioTrack.WRITE_BLOCKING)
                 }.getOrDefault(-1)
                 if (w <= 0) return -1
+                val writtenChunkOffset = off
                 off += w
                 count(w)
+                val head = runCatching {
+                    activeTrack.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                }.getOrDefault(writtenFrames)
+                val queuedFrames = (writtenFrames - head).coerceIn(0L, OUT_RATE * 4L)
+                AecManager.feedTtsAudioReference(
+                    pcmBytes = up,
+                    offset = writtenChunkOffset,
+                    len = w,
+                    sampleRate = OUT_RATE,
+                    channels = channels,
+                    queuedTrackFrames = queuedFrames,
+                )
             }
             return len
         }
@@ -1312,6 +1369,7 @@ object TtsPlayer {
             runCatching { t?.pause() }
             runCatching { t?.flush() }
             runCatching { t?.release() }
+            AecManager.resetTtsReference()
         }
 
         companion object {
@@ -1683,6 +1741,7 @@ object TtsPlayer {
             runCatching { track?.pause() }
             runCatching { track?.release() }
             runCatching { codec?.stop() }
+            AecManager.resetTtsReference()
         }
 
         /**
@@ -1760,7 +1819,30 @@ object TtsPlayer {
                                     sink.writePcm(out, info.size, sampleRate)
                                 } else {
                                     val t = track!!
+                                    val pos = out.position()
+                                    val lim = out.limit()
+                                    val raw = ByteArray(info.size)
+                                    runCatching {
+                                        out.get(raw, 0, info.size)
+                                        out.limit(lim)
+                                        out.position(pos)
+                                    }
                                     val written = t.write(out, info.size, AudioTrack.WRITE_BLOCKING)
+                                    if (written > 0) {
+                                        val head = runCatching {
+                                            t.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                                        }.getOrDefault(writtenFrames)
+                                        val nextWrittenFrames = writtenFrames + written / (2L * channels)
+                                        val queuedFrames = (nextWrittenFrames - head).coerceIn(0L, sampleRate * 4L)
+                                        AecManager.feedTtsAudioReference(
+                                            pcmBytes = raw,
+                                            offset = 0,
+                                            len = written,
+                                            sampleRate = sampleRate,
+                                            channels = channels,
+                                            queuedTrackFrames = queuedFrames,
+                                        )
+                                    }
                                     written
                                 }
                                 if (w > 0) {

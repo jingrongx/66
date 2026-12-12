@@ -12,6 +12,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -80,6 +81,7 @@ import com.lvyoubao.app.data.KidQuizCatalog
 import com.lvyoubao.app.data.LogStore
 import com.lvyoubao.app.data.RobotClient
 import com.lvyoubao.app.data.SavedAddress
+import com.lvyoubao.app.data.WebConfigManager
 import com.lvyoubao.app.ui.SettingsViewModel
 import com.lvyoubao.app.ui.sync.QrCodeImage
 import com.lvyoubao.app.ui.sync.QrScanScreen
@@ -114,7 +116,10 @@ fun SettingsScreen(
     val scope = rememberCoroutineScope()
 
     var showSyncQr by remember { mutableStateOf(false) }
+    var showWebCfgQr by remember { mutableStateOf(false) }
+    var webCfgCopied by remember { mutableStateOf(false) }
     var showScanner by remember { mutableStateOf(false) }
+    val webCfg by WebConfigManager.status.collectAsState()
     var showVoiceFix by remember { mutableStateOf(false) }
     var themeDialog by remember { mutableStateOf(false) }
     var styleDialog by remember { mutableStateOf(false) }
@@ -416,13 +421,13 @@ fun SettingsScreen(
                         )
                     }
 
-                    // ==================== 2. 扫码同步配置 ====================
+                    // ==================== 2. 跨设备配置（网页管理 / 扫码同步） ====================
                     SettingsSectionTitle(
-                        "扫码同步配置 (车机/手机互联)",
+                        "跨设备配置 (网页管理 / 扫码同步)",
                         SectionAccent.Amber,
                         badge = {
                             SettingsBadge(
-                                "全量同步",
+                                if (webCfg.running) "网页服务运行中" else "推荐电脑/手机端配",
                                 fg = if (dark) Color(0xFFFCD34D) else Color(0xFFB45309),
                                 bg = if (dark) Color(0xFF451A03) else Color(0xFFFEF3C7),
                                 border = if (dark) Color(0xFF92400E) else Color(0xFFFCD34D),
@@ -430,13 +435,75 @@ fun SettingsScreen(
                         },
                     )
                     SettingsCard {
+                        ToggleRowWide(
+                            title = "开启 HTTP 网页配置",
+                            subtitle = "设置选项太多？开启后可在同局域网的电脑或手机浏览器修改全部配置（切出设置页也保持运行）",
+                            checked = webCfg.running,
+                            onCheckedChange = { checked ->
+                                webCfgCopied = false
+                                WebConfigManager.setEnabled(app, checked)
+                            },
+                        )
+                        if (webCfg.running && webCfg.url != null) {
+                            Spacer(Modifier.height(6.dp))
+                            Column(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(p.inset)
+                                    .border(1.dp, p.insetBorder, RoundedCornerShape(12.dp))
+                                    .padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    "网页地址：${webCfg.url}",
+                                    color = p.accent,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                Text(
+                                    "访问口令：${webCfg.token}（直接扫码或带 ?t= 链接免输口令）",
+                                    color = p.textSecondary,
+                                    fontSize = 11.sp,
+                                )
+                                webCfg.lastSavedNote?.let { note ->
+                                    Text(note, color = p.accent, fontSize = 10.sp)
+                                }
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    SecondaryButton(
+                                        text = if (webCfgCopied) "已复制地址 ✓" else "复制地址",
+                                        onClick = {
+                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                                            cm?.setPrimaryClip(android.content.ClipData.newPlainText("web_config_url", webCfg.url))
+                                            webCfgCopied = true
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    PrimaryButton(
+                                        text = "网页二维码",
+                                        onClick = { showWebCfgQr = true },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                            }
+                        } else if (!webCfg.error.isNullOrBlank()) {
+                            Text(
+                                webCfg.error.orEmpty(),
+                                color = p.danger,
+                                fontSize = 11.sp,
+                                lineHeight = 16.sp,
+                            )
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        CardDivider()
+                        Spacer(Modifier.height(10.dp))
                         Text(
                             buildAnnotatedString {
-                                append("在手机上把设置配好，一键把")
+                                append("或使用应用互传：在手机上把设置配好，一键把")
                                 withStyle(SpanStyle(color = p.textSecondary, fontWeight = FontWeight.Medium)) {
                                     append("全部配置")
                                 }
-                                append("整体推送到车机/另一台设备，接收方无需逐项重填。车机点「生成同步二维码」，手机点「扫码推送」扫它即写入（需同一 Wi-Fi 或热点）。")
+                                append("整体推送到车机/另一台设备。车机点「生成同步二维码」，手机点「扫码推送」扫它即写入（需同一 Wi-Fi 或热点）。")
                             },
                             color = p.muted,
                             fontSize = 11.sp,
@@ -946,6 +1013,51 @@ fun SettingsScreen(
         }
 
         // ==================== 弹窗 ====================
+
+        if (showWebCfgQr && webCfg.running && webCfg.url != null) {
+            val cfg = LocalConfiguration.current
+            val compact = cfg.screenHeightDp < 360
+            val qrSize = if (compact) {
+                minOf(cfg.screenHeightDp.dp - 118.dp, cfg.screenWidthDp.dp - 40.dp).coerceAtLeast(88.dp)
+            } else {
+                minOf(240.dp, cfg.screenHeightDp.dp - 240.dp, cfg.screenWidthDp.dp - 64.dp).coerceAtLeast(160.dp)
+            }
+            Dialog(
+                onDismissRequest = { showWebCfgQr = false },
+                properties = DialogProperties(usePlatformDefaultWidth = false),
+            ) {
+                Box(
+                    modifier = Modifier.fillMaxSize().padding(10.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .widthIn(max = 420.dp)
+                            .heightIn(max = cfg.screenHeightDp.dp - 20.dp)
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(p.card)
+                            .padding(horizontal = 14.dp, vertical = if (compact) 8.dp else 16.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Text("扫码打开 HTTP 网页配置", color = p.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                        Spacer(Modifier.height(8.dp))
+                        webCfg.url?.let { url -> QrCodeImage(url, size = qrSize) }
+                        if (!compact) {
+                            Spacer(Modifier.height(8.dp))
+                            Text(webCfg.url.orEmpty(), color = p.accent, fontSize = 11.sp)
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                "用另一台手机系统相机扫码即可在浏览器打开修改，电脑浏览器可直接输入地址与口令 ${webCfg.token}。",
+                                color = p.dim,
+                                fontSize = 11.sp,
+                                lineHeight = 16.sp,
+                            )
+                        }
+                        TextButton(onClick = { showWebCfgQr = false }) { Text("关闭") }
+                    }
+                }
+            }
+        }
 
         if (showSyncQr) {
             // 车机 / 机器人这类小屏（308×240）用 AlertDialog 会把二维码切掉下半截。

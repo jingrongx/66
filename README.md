@@ -46,7 +46,8 @@
 | 🗺️ | **离线地图** | mapsforge 开源矢量图，分省下载、中文地名、足迹叠加，没网也认路；8 段并行下载+断点续传，数据有新版自动提醒 |
 | 🎙️ | **方言口音识别** | TeleSpeech-ASR 免费模型覆盖 23 种方言口音，纠错护栏自适应放宽，越用越准 |
 | ⏱️ | **语音松手缓冲与自动发送** | 松手后台静默延录 400ms 防吞尾字；识别完成后按所选延迟自动发送（关/3/5/7/9 秒，默认关）；ASR / LLM / TTS 三段模型在设置里各自独立选 |
-| 🔊 | **四引擎朗读·可选·秒播** | 微软 Edge 流式（首声≈1秒）/ 硅基流动 CosyVoice2 / DeepSeek TTS / 系统离线 TTS 四选一，设置里选谁就先用谁，失败按 Edge→CosyVoice→系统顺序兜底 |
+| 🔊 | **四引擎朗读·可选·秒播** | 微软 Edge 流式（首声≈1秒）/ 硅基流动 CosyVoice2 / DeepSeek TTS / 系统离线 TTS 四选一，设置里选谁就先用谁，失败按 Edge→CosyVoice→系统顺序兜底；经典免按通话外放现已统一走硬件 AEC 通信通路或 SpeexDSP 软件 AEC，抑制外放回声自激 |
+| 🌐 | **HTTP 网页配置控制台** | 设置页新增「开启 HTTP 网页配置」开关，开启后可在同局域网电脑/手机浏览器修改全部设置（零外部 CDN 依赖，带口令鉴权与扫码直达），支持服务商连通测试与实时 AEC 诊断 |
 | 📊 | **表格/图表卡** | 回答里的 Markdown 表格自动成表卡（全屏/横屏、存 CSV/图片）；流程图/思维导图（mermaid）自动成图卡，全屏双指缩放、存图片 |
 | 🧠 | **记忆画像与声纹认人** | 会话自动总结长期事实（住址、口味、习惯称呼），注入上下文越聊越懂你；**端侧离线声纹识别**（3D-Speaker CAM++，按需下载）可辨认爸爸/妈妈/孩子等家庭成员，区分各自称呼、偏好与记忆，对话说「记住我的声音，我是某某」当场建档 |
 | 📤 | **卡片分享** | 回答一键生成竖版卡片图（表格/图表原样收录），分享到微信或存相册；安卓直达微信选联系人，鸿蒙卓易通走系统分享面板 |
@@ -109,10 +110,14 @@ app/src/main/java/com/lvyoubao/app/
 │   ├── UpdateChecker.kt       # 应用内更新（Gitee 网页/API 双层 + GitHub 多代理探测，断点续传）
 │   ├── ConfigSync.kt          # 扫码同步配置：载荷编解码（局域网推送 + 配置直带两种二维码）
 │   ├── ConfigSyncServer.kt    # 扫码同步接收端：一次性本地 HTTP 服务（ServerSocket + 口令校验）
-│   ├── FullDiagnostics.kt     # 全链路综合诊断：网络/权限/语音唤醒冲突/API/ASR/地图/全双工/TTS 一键体检
+│   ├── WebConfigServer.kt     # 跨设备 HTTP 网页配置中心：Socket 服务 + 全量 JSON 补丁合并 + 鉴权与测试接口
+│   ├── FullDiagnostics.kt     # 全链路综合诊断：网络/权限/语音唤醒冲突/API/ASR/地图/全双工/TTS/AEC 一键体检
 │   ├── DeviceEnvTools.kt      # 设备兼容与调试：Google 语音唤醒占麦检查/禁麦引导 + 网络 ADB（Root 一键开关 / 无 Root 引导） + 公共 IP 获取
 │   ├── VoiceModelOptions.kt   # 语音三段（ASR/LLM/TTS）模型选项注册表 + 常用地址结构
-│   ├── duplex/                # 豆包 Seeduplex 端到端全双工：WebSocket Realtime 事件协议 + 统一 DuplexCallController
+│   ├── duplex/                # 豆包 Seeduplex 端到端全双工 + 统一 AEC 引擎：WebSocket Realtime 协议 + 硬件/软件回声消除
+│   │   ├── AecManager.kt          # 全应用 AEC 策略决策、硬件失效自检降级与共享 TTS 软件参考总线
+│   │   ├── SpeexAec.kt            # SpeexDSP 1.2.1 原生库（MDF 150ms 频域回声消除 + 残余抑制）JNI 桥接
+│   │   ├── SoftwareAec.kt         # SpeexDSP 优先 + 播放头延迟对齐 + 纯 Kotlin NLMS 兜底
 │   │   ├── DuplexProtocol.kt      # 事件模型：session.create / audio.append / ASR/text/audio delta
 │   │   ├── DuplexAudioEngine.kt   # AudioRecord 16k 采集 + AudioTrack 24k 边收边播 + 插话停播
 │   │   ├── DoubaoDuplexClient.kt  # OkHttp WebSocket 客户端：状态机 / 保活 / 优雅关闭
@@ -147,6 +152,8 @@ app/src/main/java/com/lvyoubao/app/
 - ⬜ 交通时刻表类硬信息的专项数据源接入
 
 ## 📜 更新日志
+
+**v0.9.120** · **SpeexDSP 原生回声消除、微软 TTS 通话通路对齐与跨设备 HTTP 网页配置控制台**——① **端侧软件 AEC 升级**：集成 SpeexDSP 1.2.1（C/NDK `libspeexdsp_jni.so`，150ms MDF 频域多延迟自适应滤波 + Preprocess 非线性残余回声抑制），修正参考帧时间正序并基于 `AudioTrack` 写入进度与 `playbackHeadPosition` 实时对齐延迟，调整信号处理顺序为「高通 → 线性/残余 AEC → RNNoise → VAD/KWS」；② **全链路 AEC 策略统一与实效自检**：修复经典串行免按通话免提外放时微软 TTS 走媒体流导致硬件 AEC 拿不到远端参考的问题；接入 `AecManager` 实时监听 `EchoGuard`/全双工回声漏音，硬件 AEC 连续 3 次失效自动降级为高音质外放 + SpeexDSP 并开放打断；设置页「实时通话」新增 **回声消除 (AEC)** 四档开关（智能混合 / 软件 SpeexDSP / 仅硬件 / 关闭）与自检重置入口；③ **HTTP 网页配置控制台**：设置页顶部跨设备区新增「开启 HTTP 网页配置」开关（服务跨页面持续运行，零外部 CDN 依赖响应式页面，带 8 位口令与扫码直达），支持在电脑或手机浏览器修改全量设置、测试服务商/高德/机器人连通性、查看实时日志与导入导出 JSON。
 
 **v0.9.119** · **经典串行通话降噪防误触、纠错提速与离线声纹「用户身份识别」**——① **两级 VAD 与端侧纯噪拦截**：修掉低底噪环境下 `vadSupport` 维持死循环和 `peakDropDb` 失效导致空录 9~30 秒背景音的问题；打包内置 0.61MB `silero_vad.onnx`（端侧切段复核，真机实测 `armeabi-v7a` 就绪 840ms），配合 `AudioSegmentFilter` 计算 90 分位电平、有效发音时长与均值信噪比，拦截拍桌冲击/远场低噪并裁剪首尾静音；升级碎片拦截匹配任意长度 `嗯嗯嗯`/`呃呃呃` 语气幻觉及清洗 `SenseVoice` 表情标签；② **通话纠错口径统一与链路提速**：同步 AI 纠错上限扩至 50 字（带 2.2s 超时兜底）并正确透传通话独立方言开关，纠错与断句裁判请求关闭搜索/标题工具并限 `max_tokens`，开口即预热 ASR/TTS 连接、本地确定性快指令免纠错秒回；③ **离线声纹用户身份识别**：接入 `sherpa-onnx` + 3D-Speaker CAM++ 中文声纹模型（按需下载至私有目录，绝不上传声纹），在通话和按住说话并发提取声纹，支持设置页按住录音建档及口头说「记住我的声音，我是某某 / 我是谁」，识别身份标签同步展示于三模式气泡并在提示词内隔离家庭成员偏好与记忆。
 

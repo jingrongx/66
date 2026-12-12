@@ -45,6 +45,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -719,22 +720,24 @@ fun SerialCallOverlay(
             hfNoticeMsg = null
         }
     }
-    val hasSystemAec = remember { android.media.audiofx.AcousticEchoCanceler.isAvailable() }
-    val audioManager = remember {
-        context.getSystemService(android.content.Context.AUDIO_SERVICE) as? android.media.AudioManager
+    val aecRevision by com.lvyoubao.app.data.duplex.AecManager.policyRevision.collectAsState()
+    val aecPlan = remember(speakerphone, aecRevision) {
+        com.lvyoubao.app.data.duplex.AecManager.currentPlan(
+            context = context,
+            speakerphone = speakerphone,
+            isDuplex = false,
+        )
     }
-    val hasExternalOutput = audioManager?.let {
-        com.lvyoubao.app.data.CallAudioRouter.hasExternalAudioOutput(it)
-    } ?: false
-    val canSafeBargeIn = !speakerphone || hasExternalOutput ||
-        (hasSystemAec && !com.lvyoubao.app.data.DeviceProfile.isLandscapeRobot)
-    val effectiveBargeIn = if (canSafeBargeIn) {
+    LaunchedEffect(aecPlan) {
+        TtsPlayer.refreshCallAudioRoute()
+    }
+    val effectiveBargeIn = if (aecPlan.allowSpeakerBargeIn) {
         (handsFree?.bargeInSensitivity ?: 0).coerceAtLeast(0)
     } else {
         0
     }
     // 免按引擎：整场挂在麦上（退出只认挂断），生命周期跟通话界面走
-    DisposableEffect(handsFree?.asrKey, handsFree?.dialect, effectiveBargeIn) {
+    DisposableEffect(handsFree?.asrKey, handsFree?.dialect, effectiveBargeIn, aecPlan.enableSoftwareAec) {
         hfBrokenMsg = null
         hfNoticeMsg = null
         speechPhase = CallSpeechPhase.LISTENING
@@ -745,6 +748,7 @@ fun SerialCallOverlay(
                 asrKey = handsFree.asrKey,
                 dialect = handsFree.dialect,
                 bargeInSensitivity = effectiveBargeIn,
+                enableSoftwareAec = aecPlan.enableSoftwareAec,
                 judgeCompleteness = { text -> handsFree.onJudge(text) },
                 onIdentifyAudio = handsFree.onIdentifyAudio,
                 listener = object : HandsFreeCallSession.Listener {

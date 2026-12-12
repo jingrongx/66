@@ -126,6 +126,7 @@ class DoubaoDuplexClient(private val context: Context) {
     @Volatile private var userSpeaking = false
 
     val isUserSpeaking: Boolean get() = userSpeaking
+    val isHardwareAecActive: Boolean get() = audio?.isHardwareAecActive == true
 
     /** 等待本地播报缓冲真正放完（最多 [timeoutMs]），用于边聊边学不抢播上一轮回答 */
     suspend fun awaitAudioPlaybackIdle(timeoutMs: Long = 12_000L): Boolean =

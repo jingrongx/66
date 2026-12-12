@@ -128,6 +128,10 @@ class MainActivity : ComponentActivity() {
             LaunchedEffect(appSettings.ttsReuseSocket) {
                 com.lvyoubao.app.ui.common.EdgeTts.reuseSocket = appSettings.ttsReuseSocket
             }
+            // 回声消除模式变更实时同步给全局策略中枢
+            LaunchedEffect(appSettings.aecMode) {
+                com.lvyoubao.app.data.duplex.AecManager.setMode(appSettings.aecMode)
+            }
             // 把语音识别 Key 同时作为云端朗读兜底的 Key（同一硅基流动账号）：
             // Edge 朗读中途失败时换云端接力，剩余段落不再陪葬
             LaunchedEffect(appSettings.asrKey) {

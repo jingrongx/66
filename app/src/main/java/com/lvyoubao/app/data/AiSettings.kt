@@ -82,6 +82,11 @@ data class AiSettings(
 
     // ===== 端侧声纹识别（用户身份识别） =====
     val speakerIdEnabled: Boolean = false,
+
+    // ===== 回声消除（AEC）模式 =====
+    // auto=智能混合（推荐：原生优先硬件通信AEC，失效或卓易通免提自动切SpeexDSP软件AEC）/
+    // hardware=仅硬件通信AEC / software=强制SpeexDSP软件AEC(保媒体高音质外放) / off=关闭AEC(半双工)
+    val aecMode: String = "auto",
 ) {
     /** 经典串行通话是否走免按模式（需硅基流动 ASR Key，且通话 ASR 模型未选纯系统离线识别） */
     fun isCallHandsFreeSupported(): Boolean =

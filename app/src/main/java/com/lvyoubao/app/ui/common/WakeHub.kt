@@ -201,6 +201,8 @@ object WakeHub {
                             frameActiveFloorDb = -42f,
                             minVadSpeechMs = 90,
                         ),
+                        enableSoftwareAec = com.lvyoubao.app.data.duplex.AecManager.configuredMode !=
+                            com.lvyoubao.app.data.duplex.AecManager.MODE_OFF,
                     ),
                     listener = object : ContinuousConversation.Listener {
                         override fun onSpeechStart() {

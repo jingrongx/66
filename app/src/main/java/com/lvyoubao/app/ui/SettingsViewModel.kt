@@ -70,8 +70,15 @@ class SettingsViewModel(app: TravelApp) : ViewModel() {
 
     init {
         viewModelScope.launch {
-            val saved = repo.settings.first()
-            _ui.update { it.copy(loading = false, draft = saved) }
+            repo.settings.collect { saved ->
+                _ui.update { state ->
+                    if (state.loading || !dirty) {
+                        state.copy(loading = false, draft = saved)
+                    } else {
+                        state
+                    }
+                }
+            }
         }
     }
 

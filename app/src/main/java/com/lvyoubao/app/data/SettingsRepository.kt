@@ -84,6 +84,7 @@ class SettingsRepository(private val context: Context) {
         val kidHelpEnabled = booleanPreferencesKey("kid_help_enabled")
         val updateSource = stringPreferencesKey("update_source")
         val speakerIdEnabled = booleanPreferencesKey("speaker_id_enabled")
+        val aecMode = stringPreferencesKey("aec_mode")
     }
 
     val settings: Flow<AiSettings> = context.dataStore.data.map { p ->
@@ -157,6 +158,7 @@ class SettingsRepository(private val context: Context) {
             kidHelpEnabled = p[Keys.kidHelpEnabled] ?: defaults.kidHelpEnabled,
             updateSource = p[Keys.updateSource] ?: defaults.updateSource,
             speakerIdEnabled = p[Keys.speakerIdEnabled] ?: defaults.speakerIdEnabled,
+            aecMode = p[Keys.aecMode] ?: defaults.aecMode,
         )
     }
 
@@ -226,9 +228,11 @@ class SettingsRepository(private val context: Context) {
             p[Keys.kidHelpEnabled] = settings.kidHelpEnabled
             p[Keys.updateSource] = settings.updateSource
             p[Keys.speakerIdEnabled] = settings.speakerIdEnabled
+            p[Keys.aecMode] = settings.aecMode
         }
-        // 时间配置即时生效：不要让校时/报时等下一轮读取设置
+        // 时间与回声策略即时生效：不要让校时/音频等下一轮读取设置
         TimeSync.applySettings(settings)
+        com.lvyoubao.app.data.duplex.AecManager.setMode(settings.aecMode)
     }
 
     // 会话相关偏好挂在同一个仓库门面下，避免多个 DataStore 实例

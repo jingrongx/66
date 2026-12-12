@@ -9,6 +9,7 @@ import android.os.SystemClock
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
 import com.lvyoubao.app.data.LogStore
+import com.lvyoubao.app.data.duplex.AecManager
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -128,6 +129,8 @@ class ContinuousConversation(
         val segmentFilter: AudioSegmentFilter.Config? = null,
         /** 是否使用端侧 0.61MB Silero VAD 模型辅助过滤非人声噪声 */
         val enableSileroVadGate: Boolean = true,
+        /** 是否使用端侧 SpeexDSP 软件回声消除（仅在硬件 AEC 不可用/失效或媒体绕过通道时开启） */
+        val enableSoftwareAec: Boolean = false,
     )
 
     companion object {
@@ -230,7 +233,14 @@ class ContinuousConversation(
      * 白扔 240ms 起振时间。播报中直接把 asr 源排第一位，一次就成。
      */
     private fun captureOrder(): List<CaptureCfg> =
-        if (!ttsActive) captureLadder else listOf(
+        if (!ttsActive) captureLadder
+        else if (config.enableSoftwareAec) listOf(
+            // 软件 AEC 模式下音频播放走 USAGE_MEDIA，采集避开 VOICE_COMMUNICATION 防部分设备强切窄带或锁听筒
+            CaptureCfg(48_000, MediaRecorder.AudioSource.MIC, "48k/mic（软件AEC）"),
+            CaptureCfg(48_000, MediaRecorder.AudioSource.VOICE_RECOGNITION, "48k/asr（软件AEC）"),
+            CaptureCfg(16_000, MediaRecorder.AudioSource.MIC, "16k/mic"),
+            CaptureCfg(48_000, MediaRecorder.AudioSource.VOICE_COMMUNICATION, "48k/voip"),
+        ) else listOf(
             // 播报中走通话模式（MODE_IN_COMMUNICATION），voip 源增益正常且自带系统回声消除：
             // 念题/回答的外放声不再混进识别（这台机 MIC 源播报中起不来、asr 源无 AEC，实测识别差）。
             // 全双工链路早已 voip 优先，同设备实测可用；启动失败会自动逐级降级，风险可控。
@@ -244,6 +254,7 @@ class ContinuousConversation(
     @Volatile private var activeRate = SAMPLE_RATE
     @Volatile private var cfgStartOffset = 0
     @Volatile private var needCfgFallback = false
+    @Volatile private var swAecRegistered = false
 
     private var record: AudioRecord? = null
     private var echoCanceler: AcousticEchoCanceler? = null
@@ -251,6 +262,10 @@ class ContinuousConversation(
     private var denoiseSession: RnNoise.Session? = null
     private var startThread: Thread? = null
     private var audioThread: Thread? = null
+
+    /** 当前是否真的开启了系统硬件 AcousticEchoCanceler（供上层实效自检用） */
+    val isHardwareAecEnabled: Boolean
+        get() = echoCanceler?.enabled == true
 
     // VAD 状态（仅音频线程访问）
     private var noiseFloorDb = -60f
@@ -344,6 +359,10 @@ class ContinuousConversation(
             cfgStartOffset = 0
             needCfgFallback = false
             starting = true
+            if (config.enableSoftwareAec && !swAecRegistered) {
+                swAecRegistered = true
+                AecManager.registerTtsAecConsumer()
+            }
             startThread = thread(name = "conv-start") {
                 try {
                     var lastReason = "麦克风启动失败"
@@ -468,14 +487,15 @@ class ContinuousConversation(
         // 现在真正打开并回读状态——这台 BSP 支不支持，日志里一眼能看到。
         val aec = if (AcousticEchoCanceler.isAvailable()) AcousticEchoCanceler.create(rec.audioSessionId) else null
         val ns = if (NoiseSuppressor.isAvailable()) NoiseSuppressor.create(rec.audioSessionId) else null
-        // 回声消除只在「允许打断」的会话里开：单麦设备的 AEC 没有干净的参考信号，
-        // 常把近讲人声也当回声压掉；待机唤醒用不到打断，宁可不冒这个险。
-        if (config.bargeInSensitivity > 0) runCatching { aec?.enabled = true }
+        // 回声消除只在「允许打断且未接管给软件 AEC」的会话里开：单麦设备的 AEC 没有干净的参考信号，
+        // 常把近讲人声也当回声压掉；软件 AEC 模式下由 SpeexDSP 负责消回声，不开系统硬件 AEC 避免冲突。
+        if (!config.enableSoftwareAec && config.bargeInSensitivity > 0) runCatching { aec?.enabled = true }
         runCatching { ns?.enabled = true }
         LogStore.log(
             "conv",
             "系统音效：降噪 ${if (ns?.enabled == true) "开" else "不可用"}，" +
-                "回声消除 ${if (aec?.enabled == true) "开" else "不可用"}",
+                "硬件AEC ${if (aec?.enabled == true) "开" else "关"}，" +
+                "软件AEC ${if (config.enableSoftwareAec) "开" else "关"}",
         )
         // 在锁内原子检查 stopRequested 并挂载句柄 + 置 running=true，消灭启动与 stop() 之间的孤儿竞态
         val aborted = synchronized(stateLock) {
@@ -553,6 +573,10 @@ class ContinuousConversation(
         runCatching { aec?.release() }
         runCatching { ns?.release() }
         runCatching { rec?.release() }
+        if (swAecRegistered) {
+            swAecRegistered = false
+            AecManager.unregisterTtsAecConsumer()
+        }
         LogStore.log("conv", "stop 已释放 AudioRecord（mic 让出）")
     }
 
@@ -640,8 +664,17 @@ class ContinuousConversation(
                         break
                     }
                 }
-                denoiseVad = denoiseSession?.processInPlace(raw, activeRate) ?: -1f
-                processFrame(if (factor == 1) raw else downsampleTo16k(raw, factor), FRAME_SAMPLES)
+                val nowElapsed = SystemClock.elapsedRealtime()
+                if (config.enableSoftwareAec && AecManager.hasActiveTtsReference(nowElapsed)) {
+                    val buf16 = if (factor == 1) raw.copyOf() else downsampleTo16k(raw, factor)
+                    highPass(buf16, FRAME_SAMPLES)
+                    val aecOut = AecManager.processTtsUpstream(buf16, nowElapsed)
+                    denoiseVad = denoiseSession?.processInPlace(aecOut, SAMPLE_RATE) ?: -1f
+                    processFrame(aecOut, FRAME_SAMPLES, skipHighPass = true)
+                } else {
+                    denoiseVad = denoiseSession?.processInPlace(raw, activeRate) ?: -1f
+                    processFrame(if (factor == 1) raw else downsampleTo16k(raw, factor), FRAME_SAMPLES, skipHighPass = false)
+                }
             }
         } finally {
             // 若采集循环因错误或换源自行退出而外部未先调用 stop()，确保自身把 AudioRecord 释掉
@@ -674,6 +707,9 @@ class ContinuousConversation(
                         if (err != null && !stopRequested) listener.onError(err)
                     }
                 }
+            } else if (swAecRegistered) {
+                swAecRegistered = false
+                AecManager.unregisterTtsAecConsumer()
             }
         }
     }
@@ -728,9 +764,9 @@ class ContinuousConversation(
         }
     }
 
-    private fun processFrame(buf: ShortArray, n: Int) {
+    private fun processFrame(buf: ShortArray, n: Int, skipHighPass: Boolean = false) {
         val now = SystemClock.elapsedRealtime()
-        highPass(buf, n)
+        if (!skipHighPass) highPass(buf, n)
         val frame = buf.copyOf(n)
         // 端侧唤醒词：待机时把这一帧喂给 KWS。播报中**只有念到「小源」的句子**（回声风险）停喂，
         // 其余句子照喂——半双工收音虽丢弃，但 KWS 一直活着，答非所问的回答播到一半，

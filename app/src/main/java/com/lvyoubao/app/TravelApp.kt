@@ -43,6 +43,7 @@ class TravelApp : Application() {
             kotlinx.coroutines.runBlocking {
                 val initSettings = settingsRepository.settings.first()
                 com.lvyoubao.app.data.TimeSync.applySettings(initSettings)
+                com.lvyoubao.app.data.duplex.AecManager.init(this@TravelApp, initSettings.aecMode)
                 if (initSettings.speakerIdEnabled) {
                     speakerRecognizer.warmUpAsync()
                 }

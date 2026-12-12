@@ -111,6 +111,9 @@ object FullDiagnostics {
         val ttsFirst = ttsReport.lineSequence().firstOrNull { it.isNotBlank() } ?: "△ 无结果"
         lines += "【朗读 TTS】$ttsFirst"
 
+        // 8. 回声消除（AEC）能力与实效状态
+        lines += "【回声消除】${com.lvyoubao.app.data.duplex.AecManager.diagnosticSummary(context)}"
+
         lines += ""
         lines += "===== 诊断结束 ====="
         lines.joinToString("\n")
