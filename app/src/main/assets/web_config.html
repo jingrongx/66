@@ -936,13 +936,24 @@ function apiHeaders() {
 
 async function apiFetch(url, opts = {}) {
   opts.headers = Object.assign(apiHeaders(), opts.headers || {});
-  const res = await fetch(url, opts);
-  if (res.status === 401) {
-    el("appView").classList.add("hidden");
-    el("authView").classList.remove("hidden");
-    throw new Error("AUTH_REQUIRED");
+  // 服务端单线程异常或线程池占满时可能不返回，超时兜底避免界面永远停在“加载中”
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 15000);
+  opts.signal = ctrl.signal;
+  try {
+    const res = await fetch(url, opts);
+    if (res.status === 401) {
+      el("appView").classList.add("hidden");
+      el("authView").classList.remove("hidden");
+      throw new Error("AUTH_REQUIRED");
+    }
+    return res;
+  } catch (e) {
+    if (e.name === "AbortError") throw new Error("请求超时，请重试");
+    throw e;
+  } finally {
+    clearTimeout(timer);
   }
-  return res;
 }
 
 async function submitAuth() {
@@ -976,6 +987,10 @@ async function loadConfig() {
     el("appView").classList.remove("hidden");
     renderAll();
     setDirty(false, "已与设备同步 ✓");
+    // 管理类数据进入页面即自动加载，不必等切换区块或点搜索（失败也不影响配置读写）
+    loadSessions();
+    loadMemories();
+    loadVoiceprints();
   } catch (e) {
     if (e.message !== "AUTH_REQUIRED") alert("读取配置失败：" + e.message);
   }
@@ -1442,8 +1457,10 @@ async function loadSessions() {
   try {
     const q = encodeURIComponent(el("sessionQuery").value.trim());
     const res = await apiFetch("/api/sessions?q=" + q);
+    if (!res.ok) { box.textContent = "加载失败：服务器返回 " + res.status; return; }
     const list = await res.json();
-    if (!Array.isArray(list) || !list.length) { box.textContent = "没有匹配的会话"; return; }
+    if (!Array.isArray(list)) { box.textContent = "加载失败：数据格式异常"; return; }
+    if (!list.length) { box.textContent = q ? "没有匹配的会话" : "本机还没有历史会话，聊过天后会自动出现在这里"; return; }
     box.innerHTML = `<label style="font-size:11px;color:var(--muted);display:block;margin-bottom:6px;">
       <input type="checkbox" id="sessionAll" onchange="toggleAllSessions(this.checked)"> 全选本页（${list.length} 个会话）</label>` +
       list.map(s => `
@@ -1558,8 +1575,10 @@ async function loadMemories() {
   try {
     const q = encodeURIComponent(el("memoryQuery").value.trim());
     const res = await apiFetch("/api/memories?q=" + q);
+    if (!res.ok) { box.textContent = "加载失败：服务器返回 " + res.status; return; }
     const list = await res.json();
-    if (!Array.isArray(list) || !list.length) { box.textContent = "没有匹配的记忆"; return; }
+    if (!Array.isArray(list)) { box.textContent = "加载失败：数据格式异常"; return; }
+    if (!list.length) { box.textContent = q ? "没有匹配的记忆" : "本机还没有记忆条目，聊天中让助手记住的事情会显示在这里"; return; }
     const kindName = { PROFILE: "长期画像", EVIDENCE: "收藏证据", PREFERENCE: "偏好" };
     box.innerHTML = `<label style="font-size:11px;color:var(--muted);display:block;margin-bottom:6px;">
       <input type="checkbox" id="memoryAll" onchange="toggleAllMemories(this.checked)"> 全选本页（${list.length} 条）</label>` +
@@ -1620,8 +1639,11 @@ async function loadVoiceprints() {
     const box = el("vpProfiles");
     if (!box) return;
     const list = d.profiles || [];
+    window._vpData = d;
     if (!list.length) { box.innerHTML = `<div class="diag-box">还没有录入任何成员声纹。可在上方浏览器录音录入，或在手机端对话里说「记住我的声音，我是爸爸」。</div>`; return; }
-    box.innerHTML = list.map(p => {
+    const memberNames = [...new Set(list.map(x => x.name).filter(Boolean))];
+    const nameOptions = `<datalist id="vpMemberNames">${memberNames.map(n => `<option value="${esc(n)}"></option>`).join("")}</datalist>`;
+    box.innerHTML = nameOptions + list.map(p => {
       const grid = `
         <div class="grid2" style="margin-top:8px;">
           <div class="field"><label>称呼</label><input id="vp_name_${p.id}" type="text" value="${esc(p.name)}" maxlength="12"></div>
@@ -1631,7 +1653,7 @@ async function loadVoiceprints() {
             ${["","男","女","其他"].map(g => `<option value="${g}" ${p.gender===g?"selected":""}>${g||"不填"}</option>`).join("")}
           </select></div>
         </div>`;
-      const relHtml = (p.relations || []).map((r,i) => `
+      const relHtml = vpRelList(p.id).map((r,i) => `
         <span class="rel-chip">${esc(r.relation)} → ${esc(r.name)}${r.note ? "（" + esc(r.note) + "）" : ""}
           <b style="cursor:pointer;color:var(--danger);" onclick="vpRemoveRel('${p.id}',${i})">×</b></span>`).join("");
       return `<div class="diag-box">
@@ -1641,12 +1663,13 @@ async function loadVoiceprints() {
         </div>
         ${grid}
         <div class="field"><label>特征偏好（可选）</label><input id="vp_note_${p.id}" type="text" value="${esc(p.personaNote)}" maxlength="80" placeholder="影响回答风格与称呼"></div>
-        <div style="margin:6px 0;font-size:11px;color:var(--muted);">与其他人的关系（未列的人助手一律当陌生人）：${relHtml || "（未登记）"}</div>
+        <div style="margin:6px 0;font-size:11px;color:var(--muted);">与其他人的关系（未列的人助手一律当陌生人）：<span id="vp_relchips_${p.id}">${relHtml || "（未登记）"}</span></div>
         <div class="input-row" style="margin-bottom:8px;">
-          <input id="vp_relname_${p.id}" type="text" placeholder="对方称呼，如 妈妈" style="flex:1;">
+          <input id="vp_relname_${p.id}" type="text" list="vpMemberNames" placeholder="对方称呼（可从已录入成员选）" style="flex:1;">
           <input id="vp_reltype_${p.id}" type="text" placeholder="关系，如 妻子" style="flex:1;">
           <button class="btn btn-sm" onclick="vpAddRel('${p.id}')">+ 加关系</button>
         </div>
+        <div style="font-size:10px;color:var(--muted);margin:-4px 0 8px;">上方可直接选择已录入成员，也可输入自定义称呼；点「+ 加关系」后需再点「保存档案」生效。</div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;">
           <button class="btn btn-sm btn-primary" onclick="vpSaveProfile('${p.id}')">保存档案</button>
           <button class="btn btn-sm" onclick="vpOpenMerge('${p.id}')">合并到…</button>
@@ -1670,16 +1693,28 @@ function vpRelList(id) {
   }
   return vpRelDrafts[id];
 }
+function vpRenderRelChips(id, draft) {
+  const host = el("vp_relchips_" + id);
+  if (!host) return;
+  const html = draft.map((r,i) => `
+    <span class="rel-chip">${esc(r.relation)} → ${esc(r.name)}${r.note ? "（" + esc(r.note) + "）" : ""}
+      <b style="cursor:pointer;color:var(--danger);" onclick="vpRemoveRel('${id}',${i})">×</b></span>`).join("");
+  host.innerHTML = html || "（未登记）";
+}
 function vpAddRel(id) {
   const name = el("vp_relname_" + id).value.trim();
   const relation = el("vp_reltype_" + id).value.trim();
   if (!name || !relation) { alert("请填写对方称呼和关系"); return; }
-  vpRelList(id).push({ name, relation, note: "" });
-  loadVoiceprints();
+  const draft = vpRelList(id);
+  draft.push({ name, relation, note: "" });
+  vpRenderRelChips(id, draft);
+  el("vp_relname_" + id).value = "";
+  el("vp_reltype_" + id).value = "";
 }
 function vpRemoveRel(id, idx) {
-  vpRelList(id).splice(idx, 1);
-  loadVoiceprints();
+  const draft = vpRelList(id);
+  draft.splice(idx, 1);
+  vpRenderRelChips(id, draft);
 }
 async function vpSaveProfile(id) {
   const patch = {

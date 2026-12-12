@@ -723,50 +723,64 @@ class WebConfigServer(
                     }
 
                     // ---------------- 历史对话管理 ----------------
+                    // 每个 provider 调用都包 runCatching：真机上任一环节抛异常也必须写回响应，
+                    // 否则会落到最外层 catch 被吞掉、不写任何字节，浏览器 fetch 将永远停在“加载中”。
                     method == "GET" && path == "/api/sessions" -> {
                         val q = parseQueryParam(query, "q").orEmpty()
-                        val list = listSessions(q)
-                        writeJson(s, "200 OK", WebConfigCodec.json.encodeToString(list))
+                        val result = runCatching { listSessions(q) }
+                        val json = result.fold(
+                            onSuccess = { WebConfigCodec.json.encodeToString(it) },
+                            onFailure = { """[]""" },
+                        )
+                        writeJson(s, "200 OK", json)
                     }
 
                     method == "GET" && path == "/api/session" -> {
                         val id = parseQueryParam(query, "id").orEmpty()
-                        val detail = getSession(id)
-                        if (detail == null) {
+                        val result = runCatching { getSession(id) }
+                        if (result.isFailure) {
+                            writeJson(s, "200 OK", """{"ok":false,"error":"读取会话失败"}""")
+                        } else if (result.getOrNull() == null) {
                             writeJson(s, "404 Not Found", """{"ok":false,"error":"会话不存在"}""")
                         } else {
-                            writeJson(s, "200 OK", WebConfigCodec.json.encodeToString(detail))
+                            writeJson(s, "200 OK", WebConfigCodec.json.encodeToString(result.getOrThrow()))
                         }
                     }
 
                     method == "POST" && path == "/api/sessions/delete" -> {
                         val ids = jsonStringList(body, "ids")
-                        val n = deleteSessions(ids)
+                        val n = runCatching { deleteSessions(ids) }.getOrDefault(0)
                         writeJson(s, "200 OK", """{"ok":true,"message":"已删除 $n 个会话"}""")
                     }
 
                     method == "POST" && path == "/api/session/messages/delete" -> {
                         val sid = jsonString(body, "sessionId")
                         val ts = jsonLongList(body, "timestamps")
-                        val n = deleteMessages(sid, ts)
+                        val n = runCatching { deleteMessages(sid, ts) }.getOrDefault(0)
                         writeJson(s, "200 OK", """{"ok":true,"message":"已删除 $n 条消息"}""")
                     }
 
                     method == "POST" && path == "/api/sessions/summarize" -> {
                         val ids = jsonStringList(body, "ids")
-                        val summary = summarizeSessions(ids)
+                        val summary = runCatching { summarizeSessions(ids) }
+                            .getOrElse { "总结失败：${it.message ?: "未知错误"}" }
                         writeJson(s, "200 OK", WebConfigCodec.json.encodeToString(WebApiResult(true, summary)))
                     }
 
                     // ---------------- 记忆管理 ----------------
                     method == "GET" && path == "/api/memories" -> {
                         val q = parseQueryParam(query, "q").orEmpty()
-                        writeJson(s, "200 OK", WebConfigCodec.json.encodeToString(listMemories(q)))
+                        val result = runCatching { listMemories(q) }
+                        val json = result.fold(
+                            onSuccess = { WebConfigCodec.json.encodeToString(it) },
+                            onFailure = { """[]""" },
+                        )
+                        writeJson(s, "200 OK", json)
                     }
 
                     method == "POST" && path == "/api/memories/delete" -> {
                         val ts = jsonLongList(body, "timestamps")
-                        val n = deleteMemories(ts)
+                        val n = runCatching { deleteMemories(ts) }.getOrDefault(0)
                         writeJson(s, "200 OK", """{"ok":true,"message":"已删除 $n 条记忆"}""")
                     }
 
@@ -774,48 +788,56 @@ class WebConfigServer(
                         val kind = jsonString(body, "kind").ifBlank { "收藏" }
                         val title = jsonString(body, "title")
                         val detail = jsonString(body, "detail")
-                        val ok = addMemory(kind, title, detail)
+                        val ok = runCatching { addMemory(kind, title, detail) }.getOrDefault(false)
                         writeJson(s, "200 OK", """{"ok":$ok,"message":"${if (ok) "已保存为记忆" else "保存失败"}"}""")
                     }
 
                     // ---------------- 声纹档案 ----------------
                     method == "GET" && path == "/api/voiceprints" -> {
-                        writeJson(s, "200 OK", WebConfigCodec.json.encodeToString(voiceprintStatus()))
+                        val json = runCatching { voiceprintStatus() }.fold(
+                            onSuccess = { WebConfigCodec.json.encodeToString(it) },
+                            onFailure = { WebConfigCodec.json.encodeToString(WebVoiceprintStatus()) },
+                        )
+                        writeJson(s, "200 OK", json)
                     }
 
                     method == "POST" && path == "/api/voiceprints/download" -> {
-                        writeJson(s, "200 OK", WebApiResult(true, voiceprintDownload()).let {
-                            WebConfigCodec.json.encodeToString(it)
-                        })
+                        val msg = runCatching { voiceprintDownload() }.getOrElse { "下载失败：${it.message ?: "未知错误"}" }
+                        writeJson(s, "200 OK", WebConfigCodec.json.encodeToString(WebApiResult(true, msg)))
                     }
 
                     method == "POST" && path == "/api/voiceprints/remove-model" -> {
-                        writeJson(s, "200 OK", WebConfigCodec.json.encodeToString(WebApiResult(true, voiceprintRemoveModel())))
+                        val msg = runCatching { voiceprintRemoveModel() }.getOrElse { "清除失败：${it.message ?: "未知错误"}" }
+                        writeJson(s, "200 OK", WebConfigCodec.json.encodeToString(WebApiResult(true, msg)))
                     }
 
                     method == "POST" && path == "/api/voiceprints/update" -> {
                         val id = jsonString(body, "id")
                         val patch = runCatching { WebConfigCodec.json.parseToJsonElement(body).jsonObject }.getOrNull()
                             ?: WebConfigCodec.json.parseToJsonElement("{}").jsonObject
-                        writeJson(s, "200 OK", WebConfigCodec.json.encodeToString(WebApiResult(true, voiceprintUpdateProfile(id, patch))))
+                        val msg = runCatching { voiceprintUpdateProfile(id, patch) }.getOrElse { "保存失败：${it.message ?: "未知错误"}" }
+                        writeJson(s, "200 OK", WebConfigCodec.json.encodeToString(WebApiResult(true, msg)))
                     }
 
                     method == "POST" && path == "/api/voiceprints/enroll" -> {
                         val name = jsonString(body, "name")
                         val wav = jsonString(body, "wavBase64")
                         val note = jsonString(body, "note")
-                        writeJson(s, "200 OK", WebConfigCodec.json.encodeToString(WebApiResult(true, voiceprintEnrollWav(name, wav, note))))
+                        val msg = runCatching { voiceprintEnrollWav(name, wav, note) }.getOrElse { "录入失败：${it.message ?: "未知错误"}" }
+                        writeJson(s, "200 OK", WebConfigCodec.json.encodeToString(WebApiResult(true, msg)))
                     }
 
                     method == "POST" && path == "/api/voiceprints/merge" -> {
                         val src = jsonString(body, "sourceId")
                         val dst = jsonString(body, "targetId")
-                        writeJson(s, "200 OK", WebConfigCodec.json.encodeToString(WebApiResult(true, voiceprintMerge(src, dst))))
+                        val msg = runCatching { voiceprintMerge(src, dst) }.getOrElse { "合并失败：${it.message ?: "未知错误"}" }
+                        writeJson(s, "200 OK", WebConfigCodec.json.encodeToString(WebApiResult(true, msg)))
                     }
 
                     method == "POST" && path == "/api/voiceprints/delete" -> {
                         val id = jsonString(body, "id")
-                        writeJson(s, "200 OK", WebConfigCodec.json.encodeToString(WebApiResult(true, voiceprintDelete(id))))
+                        val msg = runCatching { voiceprintDelete(id) }.getOrElse { "删除失败：${it.message ?: "未知错误"}" }
+                        writeJson(s, "200 OK", WebConfigCodec.json.encodeToString(WebApiResult(true, msg)))
                     }
 
                     else -> {

@@ -305,6 +305,51 @@ class WebConfigServerTest {
     }
 
     @Test
+    fun `管理接口在provider抛异常时仍返回响应不悬挂`() {
+        val srv = WebConfigServer(
+            preferredPort = 0,
+            htmlProvider = { "<html>web</html>" },
+            loadSnapshot = {
+                WebConfigSnapshot(
+                    ok = true,
+                    settings = WebConfigFields.fromSettings(AiSettings()),
+                    device = WebConfigDeviceInfo("M", "A", "127.0.0.1", false, false, false, false, false, "ok", 0),
+                    presets = emptyList(),
+                )
+            },
+            saveConfig = { patch, _ -> WebConfigCodec.applyPatch(AiSettings(), patch).let {
+                WebConfigSnapshot(true, WebConfigFields.fromSettings(it), WebConfigDeviceInfo("M", "A", "127.0.0.1", false, false, false, false, false, "ok", 0), emptyList())
+            } },
+            resetAecHealth = {
+                WebConfigDeviceInfo("M", "A", "127.0.0.1", false, false, false, false, false, "ok", 0)
+            },
+            ipResolver = { "127.0.0.1" },
+            listSessions = { throw IllegalStateException("模拟真机读取会话异常") },
+            listMemories = { throw IllegalStateException("模拟真机读取记忆异常") },
+            voiceprintStatus = { throw IllegalStateException("模拟真机读取声纹异常") },
+        )
+        val ep = srv.start()!!
+        try {
+            val base = "http://127.0.0.1:${ep.port}"
+            // provider 抛异常时也必须写回 200 + 空结构，浏览器不会停在“加载中”
+            client.newCall(Request.Builder().url("$base/api/sessions").header("X-Config-Token", ep.token).get().build()).execute().use {
+                assertEquals(200, it.code)
+                assertEquals("[]", it.body!!.string())
+            }
+            client.newCall(Request.Builder().url("$base/api/memories").header("X-Config-Token", ep.token).get().build()).execute().use {
+                assertEquals(200, it.code)
+                assertEquals("[]", it.body!!.string())
+            }
+            client.newCall(Request.Builder().url("$base/api/voiceprints").header("X-Config-Token", ep.token).get().build()).execute().use {
+                assertEquals(200, it.code)
+                assertTrue(it.body!!.string().contains("profiles"))
+            }
+        } finally {
+            srv.stop()
+        }
+    }
+
+    @Test
     fun `网页端切换服务商时同步savedProviders且不丢失各自密钥`() {
         val init = AiSettings(
             presetId = "deepseek",
