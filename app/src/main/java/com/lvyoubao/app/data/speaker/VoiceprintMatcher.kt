@@ -4,8 +4,26 @@ import kotlinx.serialization.Serializable
 import kotlin.math.sqrt
 
 /**
+ * 一个人与其他人的关系登记（可登记多人；没有登记的一律按陌生人对待）。
+ * @property name 对方的称呼或姓名（可以是未录声纹的人）
+ * @property relation 关系描述，如 爸爸/妈妈/儿子/女儿/妻子/丈夫/爷爷/奶奶/朋友/邻居
+ * @property note 可选补充（如「在读三年级」「住隔壁」）
+ */
+@Serializable
+data class PersonRelation(
+    val name: String = "",
+    val relation: String = "",
+    val note: String = "",
+)
+
+/**
  * 家庭成员声纹档案（本地持久化，绝不上传云端）。
- * @property embeddings L2 归一化后的历史声纹向量列表（最多保留 5 条，覆盖日常音量与音色波动）
+ * @property name 助手称呼（同时也是同名声样自动合并的键）
+ * @property realName 真实姓名（可选）
+ * @property birthDate 出生年月日（可选，YYYY-MM-DD 或任意可读文本）
+ * @property gender 性别（可选：男/女/其他）
+ * @property relations 与其他人的关系，可登记多人；未登记的按陌生人处理
+ * @property embeddings L2 归一化后的历史声纹向量列表（同名声样自动合并，覆盖音量与音色波动）
  */
 @Serializable
 data class VoiceprintProfile(
@@ -15,7 +33,15 @@ data class VoiceprintProfile(
     val embeddings: List<List<Float>> = emptyList(),
     val createdAt: Long = 0L,
     val updatedAt: Long = 0L,
-)
+    val realName: String = "",
+    val birthDate: String = "",
+    val gender: String = "",
+    val relations: List<PersonRelation> = emptyList(),
+) {
+    /** 档案身份摘要：真实姓名与称呼不同时才并列展示 */
+    fun identityLabel(): String =
+        if (realName.isNotBlank() && realName != name) "$name（$realName）" else name
+}
 
 /**
  * 端侧声纹识别匹配器（纯 Kotlin 线性代数运算，支持 100% JVM 单元测试验证）。
@@ -85,29 +111,31 @@ object VoiceprintMatcher {
     }
 
     /**
-     * 对某个成员的多条注册声纹求融合分：
-     * 取最高分 × 0.65 + Top2 均值 × 0.35（兼顾最贴近场景与日常稳定性）。
+     * 对某个成员的多条注册声纹求融合分。
+     *
+     * 同一个人允许多条声样（音量/情绪/设备差异），录取越多越稳。这里按 Top1/Top2/Top3
+     * 加权（0.5/0.3/0.2，缺省样本时权重归一化），既保留最贴近的一次，又让多条样本共同
+     * 抬升稳定性——解决「同名多声样却只按单条比、匹配度总是偏低」的问题。纯 JVM 可测。
      */
     fun scoreProfile(query: FloatArray, profile: VoiceprintProfile): Float {
         if (profile.embeddings.isEmpty()) return -1f
-        var top1 = -1f
-        var top2 = -1f
-        for (emb in profile.embeddings) {
-            val s = cosineSimilarity(query, emb)
-            if (s > top1) {
-                top2 = top1
-                top1 = s
-            } else if (s > top2) {
-                top2 = s
-            }
+        val sorted = profile.embeddings
+            .map { cosineSimilarity(query, it) }
+            .filter { it > -0.5f }
+            .sortedDescending()
+        if (sorted.isEmpty()) return -1f
+        val weights = floatArrayOf(0.5f, 0.3f, 0.2f)
+        val use = minOf(weights.size, sorted.size)
+        var score = 0f
+        var weightSum = 0f
+        for (i in 0 until use) {
+            score += sorted[i] * weights[i]
+            weightSum += weights[i]
         }
-        if (top1 < -0.5f) return -1f
-        return if (top2 > -0.5f) {
-            val top2Mean = (top1 + top2) * 0.5f
-            top1 * 0.65f + top2Mean * 0.35f
-        } else {
-            top1
-        }
+        val fused = score / weightSum
+        // 融合分绝不低于最贴近的那条单样本分：用户反馈「匹配度总是不高」时，
+        // 多录几条应只增不减，而不是被波动样本平均下去。
+        return maxOf(fused, sorted[0]).coerceIn(-1f, 1f)
     }
 
     /**

@@ -296,6 +296,25 @@ class SessionStore(private val context: Context, private val repo: SettingsRepos
         persist()
     }
 
+    /** 网页端按时间戳精确删除指定单条/多条消息（不限末尾，联动图片 GC） */
+    suspend fun replaceMessages(sessionId: String, messages: List<SessionMessage>) = mutex.withLock {
+        var deadImages = emptyList<String>()
+        var changed = false
+        _sessions.value = _sessions.value.map { s ->
+            if (s.id != sessionId) s else {
+                val oldTs = s.messages.map { it.ts }.toSet()
+                val keptTs = messages.map { it.ts }.toSet()
+                deadImages = s.messages.filter { it.ts !in keptTs }.flatMap { it.imagePaths }
+                changed = oldTs != keptTs || s.messages.size != messages.size
+                s.copy(messages = messages, updatedAt = System.currentTimeMillis())
+            }
+        }.sortedByDescending { it.updatedAt }
+        if (changed) {
+            persist()
+            deleteImageFiles(deadImages)
+        }
+    }
+
     fun get(id: String?): ChatSession? = _sessions.value.firstOrNull { it.id == id }
 
     /** 清理孤立图片：遍历 sent_images 目录，删除未被任何存活会话引用的文件 */

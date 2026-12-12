@@ -1266,8 +1266,14 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                     appendLine()
                     append(memoryBlock)
                 }
+                // 人物关系档案始终让 AI 知道（含「未登记的按陌生人」规则），不依赖声纹识别开关
+                val relationBlock = voiceprintStore.relationshipContextBlock()
+                if (relationBlock.isNotBlank()) {
+                    appendLine()
+                    append(relationBlock)
+                }
                 if (rawSettings.speakerIdEnabled) {
-                    val speakerBlock = voiceprintStore.promptContextBlock()
+                    val speakerBlock = voiceprintStore.speakerContextBlock()
                     if (speakerBlock.isNotBlank()) {
                         appendLine()
                         append(speakerBlock)

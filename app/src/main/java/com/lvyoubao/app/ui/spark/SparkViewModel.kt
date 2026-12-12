@@ -1040,8 +1040,13 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
                         facts.take(10).forEach { appendLine("- $it") }
                     }
                 }
+                val relationBlock = voiceprintStore.relationshipContextBlock()
+                if (relationBlock.isNotBlank()) {
+                    appendLine()
+                    append(relationBlock)
+                }
                 if (rawSettings.speakerIdEnabled) {
-                    val speakerBlock = voiceprintStore.promptContextBlock()
+                    val speakerBlock = voiceprintStore.speakerContextBlock()
                     if (speakerBlock.isNotBlank()) {
                         appendLine()
                         append(speakerBlock)

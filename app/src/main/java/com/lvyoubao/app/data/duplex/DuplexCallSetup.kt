@@ -61,9 +61,11 @@ object DuplexCallSetup {
             // 位置用缓存快照，别在通话起接时等定位（真要查天气/导航时工具里会 freshBlocking）
             LocationContext.current(ctx)?.let { appendLine("当前位置：${it.description}") }
         }
-        val facts = runCatching {
-            (ctx as? TravelApp)?.memoryStore?.profileFacts().orEmpty()
-        }.getOrDefault(emptyList())
+        val app = ctx as? TravelApp
+        val facts = runCatching { app?.memoryStore?.profileFacts().orEmpty() }.getOrDefault(emptyList())
+        // 人物关系档案（含「未登记的按陌生人」）与当前说话人身份一并进通话 instructions，
+        // 全双工 S2S 不走文本链路的 prompt，必须在这里补上，否则通话里认了人也不会用关系作答。
+        val relationBlock = runCatching { app?.voiceprintStore?.promptContextBlock().orEmpty() }.getOrDefault("")
 
         val instructions = buildString {
             appendLine(persona)
@@ -75,6 +77,10 @@ object DuplexCallSetup {
             if (facts.isNotEmpty()) {
                 appendLine("【关于用户】")
                 facts.take(10).forEach { appendLine("- $it") }
+            }
+            if (relationBlock.isNotBlank()) {
+                appendLine()
+                append(relationBlock)
             }
             appendLine(
                 "你可以调用工具查询实时天气、附近地点和步行/驾车路线。" +

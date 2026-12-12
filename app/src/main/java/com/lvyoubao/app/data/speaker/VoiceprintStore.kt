@@ -28,7 +28,8 @@ class VoiceprintStore(context: Context) {
 
     companion object {
         private const val FILE_NAME = "voiceprints.json"
-        const val MAX_SAMPLES_PER_SPEAKER = 5
+        /** 同名多声样自动合并：样本越多越稳，上限从 5 提到 8（匹配度偏低的用户可多录几条） */
+        const val MAX_SAMPLES_PER_SPEAKER = 8
         const val MAX_SPEAKERS = 12
         /** 多轮对话里若未新识别到其他人或说话太短，保留上次确认身份的时间窗口（10 分钟） */
         private const val ACTIVE_SPEAKER_HOLD_MS = 10 * 60_000L
@@ -67,6 +68,9 @@ class VoiceprintStore(context: Context) {
         name: String,
         rawEmbedding: FloatArray,
         personaNote: String? = null,
+        realName: String? = null,
+        birthDate: String? = null,
+        gender: String? = null,
     ): Result<VoiceprintProfile> = mutex.withLock {
         val cleanName = name.trim().take(12)
         if (cleanName.isBlank()) return Result.failure(IllegalArgumentException("成员称呼不能为空"))
@@ -76,12 +80,19 @@ class VoiceprintStore(context: Context) {
         val now = System.currentTimeMillis()
         val vec = norm.toList()
         val cur = _profiles.value.toMutableList()
-        val existingIdx = cur.indexOfFirst { it.name == cleanName }
+        // 同名（忽略首尾空格与大小写）合并到同一人；真实姓名相同也算同一人
+        val existingIdx = cur.indexOfFirst {
+            it.name.equals(cleanName, ignoreCase = true) ||
+                (!realName.isNullOrBlank() && it.realName.equals(realName.trim(), ignoreCase = true))
+        }
         val updated = if (existingIdx >= 0) {
             val old = cur[existingIdx]
             val mergedEmbs = (old.embeddings + listOf(vec)).takeLast(MAX_SAMPLES_PER_SPEAKER)
             old.copy(
                 personaNote = personaNote?.trim()?.take(80) ?: old.personaNote,
+                realName = realName?.trim()?.take(20)?.ifBlank { old.realName } ?: old.realName,
+                birthDate = birthDate?.trim()?.take(20)?.ifBlank { old.birthDate } ?: old.birthDate,
+                gender = gender?.trim()?.take(6)?.ifBlank { old.gender } ?: old.gender,
                 embeddings = mergedEmbs,
                 updatedAt = now,
             ).also { cur[existingIdx] = it }
@@ -93,6 +104,9 @@ class VoiceprintStore(context: Context) {
                 id = UUID.randomUUID().toString(),
                 name = cleanName,
                 personaNote = personaNote?.trim()?.take(80).orEmpty(),
+                realName = realName?.trim()?.take(20).orEmpty(),
+                birthDate = birthDate?.trim()?.take(20).orEmpty(),
+                gender = gender?.trim()?.take(6).orEmpty(),
                 embeddings = listOf(vec),
                 createdAt = now,
                 updatedAt = now,
@@ -110,17 +124,90 @@ class VoiceprintStore(context: Context) {
         Result.success(updated)
     }
 
-    suspend fun updatePersonaNote(id: String, note: String) = mutex.withLock {
+    /** 维护成员档案：称呼、姓名、生日、性别、偏好、与他人的关系（可多人） */
+    suspend fun updateProfile(
+        id: String,
+        name: String? = null,
+        realName: String? = null,
+        birthDate: String? = null,
+        gender: String? = null,
+        personaNote: String? = null,
+        relations: List<PersonRelation>? = null,
+    ) = mutex.withLock {
         val now = System.currentTimeMillis()
-        _profiles.value = _profiles.value.map {
-            if (it.id == id) it.copy(personaNote = note.trim().take(80), updatedAt = now) else it
+        var changedName: Pair<String, String>? = null
+        _profiles.value = _profiles.value.map { p ->
+            if (p.id != id) p else {
+                val newName = name?.trim()?.take(12)?.ifBlank { p.name } ?: p.name
+                if (newName != p.name) changedName = p.name to newName
+                p.copy(
+                    name = newName,
+                    realName = realName?.trim()?.take(20) ?: p.realName,
+                    birthDate = birthDate?.trim()?.take(20) ?: p.birthDate,
+                    gender = gender?.trim()?.take(6) ?: p.gender,
+                    personaNote = personaNote?.trim()?.take(80) ?: p.personaNote,
+                    relations = relations?.map {
+                        it.copy(
+                            name = it.name.trim().take(12),
+                            relation = it.relation.trim().take(12),
+                            note = it.note.trim().take(40),
+                        )
+                    }?.filter { it.name.isNotBlank() && it.relation.isNotBlank() } ?: p.relations,
+                    updatedAt = now,
+                )
+            }
         }
         persistLocked()
+        // 改名后关系表里指向旧称呼的引用同步更新，避免关系链断裂
+        changedName?.let { (old, new) ->
+            _profiles.value = _profiles.value.map { p ->
+                if (p.id == id) p else p.copy(
+                    relations = p.relations.map { r ->
+                        if (r.name.equals(old, ignoreCase = true)) r.copy(name = new) else r
+                    },
+                )
+            }
+            persistLocked()
+        }
         val curLive = _liveSpeaker.value
         val edited = _profiles.value.firstOrNull { it.id == id }
         if (curLive != null && edited != null && curLive.speakerName == edited.name) {
             _liveSpeaker.value = curLive.copy(personaNote = edited.personaNote)
         }
+    }
+
+    suspend fun updatePersonaNote(id: String, note: String) = updateProfile(id, personaNote = note)
+
+    /**
+     * 把 source 的声样合并进 target（同名/同人的多条声纹汇总到一个人）。
+     * target 的档案字段保留，source 的关系并进去（不覆盖已登记项），合并后删除 source。
+     */
+    suspend fun mergeProfiles(sourceId: String, targetId: String): Result<VoiceprintProfile> = mutex.withLock {
+        if (sourceId == targetId) return Result.failure(IllegalArgumentException("不能合并到同一个成员"))
+        val cur = _profiles.value
+        val source = cur.firstOrNull { it.id == sourceId }
+            ?: return Result.failure(IllegalArgumentException("来源成员不存在"))
+        val target = cur.firstOrNull { it.id == targetId }
+            ?: return Result.failure(IllegalArgumentException("目标成员不存在"))
+        val now = System.currentTimeMillis()
+        val mergedEmbeddings = (target.embeddings + source.embeddings).takeLast(MAX_SAMPLES_PER_SPEAKER)
+        val relationKeys = target.relations.map { it.name.lowercase() + it.relation }.toSet()
+        val mergedRelations = target.relations + source.relations.filter {
+            it.name.lowercase() + it.relation !in relationKeys
+        }.map { it.copy(name = if (it.name.equals(source.name, ignoreCase = true)) target.name else it.name) }
+        val merged = target.copy(
+            embeddings = mergedEmbeddings,
+            relations = mergedRelations,
+            personaNote = listOf(target.personaNote, source.personaNote).filter { it.isNotBlank() }
+                .distinct().joinToString("；").take(80),
+            realName = target.realName.ifBlank { source.realName },
+            birthDate = target.birthDate.ifBlank { source.birthDate },
+            gender = target.gender.ifBlank { source.gender },
+            updatedAt = now,
+        )
+        _profiles.value = cur.filter { it.id != sourceId }.map { if (it.id == targetId) merged else it }
+        persistLocked()
+        Result.success(merged)
     }
 
     suspend fun remove(id: String) = mutex.withLock {
@@ -187,23 +274,50 @@ class VoiceprintStore(context: Context) {
         return live.speakerName?.takeIf { it.isNotBlank() }
     }
 
-    /** 构造注入大模型的当前说话人上下文说明 */
-    fun promptContextBlock(): String {
-        val live = _liveSpeaker.value ?: return ""
-        val name = live.speakerName?.takeIf { it.isNotBlank() } ?: return ""
-        if (System.currentTimeMillis() - live.updatedAt > ACTIVE_SPEAKER_HOLD_MS) return ""
-        val pct = (live.score * 100).toInt().coerceIn(50, 99)
-        return buildString {
-            appendLine("【当前说话人身份】（端侧离线声纹识别，相似度 ${pct}%）")
-            if (live.personaNote.isNotBlank()) {
-                appendLine("说话人：$name（身份备注：${live.personaNote}）")
-            } else {
-                appendLine("说话人：$name")
-            }
-            append(
-                "交互指引：请自然贴合当前说话人的身份与称呼作答（如有身份备注请优先遵循语气和深浅）；" +
-                    "注意隔离不同家庭成员的个人属性，不要把别的成员的记忆混到 $name 头上。",
-            )
+    /** 人物档案关系图：只要建立过档案就注入，不依赖声纹识别开关 */
+    fun relationshipContextBlock(): String = PersonGraph.buildBlock(_profiles.value)
+
+    /**
+     * 当前说话人快照片段：只有声纹开关开启且识别到有效身份时才有内容。
+     * 与 [relationshipContextBlock] 分开，便于「关了识别但仍让 AI 知道人物关系」。
+     */
+    fun speakerContextBlock(): String {
+        val live = _liveSpeaker.value
+        val name = live?.speakerName?.takeIf { it.isNotBlank() }
+        val speakerBlock = if (name != null && System.currentTimeMillis() - live!!.updatedAt <= ACTIVE_SPEAKER_HOLD_MS) {
+            val pct = (live.score * 100).toInt().coerceIn(50, 99)
+            val profile = _profiles.value.firstOrNull { it.name == name }
+            buildString {
+                appendLine("【当前说话人身份】（端侧离线声纹识别，相似度 ${pct}%）")
+                append("说话人：$name")
+                if (profile != null && (profile.realName.isNotBlank() || profile.birthDate.isNotBlank() || profile.gender.isNotBlank())) {
+                    append("（")
+                    append(listOfNotNull(
+                        profile.realName.takeIf { it.isNotBlank() }?.let { "姓名 $it" },
+                        profile.birthDate.takeIf { it.isNotBlank() }?.let { "出生 $it" },
+                        profile.gender.takeIf { it.isNotBlank() }?.let { "性别 $it" },
+                    ).joinToString("、"))
+                    append("）")
+                }
+                appendLine()
+                if (live.personaNote.isNotBlank()) appendLine("身份备注：${live.personaNote}")
+                val rels = PersonGraph.relationsFor(name, _profiles.value)
+                if (rels.isNotEmpty()) {
+                    appendLine("此人的关系：" + rels.joinToString("；") { "${it.relation}=${it.target}" })
+                }
+                append(
+                    "交互指引：请自然贴合 $name 的身份与称呼作答；" +
+                        "注意隔离不同家庭成员的个人属性，不要把别的成员的记忆混到 $name 头上；" +
+                        "档案之外的人按陌生人处理，不要臆造关系。",
+                )
+            }.trim()
+        } else {
+            ""
         }
+        return speakerBlock
     }
+
+    /** 兼容旧调用：关系图 + 当前说话人一并给出 */
+    fun promptContextBlock(): String =
+        listOf(relationshipContextBlock(), speakerContextBlock()).filter { it.isNotBlank() }.joinToString("\n\n")
 }

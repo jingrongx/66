@@ -21,8 +21,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
@@ -79,8 +81,9 @@ internal fun VoicePrintSection(
     var showEnrollDialog by remember { mutableStateOf(false) }
     var presetNameForEnroll by remember { mutableStateOf("") }
     var presetNoteForEnroll by remember { mutableStateOf("") }
-    var noteEditTarget by remember { mutableStateOf<VoiceprintProfile?>(null) }
-    var noteDraft by remember { mutableStateOf("") }
+    var editTarget by remember { mutableStateOf<VoiceprintProfile?>(null) }
+    var mergeTarget by remember { mutableStateOf<VoiceprintProfile?>(null) }
+    var mergeSource by remember { mutableStateOf("") }
 
     SettingsSectionTitle(
         "用户身份识别（声纹）",
@@ -205,9 +208,10 @@ internal fun VoicePrintSection(
                                         presetNoteForEnroll = profile.personaNote
                                         showEnrollDialog = true
                                     },
-                                    onEditNote = {
-                                        noteEditTarget = profile
-                                        noteDraft = profile.personaNote
+                                    onEditProfile = { editTarget = profile },
+                                    onMerge = {
+                                        mergeTarget = profile
+                                        mergeSource = ""
                                     },
                                     onDelete = {
                                         scope.launch { store.remove(profile.id) }
@@ -263,35 +267,74 @@ internal fun VoicePrintSection(
         )
     }
 
-    noteEditTarget?.let { target ->
-        AlertDialog(
-            onDismissRequest = { noteEditTarget = null },
-            title = { Text("修改「${target.name}」的身份备注") },
-            text = {
-                Column {
-                    Text(
-                        "助手识别到「${target.name}」说话时，会自动结合这里的称呼与喜好作答。",
-                        fontSize = 12.sp,
-                    )
-                    Spacer(Modifier.height(10.dp))
-                    SettingsField(
-                        value = noteDraft,
-                        onValueChange = { noteDraft = it },
-                        placeholder = "例如：7岁一年级男孩，喜欢恐龙、回答要趣味简短",
+    editTarget?.let { target ->
+        ProfileEditDialog(
+            profile = target,
+            allProfiles = profiles,
+            onDismiss = { editTarget = null },
+            onSave = { name, realName, birthDate, gender, note, relations ->
+                editTarget = null
+                scope.launch {
+                    store.updateProfile(
+                        id = target.id,
+                        name = name,
+                        realName = realName,
+                        birthDate = birthDate,
+                        gender = gender,
+                        personaNote = note,
+                        relations = relations,
                     )
                 }
             },
+        )
+    }
+
+    mergeTarget?.let { target ->
+        val others = profiles.filter { it.id != target.id }
+        AlertDialog(
+            onDismissRequest = { mergeTarget = null },
+            title = { Text("合并到「${target.name}」") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    Text("选择另一份声纹档案，把它的所有声样和关系并入「${target.name}」。常用于同一人换了称呼重复建档。", fontSize = 12.sp)
+                    Spacer(Modifier.height(10.dp))
+                    if (others.isEmpty()) {
+                        Text("当前没有其他可合并的档案。", color = p.muted, fontSize = 11.sp)
+                    } else {
+                        others.forEach { other ->
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (mergeSource == other.id) p.accentSoft else p.inset)
+                                    .clickable { mergeSource = other.id }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    "${other.name}（${other.embeddings.size} 条声样）",
+                                    color = if (mergeSource == other.id) p.accent else p.muted,
+                                    fontSize = 11.sp,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                            Spacer(Modifier.height(4.dp))
+                        }
+                    }
+                }
+            },
             confirmButton = {
-                TextButton(onClick = {
-                    val editedId = target.id
-                    val draft = noteDraft
-                    noteEditTarget = null
-                    scope.launch { store.updatePersonaNote(editedId, draft) }
-                }) { Text("保存") }
+                TextButton(
+                    enabled = mergeSource.isNotBlank(),
+                    onClick = {
+                        val src = mergeSource
+                        val dst = target.id
+                        mergeTarget = null
+                        scope.launch { store.mergeProfiles(src, dst) }
+                    },
+                ) { Text("合并") }
             },
-            dismissButton = {
-                TextButton(onClick = { noteEditTarget = null }) { Text("取消") }
-            },
+            dismissButton = { TextButton(onClick = { mergeTarget = null }) { Text("取消") } },
         )
     }
 }
@@ -300,7 +343,8 @@ internal fun VoicePrintSection(
 private fun MemberVoiceprintRow(
     profile: VoiceprintProfile,
     onAddSample: () -> Unit,
-    onEditNote: () -> Unit,
+    onEditProfile: () -> Unit,
+    onMerge: () -> Unit,
     onDelete: () -> Unit,
 ) {
     val p = LocalSettingsPalette.current
@@ -330,9 +374,10 @@ private fun MemberVoiceprintRow(
             }
             Spacer(Modifier.width(8.dp))
             Column(Modifier.weight(1f)) {
-                Text(profile.name, color = p.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Text(profile.identityLabel(), color = p.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 Text(
-                    "声纹样本 ${profile.embeddings.size}/${VoiceprintStore.MAX_SAMPLES_PER_SPEAKER} 条",
+                    "声纹样本 ${profile.embeddings.size}/${VoiceprintStore.MAX_SAMPLES_PER_SPEAKER} 条" +
+                        if (profile.relations.isEmpty()) "" else " · 关系 ${profile.relations.size} 人",
                     color = p.dim,
                     fontSize = 10.sp,
                 )
@@ -344,15 +389,24 @@ private fun MemberVoiceprintRow(
                 modifier = Modifier
                     .clip(RoundedCornerShape(6.dp))
                     .clickable(onClick = onAddSample)
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
             )
             Text(
-                "备注",
+                "档案",
+                color = p.accent,
+                fontSize = 11.sp,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable(onClick = onEditProfile)
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
+            )
+            Text(
+                "合并",
                 color = p.muted,
                 fontSize = 11.sp,
                 modifier = Modifier
                     .clip(RoundedCornerShape(6.dp))
-                    .clickable(onClick = onEditNote)
+                    .clickable(onClick = onMerge)
                     .padding(horizontal = 6.dp, vertical = 4.dp),
             )
             Text(
@@ -365,6 +419,15 @@ private fun MemberVoiceprintRow(
                     .padding(horizontal = 6.dp, vertical = 4.dp),
             )
         }
+        val idParts = buildList {
+            profile.realName.takeIf { it.isNotBlank() && it != profile.name }?.let { add("姓名 $it") }
+            profile.birthDate.takeIf { it.isNotBlank() }?.let { add("生日 $it") }
+            profile.gender.takeIf { it.isNotBlank() }?.let { add("性别 $it") }
+        }
+        if (idParts.isNotEmpty()) {
+            Spacer(Modifier.height(4.dp))
+            Text(idParts.joinToString(" · "), color = p.muted, fontSize = 10.sp)
+        }
         if (profile.personaNote.isNotBlank()) {
             Spacer(Modifier.height(4.dp))
             Text(
@@ -374,7 +437,163 @@ private fun MemberVoiceprintRow(
                 lineHeight = 16.sp,
             )
         }
+        if (profile.relations.isNotEmpty()) {
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "关系：" + profile.relations.joinToString("；") { "${it.relation}=${it.name}" },
+                color = p.muted,
+                fontSize = 10.sp,
+                lineHeight = 15.sp,
+            )
+        }
     }
+}
+
+/** 成员完整档案编辑：称呼/姓名/生日/性别/偏好/与多人的关系（未填的一律陌生人） */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ProfileEditDialog(
+    profile: VoiceprintProfile,
+    allProfiles: List<VoiceprintProfile>,
+    onDismiss: () -> Unit,
+    onSave: (
+        name: String, realName: String, birthDate: String, gender: String,
+        personaNote: String, relations: List<com.lvyoubao.app.data.speaker.PersonRelation>,
+    ) -> Unit,
+) {
+    val p = LocalSettingsPalette.current
+    var name by remember { mutableStateOf(profile.name) }
+    var realName by remember { mutableStateOf(profile.realName) }
+    var birthDate by remember { mutableStateOf(profile.birthDate) }
+    var gender by remember { mutableStateOf(profile.gender) }
+    var note by remember { mutableStateOf(profile.personaNote) }
+    var rels by remember {
+        mutableStateOf(profile.relations.toMutableList())
+    }
+    var relName by remember { mutableStateOf("") }
+    var relType by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("维护「${profile.name}」的档案") },
+        text = {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
+                Text("档案信息会让助手在对话里使用正确称呼与身份；关系没填的人，助手一律当陌生人。", color = p.muted, fontSize = 11.sp)
+                Spacer(Modifier.height(8.dp))
+                CsFieldLabel("称呼（识别到此人时怎么叫他）")
+                SettingsField(value = name, onValueChange = { name = it }, placeholder = "爸爸 / 小明")
+                Spacer(Modifier.height(8.dp))
+                CsFieldLabel("姓名（可选）")
+                SettingsField(value = realName, onValueChange = { realName = it }, placeholder = "真实姓名")
+                Spacer(Modifier.height(8.dp))
+                CsFieldLabel("出生年月日（可选）")
+                SettingsField(value = birthDate, onValueChange = { birthDate = it }, placeholder = "如 2018-05-20")
+                Spacer(Modifier.height(8.dp))
+                CsFieldLabel("性别（可选）")
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf("", "男", "女", "其他").forEach { g ->
+                        Box(
+                            Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(if (gender == g) p.accentStrong else p.inset)
+                                .border(1.dp, if (gender == g) p.accent else p.insetBorder, RoundedCornerShape(999.dp))
+                                .clickable { gender = g }
+                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                        ) {
+                            Text(if (g.isEmpty()) "不填" else g, color = if (gender == g) p.accentOn else p.muted, fontSize = 11.sp)
+                        }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                CsFieldLabel("特征与偏好（可选，影响回答风格）")
+                SettingsField(value = note, onValueChange = { note = it }, placeholder = "7岁一年级，喜欢恐龙、回答简短活泼")
+                Spacer(Modifier.height(12.dp))
+
+                CsFieldLabel("与他人的关系（可加多人，未加的视为陌生人）")
+                if (rels.isEmpty()) {
+                    Text("尚未登记关系。", color = p.dim, fontSize = 11.sp)
+                } else {
+                    rels.forEachIndexed { idx, r ->
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                "${r.relation} → ${r.name}",
+                                color = p.textSecondary,
+                                fontSize = 11.sp,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                "删",
+                                color = p.danger,
+                                fontSize = 11.sp,
+                                modifier = Modifier
+                                    .clickable { rels = rels.toMutableList().also { it.removeAt(idx) } }
+                                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.weight(1f)) {
+                        SettingsField(value = relName, onValueChange = { relName = it }, placeholder = "对方称呼，如 妈妈/小明")
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    Box(Modifier.weight(1f)) {
+                        SettingsField(value = relType, onValueChange = { relType = it }, placeholder = "关系，如 妻子/儿子")
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        "+ 添加",
+                        color = p.accent,
+                        fontSize = 11.sp,
+                        modifier = Modifier
+                            .clickable {
+                                if (relName.isNotBlank() && relType.isNotBlank()) {
+                                    rels = rels.toMutableList().also {
+                                        it.add(com.lvyoubao.app.data.speaker.PersonRelation(relName.trim(), relType.trim()))
+                                    }
+                                    relName = ""
+                                    relType = ""
+                                }
+                            }
+                            .padding(horizontal = 4.dp, vertical = 2.dp),
+                    )
+                }
+                val suggestions = allProfiles.filter { it.id != profile.id && it.name !in rels.map { r -> r.name } }
+                if (suggestions.isNotEmpty()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text("已有成员快捷添加：", color = p.dim, fontSize = 10.sp)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        suggestions.forEach { other ->
+                            Box(
+                                Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(p.inset)
+                                    .border(1.dp, p.insetBorder, RoundedCornerShape(999.dp))
+                                    .clickable {
+                                        rels = rels.toMutableList().also {
+                                            it.add(com.lvyoubao.app.data.speaker.PersonRelation(other.name, "家人"))
+                                        }
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                            ) {
+                                Text("+ ${other.name}", color = p.muted, fontSize = 10.sp)
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                onSave(name.trim(), realName.trim(), birthDate.trim(), gender.trim(), note.trim(), rels)
+            }) { Text("保存") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+    )
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -430,7 +649,8 @@ private fun VoiceprintEnrollDialog(
             Text(if (initialName.isNotBlank()) "为「$initialName」补录声音样本" else "录入新成员声纹")
         },
         text = {
-            Column(Modifier.fillMaxWidth()) {
+            // 弹窗内部内容较长（称呼、预设、备注、提示、录音按钮、错误），小屏/大字体时必须能上下滚动
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
                 CsFieldLabel("怎么称呼这位成员")
                 Spacer(Modifier.height(4.dp))
                 SettingsField(

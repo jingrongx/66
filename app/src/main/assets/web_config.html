@@ -151,7 +151,11 @@
   }
   input.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
   .input-row { display: flex; gap: 8px; align-items: center; }
-  .input-row input { flex: 1; }
+  /* 只让文本类输入伸展；开关/复选框必须保持固定宽度，否则会把同行的下拉框挤到只剩一个字 */
+  .input-row input[type="text"], .input-row input[type="password"], .input-row input[type="number"] { flex: 1; min-width: 0; }
+  .input-row select { flex: 1; min-width: 0; }
+  .input-row .toggle { flex: 0 0 42px; }
+  .input-row .input-note { font-size: 12px; color: var(--muted); white-space: nowrap; }
   .switch-row {
     display: flex;
     align-items: center;
@@ -271,6 +275,30 @@
   .auth-card { width: 100%; max-width: 380px; }
   .msg-ok { color: var(--ok); font-size: 12px; margin-top: 6px; }
   .msg-err { color: var(--danger); font-size: 12px; margin-top: 6px; }
+  /* 管理类列表（会话/记忆/声纹档案）*/
+  .mgr-row {
+    display: flex; gap: 8px; align-items: flex-start; padding: 9px 8px;
+    border-bottom: 1px solid var(--border); font-size: 12px;
+  }
+  .mgr-row:last-child { border-bottom: none; }
+  .mgr-row:hover { background: var(--accent-soft); }
+  .mgr-row .grow { flex: 1; min-width: 0; }
+  .mgr-row .ttl { font-weight: 600; color: var(--text); word-break: break-all; }
+  .mgr-row .sub { color: var(--muted); font-size: 11px; margin-top: 2px; word-break: break-all; }
+  .mgr-row .pill {
+    font-size: 10px; padding: 2px 7px; border-radius: 99px;
+    background: var(--accent-soft); color: var(--accent); white-space: nowrap;
+  }
+  .mgr-chat { padding: 8px 10px; border-radius: 8px; margin-bottom: 8px; font-size: 12px; line-height: 1.6; }
+  .mgr-chat.user { background: var(--accent-soft); }
+  .mgr-chat.assistant { background: var(--inset); }
+  .mgr-chat .who { font-size: 10px; color: var(--muted); display: block; margin-bottom: 2px; }
+  .rel-chip {
+    display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; margin: 2px 4px 2px 0;
+    border-radius: 99px; background: var(--accent-soft); color: var(--accent); font-size: 11px;
+  }
+  .field-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+  @media (max-width: 780px) { .field-grid { grid-template-columns: 1fr 1fr; } }
   @media (max-width: 780px) {
     .app { flex-direction: column; }
     .sidebar {
@@ -317,6 +345,9 @@
       <button class="nav-btn" data-sec="wake" onclick="switchSection('wake')">唤醒与提醒偏好</button>
       <button class="nav-btn" data-sec="kid" onclick="switchSection('kid')">边聊边学</button>
       <button class="nav-btn" data-sec="sys" onclick="switchSection('sys')">后台·校时·机器人</button>
+      <button class="nav-btn" data-sec="history" onclick="switchSection('history')">历史对话管理</button>
+      <button class="nav-btn" data-sec="memory" onclick="switchSection('memory')">记忆管理</button>
+      <button class="nav-btn" data-sec="voiceprint" onclick="switchSection('voiceprint')">声纹档案</button>
       <button class="nav-btn" data-sec="diag" onclick="switchSection('diag')">诊断·日志·备份</button>
     </div>
   </aside>
@@ -516,6 +547,7 @@
           <label>松手后自动发送延时</label>
           <div class="input-row">
             <input type="checkbox" class="toggle" id="f_asrAutoSendEnabled" onchange="markDirty();updateConditional()">
+            <span class="input-note">开启后等待</span>
             <select id="f_asrAutoSendSeconds" onchange="markDirty()">
               <option value="3">3 秒</option>
               <option value="5">5 秒</option>
@@ -523,6 +555,7 @@
               <option value="9">9 秒</option>
             </select>
           </div>
+          <div class="hint">关闭则松手后进草稿需手动点发送；开启则倒计时结束自动发出。</div>
         </div>
       </div>
 
@@ -666,10 +699,74 @@
         <input type="checkbox" class="toggle" id="f_proactiveReminders" onchange="markDirty()">
       </div>
       <div class="switch-row">
-        <div><div class="title">用户身份识别（离线声纹）</div><div class="desc" id="voiceprintCountDesc">本机声纹识别开关（成员声音档案需在手机端按住录音录入）</div></div>
+        <div><div class="title">用户身份识别（离线声纹）</div><div class="desc" id="voiceprintCountDesc">本机声纹识别开关；下载状态、录入与成员档案请到左侧「声纹档案」</div></div>
         <input type="checkbox" class="toggle" id="f_speakerIdEnabled" onchange="markDirty()">
       </div>
     </section>
+
+    <!-- 5b. 声纹档案：下载状态 / 录入 / 已添加成员 / 档案与关系 -->
+    <section class="card cfg-block" data-sec="voiceprint" data-kw="声纹 下载 模型 录入 添加 成员 档案 姓名 生日 性别 关系 陌生人">
+      <div class="card-title">声纹档案与人物关系</div>
+      <div class="card-sub">声纹只存本机；同名声样自动合并到一人，关系未登记的一律按陌生人处理</div>
+
+      <div class="diag-box">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <span style="font-weight:700;">声纹引擎：<b id="vpEngineState" style="color:var(--muted)">读取中…</b></span>
+          <button class="btn btn-sm" onclick="voiceprintAction('download')">下载 / 检查模型</button>
+          <button class="btn btn-sm" onclick="voiceprintAction('remove-model')">清除模型</button>
+          <button class="btn btn-sm" onclick="loadVoiceprints()">刷新状态</button>
+        </div>
+        <div id="vpEngineDetail" style="font-size:12px;color:var(--muted);margin-top:6px;">点击刷新查看模型状态</div>
+      </div>
+
+      <div id="voiceprintMsg" class="msg-ok" style="margin-bottom:10px;"></div>
+
+      <div class="card-sub" style="margin:12px 0 6px;">录入新声纹（浏览器录音 2~5 秒后上传，同名自动合并）</div>
+      <div class="grid2">
+        <div class="field"><label>称呼（必填，如 爸爸 / 小明）</label><input id="vpName" type="text" maxlength="12" placeholder="爸爸"></div>
+        <div class="field"><label>备注（可选，影响回答风格）</label><input id="vpNote" type="text" maxlength="80" placeholder="7岁一年级，喜欢恐龙"></div>
+      </div>
+      <div id="vpRecStatus" style="font-size:12px;color:var(--muted);margin-bottom:8px;"></div>
+      <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px;">
+        <button class="btn btn-sm btn-primary" id="vpRecBtn" onclick="toggleVoiceprintRecord()">● 开始录音</button>
+        <button class="btn btn-sm" onclick="loadVoiceprints()">刷新列表</button>
+      </div>
+
+      <div id="vpProfiles" style="display:flex;flex-direction:column;gap:10px;"></div>
+    </section>
+
+    <!-- 9. 历史对话管理 -->
+    <section class="card cfg-block" data-sec="history" data-kw="历史对话 会话 记录 搜索 删除 总结 摘要">
+      <div class="card-title">历史对话管理</div>
+      <div class="card-sub">跨设备查看手机上的全部会话，支持搜索、逐条/批量删除与 AI 总结</div>
+      <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:12px;">
+        <input id="sessionQuery" class="search-box" style="flex:1;min-width:180px;" placeholder="搜索标题或对话内容…" onkeydown="if(event.key==='Enter')loadSessions()">
+        <button class="btn btn-sm" onclick="loadSessions()">搜索</button>
+        <button class="btn btn-sm" onclick="summarizeSelectedSessions()">AI 总结所选</button>
+        <button class="btn btn-sm btn-danger" onclick="deleteSelectedSessions()">删除所选会话</button>
+      </div>
+      <div id="sessionList" class="diag-box" style="max-height:420px;overflow:auto;">点击「刷新/搜索」加载会话列表…</div>
+      <div id="sessionDetail" class="diag-box hidden" style="max-height:520px;overflow:auto;"></div>
+      <div id="sessionSummary" class="diag-box hidden"></div>
+    </section>
+
+    <!-- 10. 记忆管理 -->
+    <section class="card cfg-block" data-sec="memory" data-kw="记忆 长期记忆 画像 收藏 事实 删除">
+      <div class="card-title">记忆管理</div>
+      <div class="card-sub">查看助手记住的长期事实与收藏证据，按条删除；也可以手动添加一条记忆</div>
+      <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px;">
+        <input id="memoryQuery" class="search-box" style="flex:1;min-width:160px;" placeholder="搜索记忆内容…" onkeydown="if(event.key==='Enter')loadMemories()">
+        <button class="btn btn-sm" onclick="loadMemories()">搜索</button>
+        <button class="btn btn-sm btn-danger" onclick="deleteSelectedMemories()">删除所选</button>
+      </div>
+      <div id="memoryList" class="diag-box" style="max-height:420px;overflow:auto;">点击「搜索」加载记忆…</div>
+      <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:12px;align-items:flex-end;">
+        <div style="flex:1;min-width:160px;"><label style="font-size:11px;color:var(--muted);">标题</label><input id="memNewTitle" type="text" placeholder="如：家中宠物狗叫旺财" style="width:100%;"></div>
+        <div style="flex:2;min-width:200px;"><label style="font-size:11px;color:var(--muted);">内容</label><input id="memNewDetail" type="text" placeholder="补充细节（可选）" style="width:100%;"></div>
+        <button class="btn btn-sm" onclick="addNewMemory()">+ 添加记忆</button>
+      </div>
+    </section>
+
 
     <!-- 6. 边聊边学 -->
     <section class="card cfg-block" data-sec="kid" data-kw="边聊边学 出题 难度 学科 主题 求助">
@@ -897,6 +994,10 @@ function switchSection(sec) {
   state.sec = sec;
   document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.sec === sec));
   filterBlocks();
+  // 管理类区块进入时按需加载数据（不阻塞配置读写）
+  if (sec === "history") loadSessions();
+  if (sec === "memory") loadMemories();
+  if (sec === "voiceprint") loadVoiceprints();
 }
 
 function filterBlocks() {
@@ -913,7 +1014,7 @@ function renderAll() {
   const d = state.device;
   el("deviceMeta").textContent = `${d.deviceModel} · ${d.androidRelease} · IP ${d.lanIp || "-"}${d.isZhuoyi ? " · 卓易通容器" : ""}`;
   el("aecDiagText").textContent = `${d.aecSummary} | 硬件AEC声明=${d.hwAecDeclared ? "是" : "否"}${d.hwAecUnreliable ? "(已标记失效)" : ""} | SpeexDSP原生=${d.speexNativeReady ? "就绪" : "回退"}`;
-  el("voiceprintCountDesc").textContent = `本机已录入 ${d.voiceprintCount} 位成员声纹（录入声样需在手机设置中长按完成）`;
+  el("voiceprintCountDesc").textContent = `本机已录入 ${d.voiceprintCount} 位成员声纹；下载状态/录入/档案/关系请到左侧「声纹档案」`;
 
   el("f_largeTextMode").checked = !!s.largeTextMode;
   el("f_largeTextFontScale").value = s.largeTextFontScale || 1;
@@ -1007,7 +1108,7 @@ function updateConditional() {
   el("doubaoCallPane").classList.toggle("hidden", isClassic);
   el("classicCallPane").classList.toggle("hidden", !isClassic);
   el("kidPane").classList.toggle("hidden", !el("f_kidLearningEnabled").checked);
-  el("f_asrAutoSendSeconds").disabled = !el("f_asrAutoSendEnabled").checked;
+  // 秒数下拉始终可见可点：即使开关没开，也能看清当前设定的延时档位
 }
 
 function updateModelSuggest() {
@@ -1322,6 +1423,405 @@ window.addEventListener("keydown", e => {
     if (!el("appView").classList.contains("hidden")) saveConfig();
   }
 });
+
+// ==================== 历史对话管理 ====================
+const selectedSessions = new Set();
+const selectedMessages = new Map(); // sessionId -> Set<ts>
+const selectedMemories = new Set();
+
+function fmtTime(ms) {
+  if (!ms) return "-";
+  const d = new Date(ms);
+  const p = n => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+async function loadSessions() {
+  const box = el("sessionList");
+  box.textContent = "加载中…";
+  try {
+    const q = encodeURIComponent(el("sessionQuery").value.trim());
+    const res = await apiFetch("/api/sessions?q=" + q);
+    const list = await res.json();
+    if (!Array.isArray(list) || !list.length) { box.textContent = "没有匹配的会话"; return; }
+    box.innerHTML = `<label style="font-size:11px;color:var(--muted);display:block;margin-bottom:6px;">
+      <input type="checkbox" id="sessionAll" onchange="toggleAllSessions(this.checked)"> 全选本页（${list.length} 个会话）</label>` +
+      list.map(s => `
+        <div class="mgr-row">
+          <input type="checkbox" ${selectedSessions.has(s.id) ? "checked" : ""} onchange="toggleSession('${s.id}',this.checked)">
+          <div class="grow" onclick="openSession('${s.id}')" style="cursor:pointer;">
+            <div class="ttl">${esc(s.title)}</div>
+            <div class="sub">${s.messageCount} 条消息 · 更新 ${fmtTime(s.updatedAt)}${s.lastText ? " · " + esc(s.lastText.slice(0, 60)) : ""}</div>
+            ${s.summaryText ? `<div class="sub" style="color:var(--accent)">摘要：${esc(s.summaryText.slice(0, 80))}</div>` : ""}
+          </div>
+          <button class="btn btn-sm" onclick="openSession('${s.id}')">查看</button>
+        </div>`).join("");
+  } catch (e) { box.textContent = "加载失败：" + e.message; }
+}
+
+function toggleSession(id, checked) {
+  if (checked) selectedSessions.add(id); else selectedSessions.delete(id);
+}
+function toggleAllSessions(checked) {
+  document.querySelectorAll("#sessionList input[type=checkbox][onchange^='toggleSession']").forEach(cb => {
+    cb.checked = checked;
+    const id = cb.getAttribute("onchange").match(/toggleSession\('([^']+)'/)[1];
+    if (checked) selectedSessions.add(id); else selectedSessions.delete(id);
+  });
+}
+
+async function openSession(id) {
+  const box = el("sessionDetail");
+  box.classList.remove("hidden");
+  box.textContent = "加载会话详情…";
+  box.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  try {
+    const res = await apiFetch("/api/session?id=" + encodeURIComponent(id));
+    const d = await res.json();
+    if (!res.ok) { box.textContent = d.error || "读取失败"; return; }
+    if (!selectedMessages.has(id)) selectedMessages.set(id, new Set());
+    const checkedSet = selectedMessages.get(id);
+    const msgs = (d.messages || []).map(m => `
+      <div class="mgr-row">
+        <input type="checkbox" ${checkedSet.has(m.ts) ? "checked" : ""} onchange="toggleSessionMessage('${id}',${m.ts},this.checked)">
+        <div class="mgr-chat ${esc(m.role)} grow">
+          <span class="who">${m.role === "user" ? "用户" : "助手"}${m.speakerName ? " · " + esc(m.speakerName) : ""} · ${fmtTime(m.ts)}</span>
+          ${esc(m.text).replace(/\n/g, "<br>")}
+        </div>
+      </div>`).join("");
+    box.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+        <b>${esc(d.title)}</b>
+        <div style="display:flex;gap:6px;">
+          <button class="btn btn-sm btn-danger" onclick="deleteSessionMessages('${id}')">删除勾选消息</button>
+          <button class="btn btn-sm" onclick="el('sessionDetail').classList.add('hidden')">收起</button>
+        </div>
+      </div>${msgs || "（该会话暂无消息）"}`;
+  } catch (e) { box.textContent = "加载失败：" + e.message; }
+}
+
+function toggleSessionMessage(sid, ts, checked) {
+  if (!selectedMessages.has(sid)) selectedMessages.set(sid, new Set());
+  const s = selectedMessages.get(sid);
+  if (checked) s.add(ts); else s.delete(ts);
+}
+
+async function deleteSelectedSessions() {
+  if (!selectedSessions.size) { alert("请先勾选要删除的会话"); return; }
+  if (!confirm(`确定删除选中的 ${selectedSessions.size} 个会话吗？此操作不可恢复。`)) return;
+  try {
+    const res = await apiFetch("/api/sessions/delete", {
+      method: "POST", body: JSON.stringify({ ids: Array.from(selectedSessions) })
+    });
+    const r = await res.json();
+    alert(r.message || "已删除");
+    selectedSessions.clear();
+    el("sessionDetail").classList.add("hidden");
+    await loadSessions();
+  } catch (e) { alert("删除失败：" + e.message); }
+}
+
+async function deleteSessionMessages(sid) {
+  const ts = Array.from(selectedMessages.get(sid) || []);
+  if (!ts.length) { alert("请先勾选要删除的消息"); return; }
+  if (!confirm(`确定删除选中的 ${ts.length} 条消息吗？`)) return;
+  try {
+    const res = await apiFetch("/api/session/messages/delete", {
+      method: "POST", body: JSON.stringify({ sessionId: sid, timestamps: ts })
+    });
+    const r = await res.json();
+    alert(r.message || "已删除");
+    selectedMessages.set(sid, new Set());
+    await openSession(sid);
+    await loadSessions();
+  } catch (e) { alert("删除失败：" + e.message); }
+}
+
+async function summarizeSelectedSessions() {
+  if (!selectedSessions.size) { alert("请先勾选要总结的会话"); return; }
+  const box = el("sessionSummary");
+  box.classList.remove("hidden");
+  box.textContent = "AI 正在总结，请稍候（首次可能需要 10~30 秒）…";
+  try {
+    const res = await apiFetch("/api/sessions/summarize", {
+      method: "POST", body: JSON.stringify({ ids: Array.from(selectedSessions) })
+    });
+    const r = await res.json();
+    box.innerHTML = `<b>总结结果</b><div style="margin-top:6px;white-space:pre-wrap;line-height:1.7;">${esc(r.message || "")}</div>`;
+    box.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  } catch (e) { box.textContent = "总结失败：" + e.message; }
+}
+
+// ==================== 记忆管理 ====================
+async function loadMemories() {
+  const box = el("memoryList");
+  box.textContent = "加载中…";
+  try {
+    const q = encodeURIComponent(el("memoryQuery").value.trim());
+    const res = await apiFetch("/api/memories?q=" + q);
+    const list = await res.json();
+    if (!Array.isArray(list) || !list.length) { box.textContent = "没有匹配的记忆"; return; }
+    const kindName = { PROFILE: "长期画像", EVIDENCE: "收藏证据", PREFERENCE: "偏好" };
+    box.innerHTML = `<label style="font-size:11px;color:var(--muted);display:block;margin-bottom:6px;">
+      <input type="checkbox" id="memoryAll" onchange="toggleAllMemories(this.checked)"> 全选本页（${list.length} 条）</label>` +
+      list.map(m => `
+        <div class="mgr-row">
+          <input type="checkbox" ${selectedMemories.has(m.ts) ? "checked" : ""} onchange="toggleMemory(${m.ts},this.checked)">
+          <div class="grow">
+            <div class="ttl">${esc(m.title)} <span class="pill">${kindName[m.kind] || esc(m.kind)}</span></div>
+            <div class="sub">${esc(m.detail)}${m.source ? " · 来源：" + esc(m.source) : ""} · ${fmtTime(m.ts)}</div>
+          </div>
+        </div>`).join("");
+  } catch (e) { box.textContent = "加载失败：" + e.message; }
+}
+function toggleMemory(ts, checked) { if (checked) selectedMemories.add(ts); else selectedMemories.delete(ts); }
+function toggleAllMemories(checked) {
+  document.querySelectorAll("#memoryList input[type=checkbox][onchange^='toggleMemory']").forEach(cb => {
+    cb.checked = checked;
+    const ts = Number(cb.getAttribute("onchange").match(/toggleMemory\((\d+)/)[1]);
+    if (checked) selectedMemories.add(ts); else selectedMemories.delete(ts);
+  });
+}
+async function deleteSelectedMemories() {
+  if (!selectedMemories.size) { alert("请先勾选要删除的记忆"); return; }
+  if (!confirm(`确定删除选中的 ${selectedMemories.size} 条记忆吗？`)) return;
+  try {
+    const res = await apiFetch("/api/memories/delete", {
+      method: "POST", body: JSON.stringify({ timestamps: Array.from(selectedMemories) })
+    });
+    const r = await res.json();
+    alert(r.message || "已删除");
+    selectedMemories.clear();
+    await loadMemories();
+  } catch (e) { alert("删除失败：" + e.message); }
+}
+async function addNewMemory() {
+  const title = el("memNewTitle").value.trim();
+  if (!title) { alert("请填写标题"); return; }
+  try {
+    const res = await apiFetch("/api/memories/add", {
+      method: "POST", body: JSON.stringify({ kind: "收藏", title: title, detail: el("memNewDetail").value.trim() })
+    });
+    const r = await res.json();
+    if (!r.ok) { alert(r.message || "保存失败"); return; }
+    el("memNewTitle").value = ""; el("memNewDetail").value = "";
+    await loadMemories();
+  } catch (e) { alert("保存失败：" + e.message); }
+}
+
+// ==================== 声纹档案 ====================
+async function loadVoiceprints() {
+  try {
+    const res = await apiFetch("/api/voiceprints");
+    const d = await res.json();
+    const msg = el("voiceprintMsg");
+    if (msg) { msg.textContent = `${d.engineState || "-"}：${d.detail || ""}`; }
+    if (el("vpEngineState")) el("vpEngineState").textContent = d.engineState || "-";
+    if (el("vpEngineDetail")) el("vpEngineDetail").textContent = d.detail || "";
+    const box = el("vpProfiles");
+    if (!box) return;
+    const list = d.profiles || [];
+    if (!list.length) { box.innerHTML = `<div class="diag-box">还没有录入任何成员声纹。可在上方浏览器录音录入，或在手机端对话里说「记住我的声音，我是爸爸」。</div>`; return; }
+    box.innerHTML = list.map(p => {
+      const grid = `
+        <div class="grid2" style="margin-top:8px;">
+          <div class="field"><label>称呼</label><input id="vp_name_${p.id}" type="text" value="${esc(p.name)}" maxlength="12"></div>
+          <div class="field"><label>姓名</label><input id="vp_real_${p.id}" type="text" value="${esc(p.realName)}" placeholder="真实姓名（可选）"></div>
+          <div class="field"><label>出生年月日</label><input id="vp_birth_${p.id}" type="text" value="${esc(p.birthDate)}" placeholder="如 2018-05-20"></div>
+          <div class="field"><label>性别</label><select id="vp_gender_${p.id}">
+            ${["","男","女","其他"].map(g => `<option value="${g}" ${p.gender===g?"selected":""}>${g||"不填"}</option>`).join("")}
+          </select></div>
+        </div>`;
+      const relHtml = (p.relations || []).map((r,i) => `
+        <span class="rel-chip">${esc(r.relation)} → ${esc(r.name)}${r.note ? "（" + esc(r.note) + "）" : ""}
+          <b style="cursor:pointer;color:var(--danger);" onclick="vpRemoveRel('${p.id}',${i})">×</b></span>`).join("");
+      return `<div class="diag-box">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <b>${esc(p.name)}</b><span class="pill">${p.sampleCount} 条声样</span>
+          <span style="font-size:11px;color:var(--muted);flex:1;">${p.liveSpeaker ? esc(p.liveSpeaker) : ""}</span>
+        </div>
+        ${grid}
+        <div class="field"><label>特征偏好（可选）</label><input id="vp_note_${p.id}" type="text" value="${esc(p.personaNote)}" maxlength="80" placeholder="影响回答风格与称呼"></div>
+        <div style="margin:6px 0;font-size:11px;color:var(--muted);">与其他人的关系（未列的人助手一律当陌生人）：${relHtml || "（未登记）"}</div>
+        <div class="input-row" style="margin-bottom:8px;">
+          <input id="vp_relname_${p.id}" type="text" placeholder="对方称呼，如 妈妈" style="flex:1;">
+          <input id="vp_reltype_${p.id}" type="text" placeholder="关系，如 妻子" style="flex:1;">
+          <button class="btn btn-sm" onclick="vpAddRel('${p.id}')">+ 加关系</button>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button class="btn btn-sm btn-primary" onclick="vpSaveProfile('${p.id}')">保存档案</button>
+          <button class="btn btn-sm" onclick="vpOpenMerge('${p.id}')">合并到…</button>
+          <button class="btn btn-sm btn-danger" onclick="vpDelete('${p.id}')">删除成员</button>
+        </div>
+      </div>`;
+    }).join("");
+    // 缓存关系编辑草稿
+    window._vpData = d;
+  } catch (e) {
+    const box = el("vpProfiles");
+    if (box) box.textContent = "加载失败：" + e.message;
+  }
+}
+
+const vpRelDrafts = {};
+function vpRelList(id) {
+  if (!vpRelDrafts[id]) {
+    const p = (window._vpData?.profiles || []).find(x => x.id === id);
+    vpRelDrafts[id] = JSON.parse(JSON.stringify(p?.relations || []));
+  }
+  return vpRelDrafts[id];
+}
+function vpAddRel(id) {
+  const name = el("vp_relname_" + id).value.trim();
+  const relation = el("vp_reltype_" + id).value.trim();
+  if (!name || !relation) { alert("请填写对方称呼和关系"); return; }
+  vpRelList(id).push({ name, relation, note: "" });
+  loadVoiceprints();
+}
+function vpRemoveRel(id, idx) {
+  vpRelList(id).splice(idx, 1);
+  loadVoiceprints();
+}
+async function vpSaveProfile(id) {
+  const patch = {
+    id: id,
+    name: el("vp_name_" + id).value.trim(),
+    realName: el("vp_real_" + id).value.trim(),
+    birthDate: el("vp_birth_" + id).value.trim(),
+    gender: el("vp_gender_" + id).value,
+    personaNote: el("vp_note_" + id).value.trim(),
+    relations: vpRelList(id),
+  };
+  try {
+    const res = await apiFetch("/api/voiceprints/update", { method: "POST", body: JSON.stringify(patch) });
+    const r = await res.json();
+    alert(r.message || "已保存");
+    delete vpRelDrafts[id];
+    await loadVoiceprints();
+  } catch (e) { alert("保存失败：" + e.message); }
+}
+async function vpDelete(id) {
+  if (!confirm("确定删除这个成员及其全部声样吗？")) return;
+  try {
+    const res = await apiFetch("/api/voiceprints/delete", { method: "POST", body: JSON.stringify({ id }) });
+    const r = await res.json();
+    alert(r.message || "已删除");
+    await loadVoiceprints();
+    if (typeof loadConfig === "function") loadConfig();
+  } catch (e) { alert("删除失败：" + e.message); }
+}
+async function vpOpenMerge(id) {
+  const others = (window._vpData?.profiles || []).filter(p => p.id !== id);
+  if (!others.length) { alert("没有其他可合并的成员"); return; }
+  const target = others.map(p => `${p.id}=${p.name}`).join("|");
+  const chosen = prompt("把其他成员合并到当前成员，请输入目标成员的编号：\n" +
+    others.map(p => `${p.id.slice(0,8)} → ${p.name}`).join("\n"), "");
+  if (!chosen) return;
+  const src = others.find(p => p.id.startsWith(chosen) || p.name === chosen);
+  if (!src) { alert("没找到该成员"); return; }
+  try {
+    const res = await apiFetch("/api/voiceprints/merge", {
+      method: "POST", body: JSON.stringify({ sourceId: src.id, targetId: id })
+    });
+    const r = await res.json();
+    alert(r.message || "已合并");
+    await loadVoiceprints();
+  } catch (e) { alert("合并失败：" + e.message); }
+}
+
+async function voiceprintAction(action) {
+  const msg = el("voiceprintMsg");
+  if (msg) msg.textContent = "处理中…";
+  try {
+    const res = await apiFetch("/api/voiceprints/" + action, { method: "POST", body: "{}" });
+    const r = await res.json();
+    if (msg) msg.textContent = (r.message || "完成") + " · 正在刷新状态";
+    await loadVoiceprints();
+    if (typeof loadConfig === "function") loadConfig();
+  } catch (e) { if (msg) msg.textContent = "操作失败：" + e.message; }
+}
+
+// 浏览器录音（MediaRecorder → WAV）后上传到设备端建档
+let vpRecorder = null;
+let vpChunks = [];
+async function toggleVoiceprintRecord() {
+  const btn = el("vpRecBtn");
+  if (vpRecorder && vpRecorder.state === "recording") {
+    vpRecorder.stop();
+    btn.textContent = "● 开始录音";
+    return;
+  }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    alert("当前浏览器不支持录音（需 HTTPS 或 localhost 安全环境）。也可以直接在手机 App 里对小源说「记住我的声音，我是某某」建档。");
+    return;
+  }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: { sampleRate: 16000, channelCount: 1 } });
+    vpChunks = [];
+    vpRecorder = new MediaRecorder(stream);
+    vpRecorder.ondataavailable = e => { if (e.data.size) vpChunks.push(e.data); };
+    vpRecorder.onstop = async () => {
+      stream.getTracks().forEach(t => t.stop());
+      try {
+        const blob = new Blob(vpChunks, { type: vpRecorder.mimeType || "audio/webm" });
+        const wav = await audioBlobToWav(blob);
+        const name = el("vpName").value.trim();
+        const note = el("vpNote").value.trim();
+        if (!name) { alert("请先填写称呼"); return; }
+        const res = await apiFetch("/api/voiceprints/enroll", {
+          method: "POST", body: JSON.stringify({ name: name, note: note, wavBase64: wav })
+        });
+        const r = await res.json();
+        alert(r.message || "录入完成");
+        el("vpName").value = ""; el("vpNote").value = "";
+        await loadVoiceprints();
+        if (typeof loadConfig === "function") loadConfig();
+      } catch (e) { alert("上传失败：" + e.message); }
+    };
+    vpRecorder.start();
+    btn.textContent = "■ 停止并上传";
+    el("vpRecStatus").textContent = "正在录音…请本人靠近设备说 2~5 秒（同名会自动合并声样）";
+    setTimeout(() => { if (vpRecorder && vpRecorder.state === "recording") vpRecorder.stop(); }, 6000);
+  } catch (e) {
+    el("vpRecStatus").textContent = "无法使用麦克风：" + e.message;
+  }
+}
+
+// 把浏览器录的音频（webm/opus 等）解码为 16kHz 单声道 PCM16 WAV
+async function audioBlobToWav(blob) {
+  const AC = window.AudioContext || window.webkitAudioContext;
+  const ctx = new AC({ sampleRate: 16000 });
+  try {
+    const buf = await ctx.decodeAudioData(await blob.arrayBuffer());
+    const ch = buf.numberOfChannels > 0 ? buf.getChannelData(0) : new Float32Array(0);
+    // 重采样到 16k（浏览器 decodeAudioData 通常按 ctx 采样率输出）
+    const srcLen = ch.length;
+    const dstLen = Math.floor(srcLen * 16000 / buf.sampleRate);
+    const pcm = new Int16Array(dstLen);
+    for (let i = 0; i < dstLen; i++) {
+      const srcIdx = Math.floor(i * buf.sampleRate / 16000);
+      let v = ch[Math.min(srcIdx, srcLen - 1)] || 0;
+      v = Math.max(-1, Math.min(1, v));
+      pcm[i] = v < 0 ? v * 0x8000 : v * 0x7FFF;
+    }
+    const header = new ArrayBuffer(44);
+    const dv = new DataView(header);
+    const putStr = (off, s) => { for (let i = 0; i < s.length; i++) dv.setUint8(off + i, s.charCodeAt(i)); };
+    putStr(0, "RIFF"); dv.setUint32(4, 36 + pcm.length * 2, true);
+    putStr(8, "WAVE"); putStr(12, "fmt "); dv.setUint32(16, 16, true);
+    dv.setUint16(20, 1, true); dv.setUint16(22, 1, true);
+    dv.setUint32(24, 16000, true); dv.setUint32(28, 32000, true);
+    dv.setUint16(32, 2, true); dv.setUint16(34, 16, true);
+    putStr(36, "data"); dv.setUint32(40, pcm.length * 2, true);
+    const bytes = new Uint8Array(44 + pcm.length * 2);
+    bytes.set(new Uint8Array(header), 0);
+    bytes.set(new Uint8Array(pcm.buffer), 44);
+    let bin = "";
+    for (let i = 0; i < bytes.length; i += 8192) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+    }
+    return btoa(bin);
+  } finally { await ctx.close(); }
+}
 
 loadConfig();
 </script>

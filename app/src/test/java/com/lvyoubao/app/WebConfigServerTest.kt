@@ -11,6 +11,13 @@ import com.lvyoubao.app.data.WebConfigFields
 import com.lvyoubao.app.data.WebConfigPresetInfo
 import com.lvyoubao.app.data.WebConfigServer
 import com.lvyoubao.app.data.WebConfigSnapshot
+import com.lvyoubao.app.data.WebMemoryInfo
+import com.lvyoubao.app.data.WebMessageInfo
+import com.lvyoubao.app.data.WebRelationInfo
+import com.lvyoubao.app.data.WebSessionDetail
+import com.lvyoubao.app.data.WebSessionInfo
+import com.lvyoubao.app.data.WebVoiceprintInfo
+import com.lvyoubao.app.data.WebVoiceprintStatus
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -202,6 +209,95 @@ class WebConfigServerTest {
             ).execute().use { resp ->
                 assertEquals(200, resp.code)
                 assertTrue(resp.body?.string().orEmpty().contains("log-2"))
+            }
+        } finally {
+            srv.stop()
+        }
+    }
+
+    @Test
+    fun `网页端对话记忆与声纹管理接口鉴权与返回正确`() {
+        var deletedSessions = emptyList<String>()
+        var deletedTs = emptyList<Long>()
+        var deletedMemTs = emptyList<Long>()
+        val summary = "这是一份总结"
+        val srv = WebConfigServer(
+            preferredPort = 0,
+            htmlProvider = { "<html>web</html>" },
+            loadSnapshot = {
+                WebConfigSnapshot(
+                    ok = true,
+                    settings = WebConfigFields.fromSettings(AiSettings()),
+                    device = WebConfigDeviceInfo("M", "A", "127.0.0.1", false, false, false, false, false, "ok", 0),
+                    presets = emptyList(),
+                )
+            },
+            saveConfig = { patch, _ -> WebConfigCodec.applyPatch(AiSettings(), patch).let {
+                WebConfigSnapshot(true, WebConfigFields.fromSettings(it), WebConfigDeviceInfo("M", "A", "127.0.0.1", false, false, false, false, false, "ok", 0), emptyList())
+            } },
+            resetAecHealth = {
+                WebConfigDeviceInfo("M", "A", "127.0.0.1", false, false, false, false, false, "ok", 0)
+            },
+            ipResolver = { "127.0.0.1" },
+            listSessions = { q ->
+                listOf(WebSessionInfo("s1", "北京旅游 $q", 1L, 2L, 3, "最后一句", "摘要"))
+            },
+            getSession = { id ->
+                if (id == "s1") WebSessionDetail("s1", "北京旅游", listOf(WebMessageInfo(10L, "user", "你好", "爸爸", false))) else null
+            },
+            deleteSessions = { ids -> deletedSessions = ids; ids.size },
+            deleteMessages = { _, ts -> deletedTs = ts; ts.size },
+            summarizeSessions = { summary },
+            listMemories = { listOf(WebMemoryInfo(42L, "PROFILE", "住北京", "长期", "总结")) },
+            deleteMemories = { ts -> deletedMemTs = ts; ts.size },
+            voiceprintStatus = {
+                WebVoiceprintStatus("就绪", "已就绪", listOf(WebVoiceprintInfo("p1", "爸爸", "张三", "1980-01-01", "男", "", 3, listOf(WebRelationInfo("妈妈", "妻子")))), "爸爸 100%")
+            },
+        )
+        val ep = srv.start()!!
+        try {
+            val base = "http://127.0.0.1:${ep.port}"
+            val mt = "application/json".toMediaType()
+
+            client.newCall(Request.Builder().url("$base/api/sessions").get().build()).execute().use {
+                assertEquals(401, it.code) // 无口令仍受保护
+            }
+            client.newCall(Request.Builder().url("$base/api/sessions?q=%E5%8C%97%E4%BA%AC").header("X-Config-Token", ep.token).get().build()).execute().use {
+                assertEquals(200, it.code)
+                assertTrue(it.body!!.string().contains("北京旅游"))
+            }
+            client.newCall(Request.Builder().url("$base/api/session?id=s1").header("X-Config-Token", ep.token).get().build()).execute().use {
+                assertEquals(200, it.code)
+                val b = it.body!!.string()
+                assertTrue(b.contains("你好"))
+            }
+            client.newCall(Request.Builder().url("$base/api/session?id=nope").header("X-Config-Token", ep.token).get().build()).execute().use {
+                assertEquals(404, it.code)
+            }
+            client.newCall(Request.Builder().url("$base/api/sessions/delete").header("X-Config-Token", ep.token).post("""{"ids":["s1","s2"]}""".toRequestBody(mt)).build()).execute().use {
+                assertEquals(200, it.code)
+            }
+            assertEquals(listOf("s1", "s2"), deletedSessions)
+            client.newCall(Request.Builder().url("$base/api/session/messages/delete").header("X-Config-Token", ep.token).post("""{"sessionId":"s1","timestamps":[1,2]}""".toRequestBody(mt)).build()).execute().use {
+                assertEquals(200, it.code)
+            }
+            assertEquals(listOf(1L, 2L), deletedTs)
+            client.newCall(Request.Builder().url("$base/api/sessions/summarize").header("X-Config-Token", ep.token).post("""{"ids":["s1"]}""".toRequestBody(mt)).build()).execute().use {
+                assertEquals(200, it.code)
+                assertTrue(it.body!!.string().contains(summary))
+            }
+            client.newCall(Request.Builder().url("$base/api/memories").header("X-Config-Token", ep.token).get().build()).execute().use {
+                assertTrue(it.body!!.string().contains("住北京"))
+            }
+            client.newCall(Request.Builder().url("$base/api/memories/delete").header("X-Config-Token", ep.token).post("""{"timestamps":[42]}""".toRequestBody(mt)).build()).execute().use {
+                assertEquals(200, it.code)
+            }
+            assertEquals(listOf(42L), deletedMemTs)
+            client.newCall(Request.Builder().url("$base/api/voiceprints").header("X-Config-Token", ep.token).get().build()).execute().use {
+                val b = it.body!!.string()
+                assertTrue(b.contains("爸爸"))
+                assertTrue(b.contains("妻子"))
+                assertTrue(b.contains("1980-01-01"))
             }
         } finally {
             srv.stop()

@@ -2,6 +2,7 @@ package com.lvyoubao.app.data
 
 import android.content.Context
 import android.os.Build
+import android.util.Base64
 import com.lvyoubao.app.KeepAliveService
 import com.lvyoubao.app.TravelApp
 import com.lvyoubao.app.data.duplex.AecManager
@@ -238,6 +239,74 @@ data class WebApiResult(
     val ok: Boolean,
     val message: String = "",
     val models: List<String> = emptyList(),
+    /** 通用数据载荷（会话列表/详情、记忆列表等），各接口按约定结构读取 */
+    val data: kotlinx.serialization.json.JsonElement? = null,
+)
+
+// ---------------- 网页端：历史对话与记忆管理 DTO ----------------
+
+@Serializable
+data class WebMessageInfo(
+    val ts: Long,
+    val role: String,
+    val text: String,
+    val speakerName: String = "",
+    val hadImage: Boolean = false,
+)
+
+@Serializable
+data class WebSessionInfo(
+    val id: String,
+    val title: String,
+    val createdAt: Long,
+    val updatedAt: Long,
+    val messageCount: Int,
+    val lastText: String = "",
+    val summaryText: String = "",
+)
+
+@Serializable
+data class WebSessionDetail(
+    val id: String,
+    val title: String,
+    val messages: List<WebMessageInfo>,
+    val summaryText: String = "",
+)
+
+@Serializable
+data class WebMemoryInfo(
+    val ts: Long,
+    val kind: String,
+    val title: String,
+    val detail: String,
+    val source: String = "",
+)
+
+@Serializable
+data class WebRelationInfo(
+    val name: String,
+    val relation: String,
+    val note: String = "",
+)
+
+@Serializable
+data class WebVoiceprintInfo(
+    val id: String,
+    val name: String,
+    val realName: String = "",
+    val birthDate: String = "",
+    val gender: String = "",
+    val personaNote: String = "",
+    val sampleCount: Int = 0,
+    val relations: List<WebRelationInfo> = emptyList(),
+)
+
+@Serializable
+data class WebVoiceprintStatus(
+    val engineState: String = "",
+    val detail: String = "",
+    val profiles: List<WebVoiceprintInfo> = emptyList(),
+    val liveSpeaker: String = "",
 )
 
 /**
@@ -431,6 +500,22 @@ class WebConfigServer(
     private val resetAecHealth: () -> WebConfigDeviceInfo,
     private val loadLogs: () -> List<String> = { emptyList() },
     private val ipResolver: () -> String? = { DeviceEnvTools.lanIpv4() },
+    // ---- 历史对话/记忆/声纹管理（默认空实现，保持旧调用与单测无需改动） ----
+    private val listSessions: (query: String) -> List<WebSessionInfo> = { emptyList() },
+    private val getSession: (id: String) -> WebSessionDetail? = { null },
+    private val deleteSessions: (ids: List<String>) -> Int = { 0 },
+    private val deleteMessages: (sessionId: String, timestamps: List<Long>) -> Int = { _, _ -> 0 },
+    private val summarizeSessions: (ids: List<String>) -> String = { "" },
+    private val listMemories: (query: String) -> List<WebMemoryInfo> = { emptyList() },
+    private val addMemory: (kind: String, title: String, detail: String) -> Boolean = { _, _, _ -> false },
+    private val deleteMemories: (timestamps: List<Long>) -> Int = { 0 },
+    private val voiceprintStatus: () -> WebVoiceprintStatus = { WebVoiceprintStatus() },
+    private val voiceprintDownload: () -> String = { "未实现" },
+    private val voiceprintRemoveModel: () -> String = { "未实现" },
+    private val voiceprintUpdateProfile: (id: String, patch: JsonObject) -> String = { _, _ -> "未实现" },
+    private val voiceprintEnrollWav: (name: String, wavBase64: String, note: String) -> String = { _, _, _ -> "未实现" },
+    private val voiceprintMerge: (sourceId: String, targetId: String) -> String = { _, _ -> "未实现" },
+    private val voiceprintDelete: (id: String) -> String = { "未实现" },
 ) {
     companion object {
         const val DEFAULT_PORT = 18686
@@ -637,6 +722,102 @@ class WebConfigServer(
                         writeJson(s, "200 OK", WebConfigCodec.json.encodeToString(list))
                     }
 
+                    // ---------------- 历史对话管理 ----------------
+                    method == "GET" && path == "/api/sessions" -> {
+                        val q = parseQueryParam(query, "q").orEmpty()
+                        val list = listSessions(q)
+                        writeJson(s, "200 OK", WebConfigCodec.json.encodeToString(list))
+                    }
+
+                    method == "GET" && path == "/api/session" -> {
+                        val id = parseQueryParam(query, "id").orEmpty()
+                        val detail = getSession(id)
+                        if (detail == null) {
+                            writeJson(s, "404 Not Found", """{"ok":false,"error":"会话不存在"}""")
+                        } else {
+                            writeJson(s, "200 OK", WebConfigCodec.json.encodeToString(detail))
+                        }
+                    }
+
+                    method == "POST" && path == "/api/sessions/delete" -> {
+                        val ids = jsonStringList(body, "ids")
+                        val n = deleteSessions(ids)
+                        writeJson(s, "200 OK", """{"ok":true,"message":"已删除 $n 个会话"}""")
+                    }
+
+                    method == "POST" && path == "/api/session/messages/delete" -> {
+                        val sid = jsonString(body, "sessionId")
+                        val ts = jsonLongList(body, "timestamps")
+                        val n = deleteMessages(sid, ts)
+                        writeJson(s, "200 OK", """{"ok":true,"message":"已删除 $n 条消息"}""")
+                    }
+
+                    method == "POST" && path == "/api/sessions/summarize" -> {
+                        val ids = jsonStringList(body, "ids")
+                        val summary = summarizeSessions(ids)
+                        writeJson(s, "200 OK", WebConfigCodec.json.encodeToString(WebApiResult(true, summary)))
+                    }
+
+                    // ---------------- 记忆管理 ----------------
+                    method == "GET" && path == "/api/memories" -> {
+                        val q = parseQueryParam(query, "q").orEmpty()
+                        writeJson(s, "200 OK", WebConfigCodec.json.encodeToString(listMemories(q)))
+                    }
+
+                    method == "POST" && path == "/api/memories/delete" -> {
+                        val ts = jsonLongList(body, "timestamps")
+                        val n = deleteMemories(ts)
+                        writeJson(s, "200 OK", """{"ok":true,"message":"已删除 $n 条记忆"}""")
+                    }
+
+                    method == "POST" && path == "/api/memories/add" -> {
+                        val kind = jsonString(body, "kind").ifBlank { "收藏" }
+                        val title = jsonString(body, "title")
+                        val detail = jsonString(body, "detail")
+                        val ok = addMemory(kind, title, detail)
+                        writeJson(s, "200 OK", """{"ok":$ok,"message":"${if (ok) "已保存为记忆" else "保存失败"}"}""")
+                    }
+
+                    // ---------------- 声纹档案 ----------------
+                    method == "GET" && path == "/api/voiceprints" -> {
+                        writeJson(s, "200 OK", WebConfigCodec.json.encodeToString(voiceprintStatus()))
+                    }
+
+                    method == "POST" && path == "/api/voiceprints/download" -> {
+                        writeJson(s, "200 OK", WebApiResult(true, voiceprintDownload()).let {
+                            WebConfigCodec.json.encodeToString(it)
+                        })
+                    }
+
+                    method == "POST" && path == "/api/voiceprints/remove-model" -> {
+                        writeJson(s, "200 OK", WebConfigCodec.json.encodeToString(WebApiResult(true, voiceprintRemoveModel())))
+                    }
+
+                    method == "POST" && path == "/api/voiceprints/update" -> {
+                        val id = jsonString(body, "id")
+                        val patch = runCatching { WebConfigCodec.json.parseToJsonElement(body).jsonObject }.getOrNull()
+                            ?: WebConfigCodec.json.parseToJsonElement("{}").jsonObject
+                        writeJson(s, "200 OK", WebConfigCodec.json.encodeToString(WebApiResult(true, voiceprintUpdateProfile(id, patch))))
+                    }
+
+                    method == "POST" && path == "/api/voiceprints/enroll" -> {
+                        val name = jsonString(body, "name")
+                        val wav = jsonString(body, "wavBase64")
+                        val note = jsonString(body, "note")
+                        writeJson(s, "200 OK", WebConfigCodec.json.encodeToString(WebApiResult(true, voiceprintEnrollWav(name, wav, note))))
+                    }
+
+                    method == "POST" && path == "/api/voiceprints/merge" -> {
+                        val src = jsonString(body, "sourceId")
+                        val dst = jsonString(body, "targetId")
+                        writeJson(s, "200 OK", WebConfigCodec.json.encodeToString(WebApiResult(true, voiceprintMerge(src, dst))))
+                    }
+
+                    method == "POST" && path == "/api/voiceprints/delete" -> {
+                        val id = jsonString(body, "id")
+                        writeJson(s, "200 OK", WebConfigCodec.json.encodeToString(WebApiResult(true, voiceprintDelete(id))))
+                    }
+
                     else -> {
                         writeJson(s, "404 Not Found", """{"ok":false,"error":"Not Found"}""")
                     }
@@ -653,6 +834,20 @@ class WebConfigServer(
             .firstOrNull { it.startsWith("$key=") }
             ?.substring(key.length + 1)
     }
+
+    private fun jsonString(body: String, key: String): String = runCatching {
+        WebConfigCodec.json.parseToJsonElement(body).jsonObject[key]?.jsonPrimitive?.content.orEmpty()
+    }.getOrDefault("")
+
+    private fun jsonStringList(body: String, key: String): List<String> = runCatching {
+        val arr = WebConfigCodec.json.parseToJsonElement(body).jsonObject[key]?.jsonArray ?: return emptyList()
+        arr.mapNotNull { it.jsonPrimitive.content.takeIf { s -> s.isNotBlank() } }
+    }.getOrDefault(emptyList())
+
+    private fun jsonLongList(body: String, key: String): List<Long> = runCatching {
+        val arr = WebConfigCodec.json.parseToJsonElement(body).jsonObject[key]?.jsonArray ?: return emptyList()
+        arr.mapNotNull { it.jsonPrimitive.content.toLongOrNull() }
+    }.getOrDefault(emptyList())
 
     private fun parseCookie(cookieHeader: String?, name: String): String? {
         if (cookieHeader.isNullOrBlank()) return null
@@ -782,6 +977,29 @@ object WebConfigManager {
                     buildDeviceInfo(app)
                 },
                 loadLogs = { LogStore.recentLines(80) },
+                listSessions = { q -> buildSessionList(app, q) },
+                getSession = { id -> buildSessionDetail(app, id) },
+                deleteSessions = { ids -> runBlocking { ids.forEach { app.sessionStore.delete(it) } }; ids.size },
+                deleteMessages = { sid, ts -> runBlocking { deleteSessionMessages(app, sid, ts) } },
+                summarizeSessions = { ids -> runBlocking { summarizeSessions(app, ids) } },
+                listMemories = { q -> buildMemoryList(app, q) },
+                addMemory = { kind, title, detail ->
+                    runBlocking { app.memoryStore.add(kind, title, detail); true }
+                },
+                deleteMemories = { ts -> runBlocking { ts.forEach { app.memoryStore.remove(it) } }; ts.size },
+                voiceprintStatus = { buildVoiceprintStatus(app) },
+                voiceprintDownload = { runBlocking { downloadVoiceModel(app) } },
+                voiceprintRemoveModel = {
+                    app.speakerRecognizer.removeModelFile()
+                    "已清除离线声纹模型"
+                },
+                voiceprintUpdateProfile = { id, patch -> runBlocking { updateVoiceprintProfile(app, id, patch) } },
+                voiceprintEnrollWav = { name, wavB64, note -> runBlocking { enrollVoiceprintWav(app, name, wavB64, note) } },
+                voiceprintMerge = { src, dst ->
+                    val r = runBlocking { app.voiceprintStore.mergeProfiles(src, dst) }
+                    r.fold({ "已合并到「${it.name}」，现有 ${it.embeddings.size} 条声样" }, { it.message ?: "合并失败" })
+                },
+                voiceprintDelete = { id -> runBlocking { app.voiceprintStore.remove(id); "已删除" } },
             )
             val endpoint = srv.start()
             if (endpoint == null) {
@@ -847,6 +1065,174 @@ object WebConfigManager {
         aecSummary = AecManager.diagnosticSummary(app),
         voiceprintCount = app.voiceprintStore.profiles.value.size,
     )
+
+    // ---------------------------------------------------------------------
+    // 网页端数据管理：历史对话 / 记忆 / 声纹档案
+    // ---------------------------------------------------------------------
+
+    private fun buildSessionList(app: TravelApp, query: String): List<WebSessionInfo> {
+        val q = query.trim()
+        val all = app.sessionStore.sessions.value
+        val matched = if (q.isEmpty()) all else all.filter { s ->
+            s.title.contains(q, true) || s.messages.any { it.text.contains(q, true) }
+        }
+        return matched.sortedByDescending { it.updatedAt }.map { s ->
+            WebSessionInfo(
+                id = s.id,
+                title = s.title,
+                createdAt = s.createdAt,
+                updatedAt = s.updatedAt,
+                messageCount = s.messages.size,
+                lastText = s.messages.lastOrNull()?.text?.take(140).orEmpty(),
+                summaryText = s.summaryText,
+            )
+        }
+    }
+
+    private fun buildSessionDetail(app: TravelApp, id: String): WebSessionDetail? {
+        val s = app.sessionStore.get(id) ?: return null
+        return WebSessionDetail(
+            id = s.id,
+            title = s.title,
+            summaryText = s.summaryText,
+            messages = s.messages.map { m ->
+                WebMessageInfo(m.ts, m.role, m.toChatText(), m.speakerName.orEmpty(), m.hadImage)
+            },
+        )
+    }
+
+    /** 删除会话内指定的单条/多条消息（按时间戳定位） */
+    private suspend fun deleteSessionMessages(app: TravelApp, sessionId: String, timestamps: List<Long>): Int {
+        val target = app.sessionStore.get(sessionId) ?: return 0
+        val keep = target.messages.filter { it.ts !in timestamps }
+        if (keep.size == target.messages.size) return 0
+        val changed = target.copy(messages = keep, updatedAt = System.currentTimeMillis())
+        // SessionStore 没有整段替换接口：用多次截尾实现会破坏非尾部消息。
+        // 这里直接走持久化文件同目录的 JSONL 改写由 store 提供的新方法完成。
+        app.sessionStore.replaceMessages(sessionId, keep)
+        return target.messages.size - keep.size
+    }
+
+    /** 对选中的会话生成总结文本（本地拼对话，调用用户配置的大模型） */
+    private suspend fun summarizeSessions(app: TravelApp, ids: List<String>): String {
+        if (ids.isEmpty()) return "请先勾选要总结的会话"
+        val settings = app.settingsRepository.settings.first()
+        if (settings.apiKey.isBlank()) return "尚未配置大模型 API Key，无法总结；请在「8家服务商密钥」里先填 Key"
+        val transcript = buildString {
+            ids.forEach { id ->
+                val s = app.sessionStore.get(id) ?: return@forEach
+                appendLine("=== 会话：${s.title} ===")
+                if (s.summaryText.isNotBlank()) appendLine("已有摘要：${s.summaryText}")
+                s.messages.takeLast(60).forEach { m ->
+                    val who = if (m.role == "user") "用户" else "助手"
+                    appendLine("$who：${m.text.take(300)}")
+                }
+                appendLine()
+            }
+        }
+        if (transcript.isBlank()) return "选中的会话没有可总结的内容"
+        return runCatching {
+            AiClient(settings).chatPlain(
+                listOf(
+                    OutMessage(
+                        "system",
+                        "你是会话总结助手。把用户与助手的对话整理成一份简洁的中文总结：\n" +
+                            "1. 先用 1~2 句话概括整体主题；\n" +
+                            "2. 再分条列出关键结论、重要事实与待办（没有就写「无」）；\n" +
+                            "3. 涉及人名/地名/时间时原样保留；\n" +
+                            "4. 只输出总结正文，不要解释你在做什么，不超过 500 字。",
+                    ),
+                    OutMessage("user", transcript.take(12_000)),
+                ),
+                thinking = false,
+                maxTokens = 900,
+            ).getOrElse { return "总结失败：${it.message}" }
+        }.getOrElse { return "总结失败：${it.message}" }
+    }
+
+    private fun buildMemoryList(app: TravelApp, query: String): List<WebMemoryInfo> {
+        val q = query.trim()
+        val all = app.memoryStore.entries.value.sortedByDescending { it.ts }
+        val matched = if (q.isEmpty()) all else all.filter { e ->
+            e.title.contains(q, true) || e.detail.contains(q, true) || e.source.contains(q, true)
+        }
+        return matched.map { WebMemoryInfo(it.ts, it.kind, it.title, it.detail, it.source) }
+    }
+
+    private fun buildVoiceprintStatus(app: TravelApp): WebVoiceprintStatus {
+        val st = app.speakerRecognizer.engineState.value
+        val (state, detail) = when (st) {
+            is com.lvyoubao.app.data.speaker.SpeakerRecognizer.EngineState.NotDownloaded ->
+                "未下载" to "端侧声纹模型尚未下载（约 27 MB，全程只存本机）"
+            is com.lvyoubao.app.data.speaker.SpeakerRecognizer.EngineState.Downloading ->
+                "下载中" to "正在下载离线声纹模型 ${(st.progress * 100).toInt()}%（${"%.1f".format(st.downloadedMb)}/${"%.1f".format(st.totalMb)} MB）"
+            is com.lvyoubao.app.data.speaker.SpeakerRecognizer.EngineState.Ready ->
+                "就绪" to "端侧 3D-Speaker 声纹引擎已就绪"
+            is com.lvyoubao.app.data.speaker.SpeakerRecognizer.EngineState.Error ->
+                "异常" to (st.reason.ifBlank { "声纹引擎异常" })
+        }
+        return WebVoiceprintStatus(
+            engineState = state,
+            detail = detail,
+            profiles = app.voiceprintStore.profiles.value.map { p ->
+                WebVoiceprintInfo(
+                    id = p.id,
+                    name = p.name,
+                    realName = p.realName,
+                    birthDate = p.birthDate,
+                    gender = p.gender,
+                    personaNote = p.personaNote,
+                    sampleCount = p.embeddings.size,
+                    relations = p.relations.map { WebRelationInfo(it.name, it.relation, it.note) },
+                )
+            },
+            liveSpeaker = app.voiceprintStore.liveSpeaker.value?.hint.orEmpty(),
+        )
+    }
+
+    private suspend fun downloadVoiceModel(app: TravelApp): String {
+        val ok = app.speakerRecognizer.downloadModel()
+        return if (ok) "声纹模型已就绪" else "下载未完成，请稍后刷新状态查看进度或错误原因"
+    }
+
+    private suspend fun updateVoiceprintProfile(app: TravelApp, id: String, patch: JsonObject): String {
+        fun str(k: String): String? =
+            if (k in patch) patch[k]?.jsonPrimitive?.content.orEmpty() else null
+        val relations = runCatching {
+            patch["relations"]?.jsonArray?.mapNotNull { el ->
+                val o = el.jsonObject
+                com.lvyoubao.app.data.speaker.PersonRelation(
+                    name = o["name"]?.jsonPrimitive?.content.orEmpty(),
+                    relation = o["relation"]?.jsonPrimitive?.content.orEmpty(),
+                    note = o["note"]?.jsonPrimitive?.content.orEmpty(),
+                ).takeIf { it.name.isNotBlank() && it.relation.isNotBlank() }
+            }
+        }.getOrNull()
+        app.voiceprintStore.updateProfile(
+            id = id,
+            name = str("name"),
+            realName = str("realName"),
+            birthDate = str("birthDate"),
+            gender = str("gender"),
+            personaNote = str("personaNote"),
+            relations = relations,
+        )
+        return "档案已保存"
+    }
+
+    private suspend fun enrollVoiceprintWav(app: TravelApp, name: String, wavBase64: String, note: String): String {
+        if (name.isBlank()) return "请先填写成员称呼"
+        if (wavBase64.isBlank()) return "没有收到录音数据"
+        val wav = runCatching { Base64.decode(wavBase64, Base64.DEFAULT) }
+            .getOrElse { return "录音数据格式错误" }
+        val pcm = com.lvyoubao.app.ui.common.AudioSegmentFilter.readWavPcm16(wav)
+            ?: return "录音不是有效的 WAV 格式，请用浏览器录音后重试"
+        val r = app.speakerRecognizer.enrollFromPcm16(name.trim(), pcm, note.trim().ifBlank { null })
+        return r.fold(
+            onSuccess = { "已录入「${it.name}」，现有 ${it.embeddings.size} 条声样（同名声样自动合并）" },
+            onFailure = { it.message ?: "录入失败" },
+        )
+    }
 
     private fun runTestProvider(req: WebTestProviderReq): WebApiResult {
         val base = req.baseUrl.trim().trimEnd('/')
