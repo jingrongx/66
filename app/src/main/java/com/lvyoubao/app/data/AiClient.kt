@@ -7,13 +7,11 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -68,6 +66,9 @@ fun normalizeConversation(messages: List<OutMessage>): List<OutMessage> {
 class AiClient(private val settings: AiSettings) {
 
     private val json = Json { ignoreUnknownKeys = true }
+
+    /** 服务端风控拒答时的统一话术（流式/非流式共用） */
+    private val refusalMessage = "⚠️ 该提问涉及内容安全风控限制，模型已拦截并拒答。"
 
     /**
      * v0.9.22：HTTP 客户端改成**进程级共享**。
@@ -468,7 +469,7 @@ class AiClient(private val settings: AiSettings) {
     /** deepseek_web_search 参数（{"query": "..."} 或 {"search_query": "..."}）→ 检索结果格式化文本 */
     private fun webSearchToolOutput(argumentsJson: String): String = kotlinx.coroutines.runBlocking {
         val args = runCatching { json.parseToJsonElement(argumentsJson.ifBlank { "{}" }).jsonObject }.getOrNull()
-        val arg = { key: String -> args?.get(key)?.let { runCatching { it.jsonPrimitive.content }.getOrNull() } }
+        val arg = { key: String -> args?.get(key)?.asScalar() }
         val query = arg("query") ?: arg("search_query") ?: arg("q") ?: argumentsJson.take(64)
         val results = runCatching { search(query.take(128)) }.getOrDefault(emptyList())
         if (results.isEmpty()) {
@@ -488,7 +489,7 @@ class AiClient(private val settings: AiSettings) {
     /** deepseek_read_url 参数（{"url": "..."} / {"link": "..."}）→ 网页标题+正文（截 8000 字） */
     private fun readUrlToolOutput(argumentsJson: String): String = kotlinx.coroutines.runBlocking {
         val args = runCatching { json.parseToJsonElement(argumentsJson.ifBlank { "{}" }).jsonObject }.getOrNull()
-        val arg = { key: String -> args?.get(key)?.let { runCatching { it.jsonPrimitive.content }.getOrNull() } }
+        val arg = { key: String -> args?.get(key)?.asScalar() }
         val url = arg("url") ?: arg("link") ?: return@runBlocking "缺少 url 参数"
         val article = fetchUrlWithDeepSeek(url) ?: FreeWebSearch.fetchUrlContent(url)
         ?: return@runBlocking "网页读取失败：$url。请据实告诉用户打不开该链接。"
@@ -510,7 +511,7 @@ class AiClient(private val settings: AiSettings) {
         }
         Regex("<tool_(\\w+)>\\s*(\\{[\\s\\S]*?\\})\\s*</tool_\\1>").find(content)?.let { m ->
             val o = runCatching { json.parseToJsonElement(m.groupValues[2]).jsonObject }.getOrNull() ?: return null
-            val name = o["name"]?.let { r -> runCatching { r.jsonPrimitive.content }.getOrNull() } ?: return null
+            val name = o.strOrNull("name") ?: return null
             val args = o["arguments"]?.toString() ?: "{}"
             return name to args
         }
@@ -639,8 +640,6 @@ class AiClient(private val settings: AiSettings) {
                     put("tools", toolList)
                 }
             }
-            // 思考模型偶发退化：连吐 null 的重复循环——提前掐断，别让垃圾流满整屏
-            put("stop", buildJsonArray { add("nullnull") })
         }.toString()
         val request = Request.Builder()
             .url("$baseUrl/chat/completions")
@@ -652,16 +651,15 @@ class AiClient(private val settings: AiSettings) {
             if (!response.isSuccessful) throw ApiException(mapError(response.code, bodyText), response.code)
             val parsedObj = json.parseToJsonElement(bodyText).jsonObject
             val firstChoice = (parsedObj["choices"] as? JsonArray)?.firstOrNull()?.jsonObject
-            val finishReason = (firstChoice?.get("finish_reason") as? JsonPrimitive)?.content
-            val stopReason = (parsedObj["stop_reason"] as? JsonPrimitive)?.content
+            val finishReason = firstChoice.strOrNull("finish_reason")
+            val stopReason = parsedObj.strOrNull("stop_reason")
             if (finishReason == "refusal" || stopReason == "refusal") {
-                val refusalMsg = "⚠️ 该提问涉及内容安全风控限制，模型已拦截并拒答。"
                 return ChatTurn(
-                    content = refusalMsg,
+                    content = refusalMessage,
                     toolCalls = emptyList(),
                     rawAssistant = buildJsonObject {
                         put("role", "assistant")
-                        put("content", refusalMsg)
+                        put("content", refusalMessage)
                     },
                 )
             }
@@ -723,8 +721,6 @@ class AiClient(private val settings: AiSettings) {
                     put("tools", toolList)
                 }
             }
-            // 思考模型偶发退化：连吐 null 的重复循环——提前掐断，别让垃圾流满整屏
-            put("stop", buildJsonArray { add("nullnull") })
         }.toString()
         val request = Request.Builder()
             .url("$baseUrl/chat/completions")
@@ -751,61 +747,35 @@ class AiClient(private val settings: AiSettings) {
                 if (line.isBlank() || !line.startsWith("data:")) continue
                 val payload = line.removePrefix("data:").trim()
                 if (payload == "[DONE]") break
-                val obj = runCatching { json.parseToJsonElement(payload).jsonObject }.getOrNull() ?: continue
-                (obj["usage"] as? JsonObject)?.get("server_tool_use")?.let { stu ->
-                    if (stu is JsonObject) {
-                        val get = { key: String ->
-                            (stu[key] as? kotlinx.serialization.json.JsonPrimitive)?.content?.toIntOrNull() ?: 0
-                        }
-                        serverSearches[0] += get("tool_search")
-                        serverSearches[1] += get("tool_fetch")
-                        serverSearches[2] += get("tool_image_search")
-                    }
+                val ev = parseStreamLine(payload) ?: continue
+                ev.serverToolUse?.let { stu ->
+                    serverSearches[0] += stu[0]
+                    serverSearches[1] += stu[1]
+                    serverSearches[2] += stu[2]
                 }
-                val choice = (obj["choices"] as? JsonArray)?.firstOrNull()?.jsonObject ?: continue
-                val delta = choice["delta"] as? JsonObject ?: continue
-
                 // 标题回调（DeepSeek title: enabled）
-                val titleCandidate = (delta["title"] as? kotlinx.serialization.json.JsonPrimitive)?.content
-                    ?: (choice["title"] as? kotlinx.serialization.json.JsonPrimitive)?.content
-                    ?: (obj["title"] as? kotlinx.serialization.json.JsonPrimitive)?.content
-                if (!titleCandidate.isNullOrBlank()) {
-                    onTitle?.invoke(titleCandidate.trim())
-                }
-
+                ev.title?.let { onTitle?.invoke(it) }
                 // 内容安全风控拦截（finish_reason 或 stop_reason 为 refusal）
-                val finishReason = (choice["finish_reason"] as? kotlinx.serialization.json.JsonPrimitive)?.content
-                val stopReason = (obj["stop_reason"] as? kotlinx.serialization.json.JsonPrimitive)?.content
-                val refusal = (delta["refusal"] as? kotlinx.serialization.json.JsonPrimitive)?.content
-                if (finishReason == "refusal" || stopReason == "refusal" || !refusal.isNullOrBlank()) {
+                if (ev.refused) {
                     isRefused = true
-                    val refusalMsg = "⚠️ 该提问涉及内容安全风控限制，模型已拦截并拒答。"
                     contentBuf.clear()
-                    contentBuf.append(refusalMsg)
-                    onContent?.invoke(refusalMsg)
+                    contentBuf.append(refusalMessage)
+                    onContent?.invoke(refusalMessage)
                     break
                 }
-
-                (delta["reasoning_content"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.let { r ->
-                    if (r.isNotEmpty()) {
-                        reasoningBuf.append(r)
-                        onReasoning?.invoke(r)
-                    }
+                ev.reasoning?.let { r ->
+                    reasoningBuf.append(r)
+                    onReasoning?.invoke(r)
                 }
-                (delta["content"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.let { s ->
-                    if (s.isNotEmpty()) {
-                        contentBuf.append(s)
-                        onContent?.invoke(s)
-                    }
+                ev.content?.let { s ->
+                    contentBuf.append(s)
+                    onContent?.invoke(s)
                 }
-                (delta["tool_calls"] as? JsonArray)?.forEach { el ->
-                    val o = el.jsonObject
-                    val idx = (o["index"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.toIntOrNull() ?: 0
-                    val acc = toolAccs.getOrPut(idx) { ToolAcc() }
-                    (o["id"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.let { if (it.isNotEmpty()) acc.id = it }
-                    val fn = o["function"] as? JsonObject
-                    (fn?.get("name") as? kotlinx.serialization.json.JsonPrimitive)?.content?.let { if (it.isNotEmpty()) acc.name = it }
-                    (fn?.get("arguments") as? kotlinx.serialization.json.JsonPrimitive)?.content?.let { if (it.isNotEmpty()) acc.args.append(it) }
+                for (tc in ev.toolCalls) {
+                    val acc = toolAccs.getOrPut(tc.index) { ToolAcc() }
+                    if (tc.id.isNotEmpty()) acc.id = tc.id
+                    if (tc.name.isNotEmpty()) acc.name = tc.name
+                    acc.args.append(tc.arguments)
                 }
             }
             val toolCalls = toolAccs.toSortedMap().values
@@ -839,14 +809,31 @@ class AiClient(private val settings: AiSettings) {
     }
 
     /**
+     * 流式单轮里一行的增量（[parseStreamLine] 的产物；纯数据，单独可测）。
+     * 正文/思考字段只装字符串字面量：缺失、JSON null、空串都是 null——
+     * DeepSeek 思考模式的流里开头块和每个思考增量带 `"content": null`、每个正文增量带
+     * `"reasoning_content": null`，它们是 JSON null 不是文字。
+     */
+    internal class StreamEvent(
+        val content: String?,
+        val reasoning: String?,
+        val title: String?,                    // 本行携带的会话标题（已去首尾空白）
+        val refused: Boolean,                  // finish_reason / stop_reason / refusal 任一表示风控拒答
+        val toolCalls: List<ToolCallDelta> = emptyList(),
+        val serverToolUse: IntArray? = null,   // 本行 usage 里的 [检索, 抓取, 图片搜索]
+    )
+
+    internal class ToolCallDelta(val index: Int, val id: String, val name: String, val arguments: String)
+
+    /**
      * 从 JSON 信封里增量剥 "answer" 字段的值流给界面。
      * 若开头就不是 JSON（模型走了纯文本兜底），整段原文直接流出去。
      */
-    private class AnswerFieldStreamer(val sink: ((String) -> Unit)?) {
+    internal class AnswerFieldStreamer(val sink: ((String) -> Unit)?) {
         private val content = StringBuilder()
-        private var emitted = 0
+        private var emitted = 0   // 已流出的**清洗后**字符数
         private var mode = 0   // 0=探测中 1=JSON answer 值流 2=纯文本流 3=文本工具调用（整体抑制）
-        private var garbageEnd = -1   // answer 值开头的退化垃圾长度（-1=未定形）
+        private var bodyStart = 0   // 纯文本流里正文在 content 里的起点（前面是被剥掉的字段头/围栏）
 
         fun feed(delta: String) {
             if (sink == null) return
@@ -855,10 +842,6 @@ class AiClient(private val settings: AiSettings) {
             if (mode == 0) {
                 val trimmed = s.trimStart()
                 if (trimmed.isEmpty()) return
-                // 前缀退化垃圾押住：null 是逐字到达的（n→nu→nul→null→…→nullnull），
-                // 半截状态（n/nu/nul）不匹配垃圾模式但不能急着定模式——等它拐弯（不是
-                // nullnull 模板的前缀）再决定 JSON/纯文本通道，并从垃圾之后开始算正文
-                if (holdingDegeneratePrefix(trimmed)) return
                 // 漏写花括号的信封字段头（"answer": / answer：）也是逐字到达的，定形前押住；
                 // Markdown 代码围栏（```json）同理——不剥围栏整段信封会走纯文本通道，
                 // 字段名 "answer" 原样漏上屏、被 TTS 念出 "answer"
@@ -869,18 +852,18 @@ class AiClient(private val settings: AiSettings) {
                 // generateOnce 识别后会执行工具并重发，下一轮的流式才是真回答
                 if (trimmed.startsWith("<tool_", ignoreCase = true)) { mode = 3; return }
                 val quotedHead = QUOTED_ANSWER_HEAD.find(trimmed)
-                val g = DEGENERATE_PREFIX.find(trimmed)
-                    ?: quotedHead   // 带引号的字段头按 JSON 信封处理（多半只是漏了左花括号）
-                    ?: ENVELOPE_HEAD.find(trimmed)
-                    ?: FENCE_HEAD.find(trimmed)
-                val body = if (g != null) trimmed.substring(g.value.length) else trimmed
+                // 带引号的字段头按 JSON 信封处理（多半只是漏了左花括号）
+                val head = quotedHead ?: ENVELOPE_HEAD.find(trimmed) ?: FENCE_HEAD.find(trimmed)
+                val body = if (head != null) trimmed.substring(head.value.length) else trimmed
                 mode = if (body.startsWith("{") || quotedHead != null) 1 else 2
-                if (mode == 2 && g != null) emitted = s.length - body.length
+                if (mode == 2) bodyStart = s.length - body.length
             }
             if (mode == 3) return
             if (mode == 2) {
-                // 流式阶段同步清 ** / 反引号（终稿 parseReply 还会全量清一遍），避免星号在生成中一闪而过
-                val clean = stripStreamMarkdown(s)
+                // 流式阶段同步清 ** / 反引号（终稿 parseReply 还会全量清一遍），避免星号在生成中一闪而过。
+                // 只拿正文来清洗、按清洗后的长度计 emitted：以前拿整段（含字段头）清洗却按原文下标截取，
+                // 头里的 ``` 被清掉后下标错位，正文开头几个字就发不出去
+                val clean = stripStreamMarkdown(s.substring(bodyStart))
                 if (clean.length > emitted) {
                     sink.invoke(clean.substring(emitted))
                     emitted = clean.length
@@ -889,15 +872,7 @@ class AiClient(private val settings: AiSettings) {
             }
             // JSON 模式：answer 值可以未闭合（流式增长），贪婪匹配到当前末尾
             val m = ANSWER_FIELD.find(s) ?: return
-            val raw = unescapeJson(m.groupValues[1])
-            val clean = stripStreamMarkdown(raw)
-            // 退化垃圾押后：模型偶发在 answer 值开头连吐 null（同样逐字到达，半截状态也要押住），
-            // 垃圾没定形前一个字都不发，定形后从垃圾末尾开始发——前缀稳定，已发文字不会被改写
-            if (garbageEnd < 0) {
-                if (holdingDegeneratePrefix(clean)) return
-                garbageEnd = DEGENERATE_PREFIX.find(clean)?.value?.length ?: 0
-                if (garbageEnd > emitted) emitted = garbageEnd
-            }
+            val clean = stripStreamMarkdown(unescapeJson(m.groupValues[1]))
             if (clean.length > emitted) {
                 sink.invoke(clean.substring(emitted))
                 emitted = clean.length
@@ -909,24 +884,9 @@ class AiClient(private val settings: AiSettings) {
          * 押着一个不发（前缀稳定，已发出的文字不会被改写）。行首 # 等交给终稿统一清理。
          */
         private fun stripStreamMarkdown(s: String): String {
-            // 连排 null 是模型的退化输出（深度思考下常见），流式阶段就整段清掉，别让它滚上屏
-            var t = s.replace(Regex("(?i)(\\s*null\\s*){3,}"), "\n\n")
-                .replace("**", "").replace("`", "")
+            var t = s.replace("**", "").replace("`", "")
             if (t.endsWith("*")) t = t.dropLast(1)
             return t
-        }
-
-        /**
-         * 退化垃圾是否仍在「未定形」阶段（押住不发）：null 逐字到达（n→nu→nul→null→nulln→…），
-         * 每个半截状态都可能是垃圾的开头，也可能是正常正文——只有当文本拐弯（不再是
-         * nullnull 模板的前缀）或完整匹配垃圾模式时才定形。
-         */
-        private fun holdingDegeneratePrefix(t: String): Boolean {
-            val s = t.trimStart()
-            if (s.isEmpty()) return true
-            val low = s.lowercase()
-            if (low.length <= 12 && "nullnullnull".startsWith(low)) return true
-            return DEGENERATE_PREFIX.matches(low)
         }
 
         /**
@@ -960,8 +920,6 @@ class AiClient(private val settings: AiSettings) {
         companion object {
             // "answer":"...（可未闭合）——值部分贪婪匹配到当前位置
             private val ANSWER_FIELD = Regex("\"answer\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)")
-            // answer 值开头的退化垃圾：连吐 null（2 连以上）+ 可能粘着的字段头尾巴（er":"），只锚定开头
-            private val DEGENERATE_PREFIX = Regex("(?i)^\\s*null{2,}[a-z]{0,6}[\"“”]{0,2}[:：]{0,2}[\"“”]{0,2}")
             // 漏写左花括号的信封：带引号的 "answer": 按信封通道处理，裸 answer: 按纯文本剥头
             private val QUOTED_ANSWER_HEAD = Regex("(?i)^\\s*\"answer\"\\s*[:：]\\s*")
             private val ENVELOPE_HEAD = Regex("(?i)^\\s*answer\\s*[:：]\\s*")
@@ -1022,7 +980,8 @@ class AiClient(private val settings: AiSettings) {
         }
     }
 
-    private fun parseReply(content: String): AssistantReply {
+    /** 模型回复 → 回答卡；纯函数（不碰网络和 Android API），单独可测 */
+    internal fun parseReply(content: String): AssistantReply {
         // 终稿兜底：先剥掉违规的工具调用标签，别让调用文本混进卡片或被播报
         val content = stripToolCallText(content)
         val start = content.indexOf('{')
@@ -1043,9 +1002,9 @@ class AiClient(private val settings: AiSettings) {
                     ?.let { stripMarkdown(it) }
                 val mapOk = normalizeMapIntent(parsed.map)
                 if (parsed.answer.isNotBlank() || parsed.steps.any { it.isNotBlank() }) {
-                    // 清洗后若整个 answer 退化为空（模型把 answer 写成连排 null 的退化输出），
+                    // 清洗后若整个 answer 只剩空白（answer 里只写了 Markdown 标记之类），
                     // 绝不把空卡片摆给用户，给一句诚实的重试提示
-                    val safeAnswer = stripDegenerateNulls(mergeWithOutside(stripMarkdown(parsed.answer.trim()), outside))
+                    val safeAnswer = mergeWithOutside(stripMarkdown(parsed.answer.trim()), outside)
                         .ifBlank { DEGENERATE_ANSWER }
                     return parsed.copy(
                         answer = safeAnswer,
@@ -1073,7 +1032,7 @@ class AiClient(private val settings: AiSettings) {
             // 严格解析失败：模型的 JSON 字符串值里常有未转义引号（如 搜"赣运"），
             // 按字段边界把 answer/steps/action/map 抠出来，绝不把整段裸 JSON 当回答摆给用户
             lenientReply(content.substring(start, end + 1))?.let {
-                val safe = stripDegenerateNulls(mergeWithOutside(it.answer, outside)).ifBlank { DEGENERATE_ANSWER }
+                val safe = mergeWithOutside(it.answer, outside).ifBlank { DEGENERATE_ANSWER }
                 return it.copy(answer = safe)
             }
         }
@@ -1081,15 +1040,15 @@ class AiClient(private val settings: AiSettings) {
         // 识别出来转成真正的地图意图，别把裸 JSON 显示给用户
         val bareIntent = runCatching {
             val o = json.parseToJsonElement(content.trim()).jsonObject
-            val type = o["type"]?.jsonPrimitive?.content.orEmpty()
-            val keyword = o["keyword"]?.jsonPrimitive?.content.orEmpty()
-            val destination = o["destination"]?.jsonPrimitive?.content.orEmpty()
+            val type = o.strOrNull("type").orEmpty()
+            val keyword = o.strOrNull("keyword").orEmpty()
+            val destination = o.strOrNull("destination").orEmpty()
             val isRoute = type.equals("route", true) || type == "路线" || type == "导航"
             if ((isRoute && destination.isNotBlank()) || (!isRoute && keyword.isNotBlank())) {
                 MapIntent(
                     type = if (isRoute) "route" else "place",
                     keyword = keyword.trim(),
-                    origin = o["origin"]?.jsonPrimitive?.content.orEmpty().trim(),
+                    origin = o.strOrNull("origin").orEmpty().trim(),
                     destination = destination.trim(),
                 )
             } else null
@@ -1102,31 +1061,18 @@ class AiClient(private val settings: AiSettings) {
             )
         }
         // 模型没按 JSON 输出（或 JSON 里没有实际内容）时兜底：整段当回答（同样清 Markdown），交给规则校验层标记
-        return AssistantReply(answer = stripDegenerateNulls(stripMarkdown(content.trim())).ifBlank { DEGENERATE_ANSWER })
+        return AssistantReply(answer = stripMarkdown(content.trim()).ifBlank { DEGENERATE_ANSWER })
     }
 
     /** 信封外的正文捡回来并进 answer（表格/长正文不再被静默丢弃） */
     private fun mergeWithOutside(answer: String, outside: String): String {
-        // 模型在深度思考下偶尔在信封输出完后继续退化吐一串 null——
-        // 先把 null 串清掉再看有没有真正文，别把垃圾当正文合并（此前必现的「nullnullnull…」来源）
-        val cleaned = outside.replace(Regex("(?i)null"), "").trim()
+        val cleaned = outside.trim()
         if (cleaned.isEmpty()) return answer
         val merged = stripMarkdown(cleaned)
         if (merged.isEmpty()) return answer
         if (answer.isEmpty()) return merged
         return "$answer\n\n$merged"
     }
-
-        /** 连排 null 是模型的退化输出（深度思考下常见），从回答正文里整段清掉 */
-    private fun stripDegenerateNulls(s: String): String {
-        // 值开头的退化垃圾（如 "nullnuller\":\""：2 连 null + 粘回来的字段头尾巴）先剥掉
-        var t = s.replace(Regex("(?i)^[\\s]*null{2,}[a-z]{0,6}[\"“”]{0,2}[:：]{0,2}[\"“”]{0,2}\\s*"), "")
-        t = t.replace(Regex("(?i)(\\s*null\\s*){3,}"), "\n\n")
-        // 整个 answer 只剩 null 堆叠（退化输出）→ 清成空，交给上层兜底
-        if (t.matches(Regex("(?is)[\\s,，。]*(null[\\s,，。]*)+"))) t = ""
-        return t.trim()
-    }
-
 
     /** map 意图归一：route 要有终点、place 要有关键词，中英写法统一成 place/route */
     private fun normalizeMapIntent(m: MapIntent?): MapIntent? {
@@ -1207,9 +1153,8 @@ class AiClient(private val settings: AiSettings) {
     }
 
     /** 兜底读取思考模型放在 reasoning_content 里的正文（部分服务商在 content 留空时用） */
-    private fun extractReasoning(rawAssistant: JsonElement): String? = runCatching {
-        (rawAssistant as? JsonObject)?.get("reasoning_content")?.jsonPrimitive?.content
-    }.getOrNull()
+    private fun extractReasoning(rawAssistant: JsonElement): String? =
+        (rawAssistant as? JsonObject).strOrNull("reasoning_content")
 
     private fun extractErrorMessage(bodyText: String): String? = runCatching {
         json.decodeFromString<ApiErrorBody>(bodyText).error?.message
@@ -1269,6 +1214,52 @@ class AiClient(private val settings: AiSettings) {
 
         /** answer 被清洗成空时的诚实提示：绝不把空卡片摆给用户（也是自动重试的触发标记） */
         internal val DEGENERATE_ANSWER = "这句我没答上来，请再问一次或换个问法。"
+
+        /**
+         * 解析流式响应里一行 SSE 的 data 载荷（已去掉 "data:" 前缀、排除 [DONE]）。
+         * 字段一律经 [asString]/[asScalar] 读取——只认字面量，JSON null 不当成文字
+         * （DeepSeek 思考模式每行都带 `"content": null` 或 `"reasoning_content": null`，见 [StreamEvent]）。
+         * 不是合法 JSON、或没有 choices[0].delta 的行返回 null（调用方跳过）。
+         */
+        internal fun parseStreamLine(payload: String): StreamEvent? {
+            val obj = runCatching { Json.Default.parseToJsonElement(payload).jsonObject }.getOrNull() ?: return null
+            val choice = (obj["choices"] as? JsonArray)?.firstOrNull()?.jsonObject ?: return null
+            val delta = choice["delta"] as? JsonObject ?: return null
+            // 服务端联网工具用量（usage.server_tool_use，官方文档字段）：模型"到底搜没搜"的权威计数，
+            // tool_calls 里不会出现这类工具，只能从这里观测
+            val serverToolUse = ((obj["usage"] as? JsonObject)?.get("server_tool_use") as? JsonObject)?.let { stu ->
+                intArrayOf(
+                    stu["tool_search"].asScalar()?.toIntOrNull() ?: 0,
+                    stu["tool_fetch"].asScalar()?.toIntOrNull() ?: 0,
+                    stu["tool_image_search"].asScalar()?.toIntOrNull() ?: 0,
+                )
+            }
+            val toolCalls = (delta["tool_calls"] as? JsonArray)?.mapNotNull { el ->
+                val o = el as? JsonObject ?: return@mapNotNull null
+                val fn = o["function"] as? JsonObject
+                ToolCallDelta(
+                    index = o["index"].asScalar()?.toIntOrNull() ?: 0,
+                    id = o.strOrNull("id").orEmpty(),
+                    name = fn.strOrNull("name").orEmpty(),
+                    arguments = fn.strOrNull("arguments").orEmpty(),
+                )
+            }.orEmpty()
+            // 会话标题可能挂在 delta / choice / 顶层任一处（DeepSeek title: enabled）
+            val title = (delta.strOrNull("title") ?: choice.strOrNull("title") ?: obj.strOrNull("title"))
+                ?.trim()?.takeIf { it.isNotEmpty() }
+            // 内容安全风控：finish_reason / stop_reason 为 refusal，或 delta 带 refusal 文本
+            val refused = choice.strOrNull("finish_reason") == "refusal" ||
+                obj.strOrNull("stop_reason") == "refusal" ||
+                !delta.strOrNull("refusal").isNullOrBlank()
+            return StreamEvent(
+                content = delta.strOrNull("content")?.takeIf { it.isNotEmpty() },
+                reasoning = delta.strOrNull("reasoning_content")?.takeIf { it.isNotEmpty() },
+                title = title,
+                refused = refused,
+                toolCalls = toolCalls,
+                serverToolUse = serverToolUse,
+            )
+        }
 
         /**
          * 联网能力声明（动态拼进系统提示词）：仅 DeepSeek 官方且开了联网时返回。

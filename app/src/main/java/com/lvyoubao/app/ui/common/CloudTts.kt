@@ -44,6 +44,10 @@ object CloudTts {
     var lastFailure: String? = null
         private set
 
+    /** 上次合成成功的音色：服务端不认的格式每次都要先撞一个 400 再换，记住后下次直接用对的 */
+    @Volatile
+    private var lastGoodVoice: String? = null
+
     private val json = Json { encodeDefaults = true; ignoreUnknownKeys = true }
 
     @Serializable
@@ -68,7 +72,15 @@ object CloudTts {
             cacheDir.mkdirs()
             // 毫秒级文件名在并行合成时会撞名（笔顺卡逐笔合成），用系统唯一临时文件
             val out = File.createTempFile("tts_cld_", ".mp3", cacheDir)
-            for (voice in VOICE_CANDIDATES) {
+            // 上次成功的音色排到最前：候选第一个（speech:anna）眼下固定被拒，每次都先撞一个 400
+            // 再换，等于每句白等一个往返（2026-12-14 真机日志连续两次）
+            val good = lastGoodVoice
+            val candidates = if (good != null && good in VOICE_CANDIDATES) {
+                listOf(good) + VOICE_CANDIDATES.filter { it != good }
+            } else {
+                VOICE_CANDIDATES
+            }
+            for (voice in candidates) {
                 val (file, tryNext) = runCatching {
                     attempt(body, out, apiKey, voice)
                 }.getOrElse { e ->
@@ -77,11 +89,14 @@ object CloudTts {
                     null to false
                 }
                 if (file != null) {
+                    lastGoodVoice = voice
                     lastFailure = null
                     return@withContext file
                 }
                 if (!tryNext) break
-                ttsLog("CloudTts 换音色重试：$voice → ${VOICE_CANDIDATES.getOrNull(VOICE_CANDIDATES.indexOf(voice) + 1)}")
+                candidates.getOrNull(candidates.indexOf(voice) + 1)?.let { next ->
+                    ttsLog("CloudTts 换音色重试：$voice → $next")
+                }
             }
             return@withContext null
         }

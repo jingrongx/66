@@ -490,11 +490,14 @@ object TtsPlayer {
                     speakWithSystem(context, parts.drop(i).joinToString(""), myGen, reason)
                     return@launch
                 }
-                val ok = playFileAwait(file, myGen)
+                val outcome = playSynthesizedFile(file, myGen)
                 runCatching { file.delete() }
                 if (myGen != generation) return@launch
-                if (!ok) {
-                    speakWithSystem(context, parts.drop(i + 1).joinToString(""), myGen)
+                if (!outcome.complete) {
+                    // 没出过声的当前段也要交给兜底：以前一律从下一段读起，整段合成成功却起播失败时
+                    // 兜底文本是空的（v0.9.122 真机日志「落系统 TTS 兜底（0 字）」），一个字都没播
+                    val rest = parts.drop(if (outcome.started) i + 1 else i).joinToString("")
+                    speakWithSystem(context, rest, myGen)
                     return@launch
                 }
             }
@@ -542,7 +545,7 @@ object TtsPlayer {
     /**
      * 播一个已合成好的文件：解码成 PCM、掐掉首尾静音后**续写进同一个音轨**，
      * 与上一句无缝相接（旧实现每句新建 MediaPlayer，句间固定空出 0.5~1 秒）。
-     * 没有流水线会话时（普通 speak() 链路）仍走单文件播放。
+     * 没有流水线会话时（普通 speak() 链路）走 [playSynthesizedFile]。
      */
     suspend fun playPrepared(file: File, gen: Int, text: String? = null): Boolean {
         if (gen != generation) {
@@ -550,7 +553,7 @@ object TtsPlayer {
             return false
         }
         markEchoRisk(text)
-        val s = sink ?: return playFileAwait(file, gen)
+        val s = sink ?: return playSynthesizedFile(file, gen).complete
         // 解码和阻塞写入都不能占主线程（AudioTrack 缓冲满时 write 会等）
         return withContext(Dispatchers.IO) {
             val clip = decodeMp3File(file)
@@ -558,33 +561,78 @@ object TtsPlayer {
                 // 解码失败（极少见）：先把共用音轨里排队的音频放完再回退单文件播放，
                 // 否则两条音轨会同时出声、叠成一团
                 s.awaitDrained()
-                return@withContext playFileAwait(file, gen)
+                return@withContext playFileAwait(file, gen).complete
             }
-            val pcm = trimSilence(clip)
-            if (pcm.isEmpty()) {
-                ttsLog("整段音频全是静音，已丢弃")
-                return@withContext true
+            writeClip(clip, s, gen)
+        }
+    }
+
+    /** 解码好的一段 PCM：掐首尾静音、淡入淡出，写进共用音轨直到整段写完（在 IO 线程调用） */
+    private suspend fun writeClip(clip: PcmClip, s: SpeechSink, gen: Int): Boolean {
+        val pcm = trimSilence(clip)
+        if (pcm.isEmpty()) {
+            ttsLog("整段音频全是静音，已丢弃")
+            return true
+        }
+        // 段首段尾做几毫秒淡入淡出：句与句是两段独立合成的 PCM，直接首尾相接时波形在
+        // 接缝处可能是个陡台阶，放大出来就是一声"啪"——听感上被当成某个字破了。
+        applyEdgeFade(pcm, clip.channels, clip.sampleRate, fadeInMs = 4, fadeOutMs = 10)
+        s.ensureTrack(clip.sampleRate, clip.channels)
+        if (!s.formatMatches(clip.sampleRate, clip.channels)) {
+            // 声道数变了：上采样只按声道交错排布，声道对不上会彻底错位（刺耳破音）。
+            // 正常不会发生（Edge 固定单声道），真出现就先记清楚，便于定位。
+            ttsLog("段声道数与音轨不一致：${clip.channels}ch（轨道 ${s.channelCount}ch），已按轨道格式写入")
+        }
+        var off = 0
+        while (off < pcm.size) {
+            if (gen != generation || !s.alive) return false
+            val w = s.writePcm(pcm, off, pcm.size - off, clip.sampleRate)
+            if (w <= 0) return false
+            off += w
+        }
+        // 这一句写完：短句可能没攒到预滚量，兜底起播（否则要等下一句才出声）
+        s.ensureStarted()
+        s.reportSegment("句")
+        return true
+    }
+
+    /**
+     * 没有流水线会话时播一个合成好的文件（普通 speak() 链路、提示音、兜底朗读）。
+     *
+     * MP3 等压缩格式照旧交给 MediaPlayer（这条老链路在这台机器上一直是它）。PCM WAV 不需要解码器，
+     * 直接走自家 [SpeechSink]：系统 MediaPlayer 对流式 WAV 头挑食——v0.9.122 真机上 DeepSeek TTS
+     * 合成成功三次，MediaPlayer 五次全部 Prepare failed。共用音轨这条链是整天在跑的。
+     * WAV 解码不了（非 16-bit）才退回 MediaPlayer。
+     */
+    private suspend fun playSynthesizedFile(file: File, gen: Int): PlayOutcome {
+        val isWav = runCatching {
+            file.inputStream().use { ins ->
+                val head = ByteArray(12)
+                ins.read(head) >= 12 && WavFile.isWav(head)
             }
-            // 段首段尾做几毫秒淡入淡出：句与句是两段独立合成的 PCM，直接首尾相接时波形在
-            // 接缝处可能是个陡台阶，放大出来就是一声"啪"——听感上被当成某个字破了。
-            applyEdgeFade(pcm, clip.channels, clip.sampleRate, fadeInMs = 4, fadeOutMs = 10)
-            s.ensureTrack(clip.sampleRate, clip.channels)
-            if (!s.formatMatches(clip.sampleRate, clip.channels)) {
-                // 声道数变了：上采样只按声道交错排布，声道对不上会彻底错位（刺耳破音）。
-                // 正常不会发生（Edge 固定单声道），真出现就先记清楚，便于定位。
-                ttsLog("段声道数与音轨不一致：${clip.channels}ch（轨道 ${s.channelCount}ch），已按轨道格式写入")
-            }
-            var off = 0
-            while (off < pcm.size) {
-                if (gen != generation || !s.alive) return@withContext false
-                val w = s.writePcm(pcm, off, pcm.size - off, clip.sampleRate)
-                if (w <= 0) return@withContext false
-                off += w
-            }
-            // 这一句写完：短句可能没攒到预滚量，兜底起播（否则要等下一句才出声）
-            s.ensureStarted()
-            s.reportSegment("句")
-            true
+        }.getOrDefault(false)
+        val clip = if (isWav) withContext(Dispatchers.IO) { decodeMp3File(file) } else null
+        return if (clip != null) playViaTrack(clip, gen) else playFileAwait(file, gen)
+    }
+
+    /** 单段 PCM 起一条一次性音轨播完（期间挂在 [sink] 上，stop() 照常能把它掐掉） */
+    private suspend fun playViaTrack(clip: PcmClip, gen: Int): PlayOutcome {
+        val s = SpeechSink(
+            isCurrent = { gen == generation },
+            onStarted = {
+                if (gen == generation && _state.value is State.Loading) _state.value = State.Speaking
+            },
+        )
+        sink = s
+        try {
+            // 解码和阻塞写入都不能占主线程（AudioTrack 缓冲满时 write 会等）
+            val written = withContext(Dispatchers.IO) { writeClip(clip, s, gen) }
+            if (!written) return PlayOutcome(complete = false, started = s.hasStarted)
+            s.awaitDrained()
+            return PlayOutcome(complete = gen == generation, started = s.hasStarted)
+        } finally {
+            s.abort()
+            if (sink === s) sink = null
         }
     }
 
@@ -849,11 +897,14 @@ object TtsPlayer {
         return candidate
     }
 
-    private suspend fun playFileAwait(file: File, gen: Int): Boolean {
+    /** 单段播放结果：complete=整段播完且没被新一轮接管；started=是否真的出过声（没出过声的段兜底时要重读） */
+    private class PlayOutcome(val complete: Boolean, val started: Boolean)
+
+    private suspend fun playFileAwait(file: File, gen: Int): PlayOutcome {
         return withContext(Dispatchers.Main) {
             // 开播前最后核对一次代次（和 stop()/speak() 同在主线程执行，此检查无竞态窗口）：
             // 已被接管的旧流水线到此为止，一个音都不许出
-            if (gen != generation) return@withContext false
+            if (gen != generation) return@withContext PlayOutcome(complete = false, started = false)
 
             var activeUseVoice = activeAudioStreamType() == AudioManager.STREAM_VOICE_CALL
             var mp: MediaPlayer? = null
@@ -892,8 +943,9 @@ object TtsPlayer {
                     break
                 }
             }
-            var active = mp ?: return@withContext false
-            if (!started) return@withContext false
+            val notStarted = PlayOutcome(complete = false, started = false)
+            var active = mp ?: return@withContext notStarted
+            if (!started) return@withContext notStarted
 
             try {
                 var lastPos = -1
@@ -937,7 +989,7 @@ object TtsPlayer {
                 runCatching { active.release() }
                 if (player === active) player = null
             }
-            gen == generation
+            PlayOutcome(complete = gen == generation, started = started)
         }
     }
 
@@ -1074,6 +1126,9 @@ object TtsPlayer {
 
         /** 轨道声道数（判断某一段能不能原样写进去） */
         val channelCount: Int get() = channels
+
+        /** 这条音轨是否真的起播过（没起播过的段，兜底朗读要从它开始） */
+        val hasStarted: Boolean get() = synchronized(trackLock) { started }
 
         @Volatile var alive = true
             private set
@@ -1401,15 +1456,8 @@ object TtsPlayer {
         return try {
             val data = file.readBytes()
             if (data.isEmpty()) return null
-            // DeepSeek TTS 只返回 wav/pcm，不是 mp3：识别 RIFF/WAVE 头直接读 PCM，
-            // 不走下面的 mpeg 解码器（否则选 DeepSeek 后在灵动模式流水线里会静音）。
-            if (data.size >= 12 && data[0] == 'R'.code.toByte() && data[1] == 'I'.code.toByte() &&
-                data[2] == 'F'.code.toByte() && data[3] == 'F'.code.toByte() &&
-                data[8] == 'W'.code.toByte() && data[9] == 'A'.code.toByte() &&
-                data[10] == 'V'.code.toByte() && data[11] == 'E'.code.toByte()
-            ) {
-                return decodeWavPcm(data)
-            }
+            // WAV 不是 mp3：直接读 PCM，不走下面的 mpeg 解码器（否则选 DeepSeek 后在流水线里会静音）
+            if (WavFile.isWav(data)) return decodeWavPcm(data)
             val c = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_AUDIO_MPEG)
             codec = c
             c.configure(
@@ -1497,41 +1545,13 @@ object TtsPlayer {
     /**
      * 解析 wav（DeepSeek TTS 产物）的 data chunk 为 PCM16。只支持 16-bit PCM，
      * 其它编码格式返回 null，上层会退回单文件 MediaPlayer 播放（它认识 wav）。
+     * 头部的解析（含"长度未知"的流式 WAV）在 [WavFile] 里，和单测共用。
      */
     private fun decodeWavPcm(data: ByteArray): PcmClip? {
-        fun le16(i: Int) = (data[i].toInt() and 0xFF) or ((data[i + 1].toInt() and 0xFF) shl 8)
-        fun le32(i: Int) = (data[i].toInt() and 0xFF) or ((data[i + 1].toInt() and 0xFF) shl 8) or
-            ((data[i + 2].toInt() and 0xFF) shl 16) or ((data[i + 3].toInt() and 0xFF) shl 24)
-        var pcmStart = -1
-        var pcmLen = 0
-        var rate = 24_000
-        var ch = 1
-        var bits = 16
-        var pos = 12
-        while (pos + 8 <= data.size) {
-            val id = String(data, pos, 4, Charsets.US_ASCII)
-            val size = le32(pos + 4)
-            val body = pos + 8
-            when (id) {
-                "fmt " -> {
-                    if (body + 16 <= data.size) {
-                        ch = le16(body + 2)
-                        rate = le32(body + 4)
-                        bits = le16(body + 14)
-                    }
-                }
-                "data" -> {
-                    pcmStart = body
-                    pcmLen = minOf(size, data.size - body)
-                }
-            }
-            if (pcmStart >= 0 && rate > 0) break
-            pos = body + size + (size and 1) // chunk 按偶数对齐
-        }
-        if (pcmStart < 0 || pcmLen <= 0 || bits != 16) return null
-        val pcm = data.copyOfRange(pcmStart, pcmStart + pcmLen)
-        ttsLog("wav 解码成功（${rate}Hz/${ch}ch，${pcm.size}B）")
-        return PcmClip(pcm, rate, ch)
+        val wav = WavFile.parsePcm16(data) ?: return null
+        val pcm = data.copyOfRange(wav.dataOffset, wav.dataOffset + wav.dataSize)
+        ttsLog("wav 解码成功（${wav.sampleRate}Hz/${wav.channels}ch，${pcm.size}B）")
+        return PcmClip(pcm, wav.sampleRate, wav.channels)
     }
 
     /** 跳过 ID3v2 头（Edge 产物没有，别处来的 mp3 可能带） */

@@ -111,8 +111,16 @@ object DeepSeekTts {
                 ttsLog("DeepSeekTts 失败：$lastFailure")
                 return null
             }
-            out.writeBytes(bytes)
-            ttsLog("DeepSeekTts 成功（voice=$voice，${bytes.size}B）")
+            if (!WavFile.isWav(bytes)) {
+                lastFailure = "DeepSeek TTS 返回的不是 WAV 音频（${bytes.size}B）"
+                ttsLog("DeepSeekTts 失败（voice=$voice）：$lastFailure")
+                return null
+            }
+            // 服务端边生成边吐，RIFF/data 长度写的是 0xFFFFFFFF（未知）：落盘前补成真实长度，
+            // 否则自家 wav 解码按有符号读成 -1 判失败、退到 MediaPlayer 又 Prepare failed（v0.9.122 真机）
+            val wav = WavFile.fixupSizes(bytes)
+            out.writeBytes(wav)
+            ttsLog("DeepSeekTts 成功（voice=$voice，${wav.size}B${if (wav !== bytes) "，已补 WAV 头长度" else ""}）")
             return out
         }
     }
