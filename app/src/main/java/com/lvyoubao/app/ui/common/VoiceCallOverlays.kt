@@ -104,6 +104,11 @@ data class HandsFreeUi(
     val onInterrupt: () -> Unit,
     /** 这句话没进对话（太弱/转写失败）：界面短时提示，别让用户干等以为没响应 */
     val onNotice: (String) -> Unit = {},
+    /** 出题卡等答案窗口：语音直接当答案，不做完整性裁决/碎片词过滤 */
+    val isQuizAnswerWindow: () -> Boolean = { false },
+    /** 通话 ASR 模型 + 主对话 DeepSeek Key（选 deepseek_asr 时用官方 /v1/tools/asr） */
+    val asrModel: String = "",
+    val deepSeekKey: String = "",
 )
 
 /**
@@ -751,6 +756,9 @@ fun SerialCallOverlay(
                 enableSoftwareAec = aecPlan.enableSoftwareAec,
                 judgeCompleteness = { text -> handsFree.onJudge(text) },
                 onIdentifyAudio = handsFree.onIdentifyAudio,
+                isQuizAnswerWindow = handsFree.isQuizAnswerWindow,
+                asrModel = handsFree.asrModel,
+                deepSeekKey = handsFree.deepSeekKey,
                 listener = object : HandsFreeCallSession.Listener {
                     override fun onTranscript(text: String) {
                         hfNoticeMsg = null

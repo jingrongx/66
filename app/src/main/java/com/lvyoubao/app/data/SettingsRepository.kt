@@ -85,6 +85,7 @@ class SettingsRepository(private val context: Context) {
         val updateSource = stringPreferencesKey("update_source")
         val speakerIdEnabled = booleanPreferencesKey("speaker_id_enabled")
         val aecMode = stringPreferencesKey("aec_mode")
+        val webConfigPassword = stringPreferencesKey("web_config_password")
     }
 
     val settings: Flow<AiSettings> = context.dataStore.data.map { p ->
@@ -159,6 +160,7 @@ class SettingsRepository(private val context: Context) {
             updateSource = p[Keys.updateSource] ?: defaults.updateSource,
             speakerIdEnabled = p[Keys.speakerIdEnabled] ?: defaults.speakerIdEnabled,
             aecMode = p[Keys.aecMode] ?: defaults.aecMode,
+            webConfigPassword = p[Keys.webConfigPassword] ?: "",
         )
     }
 
@@ -229,6 +231,7 @@ class SettingsRepository(private val context: Context) {
             p[Keys.updateSource] = settings.updateSource
             p[Keys.speakerIdEnabled] = settings.speakerIdEnabled
             p[Keys.aecMode] = settings.aecMode
+            p[Keys.webConfigPassword] = settings.webConfigPassword
         }
         // 时间与回声策略即时生效：不要让校时/音频等下一轮读取设置
         TimeSync.applySettings(settings)

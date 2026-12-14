@@ -379,4 +379,230 @@ class WebConfigServerTest {
         assertEquals("ds-123", updated.savedProviders["deepseek"]?.apiKey)
         assertFalse(updated.savedProviders["doubao"]?.apiKey.isNullOrBlank())
     }
+
+    private fun pwdTestDevice() = WebConfigDeviceInfo(
+        deviceModel = "TestPhone",
+        androidRelease = "Android 14",
+        lanIp = "127.0.0.1",
+        isZhuoyi = false,
+        isLandscapeRobot = false,
+        hwAecDeclared = true,
+        hwAecUnreliable = false,
+        speexNativeReady = false,
+        aecSummary = "ok",
+        voiceprintCount = 0,
+    )
+
+    private fun pwdTestSnapshot(s: AiSettings, device: WebConfigDeviceInfo) = WebConfigSnapshot(
+        ok = true,
+        settings = WebConfigFields.fromSettings(s),
+        device = device,
+        presets = emptyList(),
+    )
+
+    private fun passwordBody(pwd: String): String = buildJsonObject { put("password", pwd) }.toString()
+
+    private fun authBody(token: String): String = buildJsonObject { put("token", token) }.toString()
+
+    @Test
+    fun `网页修改固定口令立即生效并持久化重启后仍有效`() {
+        var savedPassword = ""
+        var store = AiSettings()
+        var notifiedToken = ""
+        val device = pwdTestDevice()
+        fun snapshotOf(s: AiSettings) = pwdTestSnapshot(s, device)
+        fun newServer() = WebConfigServer(
+            preferredPort = 0,
+            htmlProvider = { "<html>web</html>" },
+            loadSnapshot = { snapshotOf(store) },
+            saveConfig = { patch, _ ->
+                store = WebConfigCodec.applyPatch(store, patch)
+                snapshotOf(store)
+            },
+            resetAecHealth = { device },
+            ipResolver = { "127.0.0.1" },
+            loadStoredPassword = { savedPassword },
+            savePassword = { newPassword ->
+                savedPassword = newPassword
+                store = store.copy(webConfigPassword = newPassword)
+            },
+            onPasswordChanged = { notifiedToken = it },
+        )
+        val mt = "application/json".toMediaType()
+        val srv = newServer()
+        val ep = srv.start()!!
+        val oldRandom = ep.token
+        val base = "http://127.0.0.1:${ep.port}"
+        val newPassword = "Fixed-Pass-2026"
+        try {
+            // 未保存固定口令时保持随机 8 位
+            assertEquals(8, oldRandom.length)
+            assertTrue(ep.url.endsWith("?t=$oldRandom"))
+
+            // 未鉴权 / 错误口令的修改请求必须 401，且不改动当前口令
+            for (hdr in listOf<String?>(null, "wrong-token")) {
+                val builder = Request.Builder()
+                    .url("$base/api/password")
+                    .post(passwordBody("hacked-pass").toRequestBody(mt))
+                if (hdr != null) builder.header("X-Config-Token", hdr)
+                client.newCall(builder.build()).execute().use { resp ->
+                    assertEquals(401, resp.code)
+                }
+            }
+            assertEquals("", savedPassword)
+            assertEquals(oldRandom, srv.currentToken)
+            assertEquals("", notifiedToken)
+
+            // 已鉴权：首尾空白被 trim；成功后 currentToken/回调/持久化值立即切换并下发新 Cookie
+            val newCookie: String
+            client.newCall(
+                Request.Builder()
+                    .url("$base/api/password")
+                    .header("X-Config-Token", oldRandom)
+                    .post(passwordBody("  $newPassword  ").toRequestBody(mt))
+                    .build(),
+            ).execute().use { resp ->
+                assertEquals(200, resp.code)
+                assertTrue(resp.body?.string().orEmpty().contains("\"ok\":true"))
+                newCookie = resp.header("Set-Cookie").orEmpty()
+                assertTrue(newCookie.contains("lyb_cfg_token=$newPassword"))
+                assertTrue(newCookie.contains("HttpOnly"))
+            }
+            assertEquals(newPassword, savedPassword)
+            assertEquals(newPassword, store.webConfigPassword)
+            assertEquals(newPassword, srv.currentToken)
+            assertEquals(newPassword, notifiedToken)
+
+            // 旧随机口令（header 与 Cookie）立即 401，旧口令也不能再登录
+            client.newCall(
+                Request.Builder().url("$base/api/config").header("X-Config-Token", oldRandom).get().build(),
+            ).execute().use { assertEquals(401, it.code) }
+            client.newCall(
+                Request.Builder().url("$base/api/config").header("Cookie", "lyb_cfg_token=$oldRandom").get().build(),
+            ).execute().use { assertEquals(401, it.code) }
+            client.newCall(
+                Request.Builder().url("$base/api/auth").post(authBody(oldRandom).toRequestBody(mt)).build(),
+            ).execute().use { assertEquals(401, it.code) }
+
+            // 新口令（header、登录下发的 Cookie、/api/auth 登录）都可用
+            client.newCall(
+                Request.Builder().url("$base/api/config").header("X-Config-Token", newPassword).get().build(),
+            ).execute().use { assertEquals(200, it.code) }
+            client.newCall(
+                Request.Builder().url("$base/api/config").header("Cookie", newCookie.substringBefore(';')).get().build(),
+            ).execute().use { assertEquals(200, it.code) }
+            client.newCall(
+                Request.Builder().url("$base/api/auth").post(authBody(newPassword).toRequestBody(mt)).build(),
+            ).execute().use { assertEquals(200, it.code) }
+        } finally {
+            srv.stop()
+        }
+
+        // 重启（新的 WebConfigServer 实例读取已保存口令）：不再随机生成，旧随机口令仍无效，新固定口令可用
+        val srv2 = newServer()
+        val ep2 = srv2.start()!!
+        try {
+            assertEquals(newPassword, ep2.token)
+            assertTrue(ep2.url.endsWith("?t=$newPassword"))
+            val base2 = "http://127.0.0.1:${ep2.port}"
+            client.newCall(
+                Request.Builder().url("$base2/api/config").header("X-Config-Token", oldRandom).get().build(),
+            ).execute().use { assertEquals(401, it.code) }
+            client.newCall(
+                Request.Builder().url("$base2/api/config").header("X-Config-Token", newPassword).get().build(),
+            ).execute().use { assertEquals(200, it.code) }
+        } finally {
+            srv2.stop()
+        }
+    }
+
+    @Test
+    fun `修改口令接口校验输入且GET与未鉴权请求不能改口令`() {
+        var savedPassword = "initial-pass"
+        var store = AiSettings(webConfigPassword = savedPassword)
+        val device = pwdTestDevice()
+        fun snapshotOf(s: AiSettings) = pwdTestSnapshot(s, device)
+        val srv = WebConfigServer(
+            preferredPort = 0,
+            htmlProvider = { "<html>web</html>" },
+            loadSnapshot = { snapshotOf(store) },
+            saveConfig = { patch, _ ->
+                store = WebConfigCodec.applyPatch(store, patch)
+                snapshotOf(store)
+            },
+            resetAecHealth = { device },
+            ipResolver = { "127.0.0.1" },
+            loadStoredPassword = { savedPassword },
+            savePassword = { newPassword ->
+                savedPassword = newPassword
+                store = store.copy(webConfigPassword = newPassword)
+            },
+        )
+        val ep = srv.start()!!
+        val base = "http://127.0.0.1:${ep.port}"
+        val mt = "application/json".toMediaType()
+        try {
+            // 已保存非空固定口令时，start() 直接使用它而不是随机生成
+            assertEquals("initial-pass", ep.token)
+            assertEquals("initial-pass", srv.currentToken)
+
+            val invalidPasswords = listOf(
+                "", "   ", "abc", "a".repeat(33), "abcd efgh", "abcd\tefgh", "abcd\u0001efgh", "abcd\nefgh",
+            )
+            for (pwd in invalidPasswords) {
+                client.newCall(
+                    Request.Builder().url("$base/api/password")
+                        .header("X-Config-Token", "initial-pass")
+                        .post(passwordBody(pwd).toRequestBody(mt)).build(),
+                ).execute().use { resp ->
+                    assertEquals("pwd=[$pwd]", 400, resp.code)
+                    assertTrue(resp.body?.string().orEmpty().contains("\"ok\":false"))
+                }
+                assertEquals("initial-pass", srv.currentToken)
+                assertEquals("initial-pass", savedPassword)
+            }
+
+            // 缺失 password 字段 / 合法新口令但未鉴权：都不能改
+            client.newCall(
+                Request.Builder().url("$base/api/password").header("X-Config-Token", "initial-pass")
+                    .post("{}".toRequestBody(mt)).build(),
+            ).execute().use { assertEquals(400, it.code) }
+            client.newCall(
+                Request.Builder().url("$base/api/password").post(passwordBody("new-fixed-pass").toRequestBody(mt)).build(),
+            ).execute().use { assertEquals(401, it.code) }
+            assertEquals("initial-pass", savedPassword)
+
+            // GET（即使带正确口令）不能改口令
+            client.newCall(
+                Request.Builder().url("$base/api/password?password=new-fixed-pass")
+                    .header("X-Config-Token", "initial-pass").get().build(),
+            ).execute().use { assertEquals(405, it.code) }
+            assertEquals("initial-pass", srv.currentToken)
+            assertEquals("initial-pass", savedPassword)
+
+            // 非法尝试之后旧口令仍可正常读取
+            client.newCall(
+                Request.Builder().url("$base/api/config").header("X-Config-Token", "initial-pass").get().build(),
+            ).execute().use { assertEquals(200, it.code) }
+
+            // 边界长度 4 位 / 32 位均可用，并更新后续持久化值
+            val p4 = "Ab3!"
+            client.newCall(
+                Request.Builder().url("$base/api/password").header("X-Config-Token", "initial-pass")
+                    .post(passwordBody(p4).toRequestBody(mt)).build(),
+            ).execute().use { assertEquals(200, it.code) }
+            assertEquals(p4, srv.currentToken)
+            assertEquals(p4, savedPassword)
+
+            val p32 = "a".repeat(32)
+            client.newCall(
+                Request.Builder().url("$base/api/password").header("X-Config-Token", p4)
+                    .post(passwordBody(p32).toRequestBody(mt)).build(),
+            ).execute().use { assertEquals(200, it.code) }
+            assertEquals(p32, srv.currentToken)
+            assertEquals(p32, savedPassword)
+        } finally {
+            srv.stop()
+        }
+    }
 }

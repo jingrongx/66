@@ -13,6 +13,7 @@ import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractor
 import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractorConfig
 import com.lvyoubao.app.data.LogStore
 import com.lvyoubao.app.ui.common.AudioSegmentFilter
+import com.lvyoubao.app.ui.common.ContinuousConversation
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -328,6 +329,15 @@ class SpeakerRecognizer(
             ?: return@withContext Result.failure(IllegalStateException("离线声纹模型尚未下载或加载失败"))
         val floats = FloatArray(pcm16.size) { pcm16[it] / 32768f }
         val (active, activeMs) = extractActiveSpeechFloats(floats, SAMPLE_RATE)
+        LogStore.log(
+            "speaker",
+            "声纹录入：样本 ${pcm16.size * 1000L / SAMPLE_RATE}ms，有效发声 ${activeMs}ms",
+        )
+        if (pcm16.isEmpty()) {
+            return@withContext Result.failure(
+                IllegalStateException("没有录到声音：麦克风可能被其他录音占用，请关闭其他录音或通话后再试"),
+            )
+        }
         if (activeMs < MIN_ENROLL_SPEECH_MS) {
             return@withContext Result.failure(
                 IllegalStateException("有效发声太短（仅 ${activeMs}ms），请按住自然说满 2~4 秒完整句子"),
@@ -519,59 +529,104 @@ class SpeakerRecognizer(
         }
     }.getOrNull()
 
-    /** 设置页按住录入声纹用的轻量 16kHz 单声道录制器 */
+    /**
+     * 设置页按住录入声纹用的轻量单声道录制器。
+     * 48k 采（这台设备 16k 直采会削顶）→ 结束时 3 倍降采样回 16k 交给声纹模型。
+     * 录音期间由调用方先 WakeHub.stopStandby() 让出麦克风：Android 8.1 只允许一个 AudioRecord 供声，
+     * 否则 read() 返回 -38、样本为 0，说多久都只会报「有效发声太短（仅 0ms）」。
+     */
     class EnrollRecorder(
         private val onAmplitude: (Float) -> Unit,
     ) {
         @Volatile
         private var running = false
         private var worker: Thread? = null
-        private val samples = ArrayList<Short>(SAMPLE_RATE * 6)
+        private val samples = ArrayList<Short>(SAMPLE_RATE * 12)
+        @Volatile
+        private var inputRate: Int = SAMPLE_RATE
+        @Volatile
+        private var readErrors: Int = 0
+        @Volatile
+        private var lastReadCode: Int = 0
 
         @SuppressLint("MissingPermission")
         fun start(): Boolean {
             if (running) return false
-            val minBuf = AudioRecord.getMinBufferSize(
-                SAMPLE_RATE,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-            )
-            if (minBuf <= 0) return false
-            val rec = runCatching {
-                AudioRecord(
-                    MediaRecorder.AudioSource.MIC,
-                    SAMPLE_RATE,
+            var rec: AudioRecord? = null
+            var chosenRate = 0
+            for (rate in intArrayOf(48_000, 16_000)) {
+                val minBuf = AudioRecord.getMinBufferSize(
+                    rate,
                     AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT,
-                    maxOf(minBuf, SAMPLE_RATE / 2),
                 )
-            }.getOrNull() ?: return false
-            if (rec.state != AudioRecord.STATE_INITIALIZED) {
-                runCatching { rec.release() }
-                return false
+                if (minBuf <= 0) continue
+                val r = runCatching {
+                    AudioRecord(
+                        MediaRecorder.AudioSource.MIC,
+                        rate,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        maxOf(minBuf * 2, rate / 1000 * 40 * 2),
+                    )
+                }.getOrNull() ?: continue
+                if (r.state != AudioRecord.STATE_INITIALIZED) {
+                    runCatching { r.release() }
+                    continue
+                }
+                runCatching { r.startRecording() }
+                if (r.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                    // 上一路录音刚释放时 startRecording 常回 -38：稍等重试一次再降级
+                    runCatching { Thread.sleep(80) }
+                    runCatching { r.startRecording() }
+                }
+                if (r.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                    rec = r
+                    chosenRate = rate
+                    break
+                }
+                runCatching { r.release() }
             }
-            samples.clear()
+            val audioRecord = rec ?: return false
+            synchronized(samples) { samples.clear() }
+            inputRate = chosenRate
+            readErrors = 0
+            lastReadCode = 0
             running = true
             worker = thread(name = "voiceprint-rec") {
                 val frame = ShortArray(640) // 40ms
+                val maxRawSamples = chosenRate * 10
+                var total = 0
                 try {
-                    rec.startRecording()
-                    while (running && samples.size < SAMPLE_RATE * 10) {
-                        val n = rec.read(frame, 0, frame.size)
-                        if (n > 0) {
-                            synchronized(samples) {
-                                for (i in 0 until n) samples.add(frame[i])
-                            }
-                            var sumSq = 0.0
-                            for (i in 0 until n) sumSq += frame[i].toDouble() * frame[i].toDouble()
-                            val rms = sqrt(sumSq / n)
-                            onAmplitude(sqrt((rms / 32767.0).coerceIn(0.0, 1.0)).toFloat().coerceIn(0.06f, 1f))
+                    while (running && total < maxRawSamples) {
+                        val n = try {
+                            audioRecord.read(frame, 0, frame.size)
+                        } catch (_: Throwable) {
+                            -1
                         }
+                        if (n <= 0) {
+                            readErrors++
+                            lastReadCode = n
+                            if (readErrors > 30) break
+                            runCatching { Thread.sleep(20) }
+                            continue
+                        }
+                        synchronized(samples) {
+                            for (i in 0 until n) samples.add(frame[i])
+                        }
+                        total += n
+                        var sumSq = 0.0
+                        for (i in 0 until n) sumSq += frame[i].toDouble() * frame[i].toDouble()
+                        val rms = sqrt(sumSq / n)
+                        onAmplitude(sqrt((rms / 32767.0).coerceIn(0.0, 1.0)).toFloat().coerceIn(0.06f, 1f))
+                    }
+                    if (readErrors > 0 && total == 0) {
+                        LogStore.log("speaker", "声纹录音读不到数据（read 返回 $lastReadCode，共 $readErrors 次），麦克风可能仍被其他录音占用")
                     }
                 } catch (_: Throwable) {
                 } finally {
-                    runCatching { rec.stop() }
-                    runCatching { rec.release() }
+                    runCatching { audioRecord.stop() }
+                    runCatching { audioRecord.release() }
                 }
             }
             return true
@@ -581,7 +636,10 @@ class SpeakerRecognizer(
             running = false
             runCatching { worker?.join(1_500) }
             worker = null
-            return synchronized(samples) { samples.toShortArray() }
+            val raw = synchronized(samples) { samples.toShortArray() }
+            if (raw.isEmpty()) return raw
+            return if (inputRate == SAMPLE_RATE) raw
+            else ContinuousConversation.downsampleBlock(raw, inputRate / SAMPLE_RATE)
         }
     }
 }

@@ -297,6 +297,11 @@
     display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; margin: 2px 4px 2px 0;
     border-radius: 99px; background: var(--accent-soft); color: var(--accent); font-size: 11px;
   }
+  /* 访问口令区块：移动端自动换行，输入框和按钮不互相挤压 */
+  .pwd-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .pwd-row input[type="text"] { flex: 1 1 190px; min-width: 0; }
+  .pwd-row .btn { flex: 0 0 auto; }
+  .pwd-value { flex: 1 1 190px; min-width: 0; padding: 9px 11px; border-radius: 8px; border: 1px solid var(--border); background: var(--inset); color: var(--text); font-size: 13px; word-break: break-all; user-select: all; }
   .field-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
   @media (max-width: 780px) { .field-grid { grid-template-columns: 1fr 1fr; } }
   @media (max-width: 780px) {
@@ -322,10 +327,10 @@
 <div id="authView" class="auth-wrap hidden">
   <div class="card auth-card">
     <h2 style="margin:0 0 6px;">旅游宝 · 网页配置鉴权</h2>
-    <div class="card-sub">请输入手机/车机「设置 → 跨设备配置」中显示的 8 位访问口令</div>
+    <div class="card-sub">请输入手机/车机「设置 → 跨设备配置」中显示的访问口令（4~32 位，可在网页里修改）</div>
     <div class="field">
       <label>访问口令</label>
-      <input id="authInput" type="text" class="mono" placeholder="例如：ab3k9x2p" autocomplete="off">
+      <input id="authInput" type="text" class="mono" maxlength="32" placeholder="请输入访问口令" autocomplete="off">
     </div>
     <button class="btn btn-primary" style="width:100%;" onclick="submitAuth()">验证并进入</button>
     <div id="authMsg" class="msg-err"></div>
@@ -338,6 +343,7 @@
     <input id="searchInput" class="search-box" type="text" placeholder="搜索配置项，如：AEC、微软、高德…" oninput="filterBlocks()">
     <div class="nav-list" id="navList">
       <button class="nav-btn active" data-sec="all" onclick="switchSection('all')">全部配置</button>
+      <button class="nav-btn" data-sec="password" onclick="switchSection('password')">访问口令</button>
       <button class="nav-btn" data-sec="mode" onclick="switchSection('mode')">模式与常用地址</button>
       <button class="nav-btn" data-sec="cred" onclick="switchSection('cred')">8家服务商密钥</button>
       <button class="nav-btn" data-sec="llm" onclick="switchSection('llm')">对话大模型调度</button>
@@ -363,6 +369,25 @@
         <button class="btn btn-sm" onclick="loadConfig()">刷新</button>
       </div>
     </div>
+
+    <!-- 0. 访问口令（默认随机 8 位；改成固定口令后重启仍有效） -->
+    <section class="card cfg-block" data-sec="password" data-kw="访问口令 密码 固定口令 登录 password 安全">
+      <div class="card-title">访问口令</div>
+      <div class="card-sub">初始为每次启动随机生成的 8 位口令；在下方设置 4~32 位固定口令后，重启仍有效，并立即替换当前登录口令。</div>
+      <div class="field">
+        <label>当前生效口令</label>
+        <div class="pwd-row"><div id="pwdCurrent" class="pwd-value mono">-</div></div>
+      </div>
+      <div class="field">
+        <label for="f_newPassword">设置新的固定口令</label>
+        <div class="pwd-row">
+          <input id="f_newPassword" type="text" class="mono" maxlength="32" placeholder="4~32 位，不能含空格" autocomplete="new-password" onkeydown="if(event.key==='Enter')changePassword()">
+          <button class="btn btn-primary" onclick="changePassword()">保存口令</button>
+        </div>
+        <div class="hint">4~32 位，不能包含空白或控制字符。保存后旧口令立即失效，当前浏览器自动保持登录，其它设备需用新口令重新登录。</div>
+        <div id="pwdMsg" class="msg-ok"></div>
+      </div>
+    </section>
 
     <!-- 1. 模式与常用地址 -->
     <section class="card cfg-block" data-sec="mode" data-kw="大字模式 灵动模式 字号 息屏 屏幕方向 外观 主题 回答风格 自动朗读 常用地址 导航">
@@ -928,9 +953,26 @@ let state = { settings: null, device: null, presets: [], activeCredTab: "deepsee
 let token = new URLSearchParams(location.search).get("t") || localStorage.getItem("lyb_cfg_token") || "";
 if (token) localStorage.setItem("lyb_cfg_token", token);
 
+function renderPassword() {
+  const cur = el("pwdCurrent");
+  if (cur) cur.textContent = token || "-";
+}
+
+// 若地址栏带 ?t=旧口令，改口令/重新登录后同步成新口令，避免刷新时又用旧 token 覆盖本地记录
+function syncTokenToUrl() {
+  try {
+    const u = new URL(location.href);
+    if (u.searchParams.has("t")) {
+      u.searchParams.set("t", token);
+      history.replaceState(null, "", u.pathname + u.search + u.hash);
+    }
+  } catch (_) {}
+}
+
 function apiHeaders() {
   const h = { "Content-Type": "application/json; charset=utf-8" };
-  if (token) h["X-Config-Token"] = token;
+  // encodeURIComponent 让中文/特殊字符口令也能安全放入 HTTP 请求头（服务端会解码比对）
+  if (token) h["X-Config-Token"] = encodeURIComponent(token);
   return h;
 }
 
@@ -969,10 +1011,53 @@ async function submitAuth() {
     if (!res.ok) { el("authMsg").textContent = "口令不正确，请对照设备屏幕核对"; return; }
     token = t;
     localStorage.setItem("lyb_cfg_token", token);
+    syncTokenToUrl();
     el("authMsg").textContent = "";
     await loadConfig();
   } catch (e) {
     el("authMsg").textContent = "连接失败：" + e.message;
+  }
+}
+
+function normalizeNewPassword(raw) {
+  const p = String(raw || "").trim();
+  if (p.length < 4 || p.length > 32) return null;
+  if (/[\s\u0000-\u001f\u007f-\u009f]/.test(p)) return null;
+  return p;
+}
+
+async function changePassword() {
+  const msg = el("pwdMsg");
+  const input = el("f_newPassword");
+  const pwd = normalizeNewPassword(input.value);
+  if (!pwd) {
+    msg.className = "msg-err";
+    msg.textContent = "口令需为 4~32 位，且不能包含空白或控制字符";
+    return;
+  }
+  msg.className = "";
+  msg.textContent = "正在保存…";
+  try {
+    const res = await apiFetch("/api/password", { method: "POST", body: JSON.stringify({ password: pwd }) });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok) {
+      msg.className = "msg-err";
+      msg.textContent = "保存失败：" + (data.error || ("HTTP " + res.status));
+      return;
+    }
+    // 服务端已切换 currentToken 并下发新 Cookie；这里同步内存 token、localStorage 与地址栏，后续请求立即用新口令
+    token = pwd;
+    localStorage.setItem("lyb_cfg_token", token);
+    syncTokenToUrl();
+    input.value = "";
+    renderPassword();
+    msg.className = "msg-ok";
+    msg.textContent = "✓ 已保存，新口令立即生效";
+  } catch (e) {
+    if (e.message !== "AUTH_REQUIRED") {
+      msg.className = "msg-err";
+      msg.textContent = "保存失败：" + e.message;
+    }
   }
 }
 
@@ -1027,6 +1112,7 @@ function filterBlocks() {
 function renderAll() {
   const s = state.settings;
   const d = state.device;
+  renderPassword();
   el("deviceMeta").textContent = `${d.deviceModel} · ${d.androidRelease} · IP ${d.lanIp || "-"}${d.isZhuoyi ? " · 卓易通容器" : ""}`;
   el("aecDiagText").textContent = `${d.aecSummary} | 硬件AEC声明=${d.hwAecDeclared ? "是" : "否"}${d.hwAecUnreliable ? "(已标记失效)" : ""} | SpeexDSP原生=${d.speexNativeReady ? "就绪" : "回退"}`;
   el("voiceprintCountDesc").textContent = `本机已录入 ${d.voiceprintCount} 位成员声纹；下载状态/录入/档案/关系请到左侧「声纹档案」`;

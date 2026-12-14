@@ -87,10 +87,15 @@ data class AiSettings(
     // auto=智能混合（推荐：原生优先硬件通信AEC，失效或卓易通免提自动切SpeexDSP软件AEC）/
     // hardware=仅硬件通信AEC / software=强制SpeexDSP软件AEC(保媒体高音质外放) / off=关闭AEC(半双工)
     val aecMode: String = "auto",
+
+    // ===== HTTP 网页配置访问口令 =====
+    // 空字符串=每次开启网页服务随机生成 8 位口令；4~32 位非空=固定口令（网页上可直接修改，重启仍有效）
+    val webConfigPassword: String = "",
 ) {
     /** 经典串行通话是否走免按模式（需硅基流动 ASR Key，且通话 ASR 模型未选纯系统离线识别） */
     fun isCallHandsFreeSupported(): Boolean =
-        asrKey.isNotBlank() && callAsrModel != "system_asr"
+        callAsrModel != "system_asr" &&
+            (asrKey.isNotBlank() || (callAsrModel == "deepseek_asr" && apiKey.isNotBlank()))
 
     /** 按住说话有效方言模式（优先遵循 voiceAsrModel，留空则沿用全局 dialectMode） */
     fun effectiveVoiceDialect(): Boolean = when (voiceAsrModel) {

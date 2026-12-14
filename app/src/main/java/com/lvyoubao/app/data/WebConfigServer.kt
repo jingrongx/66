@@ -33,6 +33,7 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLEncoder
+import java.net.URLDecoder
 import java.security.SecureRandom
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -233,6 +234,9 @@ data class WebTestRobotReq(val robotHost: String = "")
 
 @Serializable
 data class WebAuthReq(val token: String = "")
+
+@Serializable
+data class WebPasswordReq(val password: String = "")
 
 @Serializable
 data class WebApiResult(
@@ -516,18 +520,32 @@ class WebConfigServer(
     private val voiceprintEnrollWav: (name: String, wavBase64: String, note: String) -> String = { _, _, _ -> "未实现" },
     private val voiceprintMerge: (sourceId: String, targetId: String) -> String = { _, _ -> "未实现" },
     private val voiceprintDelete: (id: String) -> String = { "未实现" },
+    // ---- 固定访问口令：读取已保存口令 / 持久化新口令 / 通知状态刷新（默认空实现，兼容旧调用与单测） ----
+    private val loadStoredPassword: () -> String = { "" },
+    private val savePassword: (String) -> Unit = {},
+    private val onPasswordChanged: (String) -> Unit = {},
 ) {
     companion object {
         const val DEFAULT_PORT = 18686
         private const val TOKEN_CHARS = "23456789abcdefghjkmnpqrstuvwxyz"
         private const val COOKIE_NAME = "lyb_cfg_token"
         private const val MAX_BODY_BYTES = 512 * 1024
+        const val PASSWORD_MIN_LEN = 4
+        const val PASSWORD_MAX_LEN = 32
 
         internal fun generateToken(len: Int = 8): String {
             val rnd = SecureRandom()
             return buildString(len) {
                 repeat(len) { append(TOKEN_CHARS[rnd.nextInt(TOKEN_CHARS.length)]) }
             }
+        }
+
+        /** 校验并规范化网页访问口令：trim 后 4~32 位，不允许含空白或控制字符；无效返回 null。 */
+        internal fun normalizePassword(raw: String): String? {
+            val p = raw.trim()
+            if (p.length !in PASSWORD_MIN_LEN..PASSWORD_MAX_LEN) return null
+            if (p.any { it.isWhitespace() || it.isISOControl() }) return null
+            return p
         }
     }
 
@@ -556,7 +574,9 @@ class WebConfigServer(
                 return null
             }
         }
-        val token = generateToken(8)
+        // 已保存非空固定口令时沿用固定口令；默认空字符串则保持每次启动随机生成 8 位
+        val storedPassword = runCatching { loadStoredPassword() }.getOrNull()
+        val token = storedPassword?.let { normalizePassword(it) } ?: generateToken(8)
         currentToken = token
         serverSocket = ss
         running = true
@@ -569,14 +589,14 @@ class WebConfigServer(
                 } catch (_: Exception) {
                     break
                 }
-                pool.execute { handleClient(client, token) }
+                pool.execute { handleClient(client) }
             }
         }, "web-config-accept").apply {
             isDaemon = true
             start()
         }
         val port = ss.localPort
-        return Endpoint(ip, port, token, "http://$ip:$port/?t=$token")
+        return Endpoint(ip, port, token, "http://$ip:$port/?t=${URLEncoder.encode(token, "UTF-8")}")
     }
 
     fun stop() {
@@ -589,7 +609,7 @@ class WebConfigServer(
         workerPool = null
     }
 
-    private fun handleClient(client: Socket, token: String) {
+    private fun handleClient(client: Socket) {
         try {
             client.soTimeout = 15_000
             client.use { s ->
@@ -627,15 +647,21 @@ class WebConfigServer(
                 val body = if (bodyBytes.isNotEmpty()) String(bodyBytes, Charsets.UTF_8) else ""
                 val remoteIp = s.inetAddress?.hostAddress ?: "unknown"
 
+                // 每次请求重新读取 currentToken：网页改口令后旧 token/cookie 立即失效，无需重启服务
+                val token = currentToken
                 val queryToken = parseQueryParam(query, "t")
                 val headerToken = headers["x-config-token"]
                 val cookieToken = parseCookie(headers["cookie"], COOKIE_NAME)
-                val authed = queryToken == token || headerToken == token || cookieToken == token
+                // 网页端会 encodeURIComponent 后写入 X-Config-Token，这里兼容编码/明文两种写法
+                fun matches(candidate: String?): Boolean =
+                    candidate != null && token.isNotEmpty() &&
+                        (candidate == token || urlDecode(candidate) == token)
+                val authed = matches(queryToken) || matches(headerToken) || matches(cookieToken)
 
                 when {
                     method == "GET" && (path == "/" || path == "/index.html") -> {
-                        val extraHeaders = if (queryToken == token) {
-                            listOf("Set-Cookie: $COOKIE_NAME=$token; Path=/; HttpOnly; SameSite=Lax")
+                        val extraHeaders = if (matches(queryToken)) {
+                            listOf("Set-Cookie: $COOKIE_NAME=${encodeCookieValue(token)}; Path=/; HttpOnly; SameSite=Lax")
                         } else {
                             emptyList()
                         }
@@ -654,12 +680,12 @@ class WebConfigServer(
 
                     method == "POST" && path == "/api/auth" -> {
                         val req = runCatching { WebConfigCodec.json.decodeFromString<WebAuthReq>(body) }.getOrNull()
-                        if (req != null && req.token.trim().equals(token, ignoreCase = true)) {
+                        if (req != null && token.isNotEmpty() && req.token.trim() == token) {
                             writeJson(
                                 s = s,
                                 status = "200 OK",
                                 jsonText = """{"ok":true}""",
-                                extraHeaders = listOf("Set-Cookie: $COOKIE_NAME=$token; Path=/; HttpOnly; SameSite=Lax"),
+                                extraHeaders = listOf("Set-Cookie: $COOKIE_NAME=${encodeCookieValue(token)}; Path=/; HttpOnly; SameSite=Lax"),
                             )
                         } else {
                             writeJson(s, "401 Unauthorized", """{"ok":false,"error":"访问口令不正确"}""")
@@ -668,6 +694,40 @@ class WebConfigServer(
 
                     !authed -> {
                         writeJson(s, "401 Unauthorized", """{"ok":false,"error":"需要口令校验"}""")
+                    }
+
+                    method == "POST" && path == "/api/password" -> {
+                        val req = runCatching { WebConfigCodec.json.decodeFromString<WebPasswordReq>(body) }.getOrNull()
+                        val newPassword = req?.let { normalizePassword(it.password) }
+                        if (newPassword == null) {
+                            writeJson(
+                                s, "400 Bad Request",
+                                """{"ok":false,"error":"访问口令需为 4~32 位，且不能包含空白或控制字符"}""",
+                            )
+                        } else {
+                            val saved = runCatching { savePassword(newPassword) }
+                            if (saved.isFailure) {
+                                writeJson(s, "500 Internal Server Error", """{"ok":false,"error":"保存访问口令失败，请重试"}""")
+                            } else {
+                                currentToken = newPassword
+                                runCatching { onPasswordChanged(newPassword) }
+                                writeJson(
+                                    s = s,
+                                    status = "200 OK",
+                                    jsonText = """{"ok":true}""",
+                                    extraHeaders = listOf("Set-Cookie: $COOKIE_NAME=${encodeCookieValue(newPassword)}; Path=/; HttpOnly; SameSite=Lax"),
+                                )
+                            }
+                        }
+                    }
+
+                    path == "/api/password" -> {
+                        writeJson(
+                            s = s,
+                            status = "405 Method Not Allowed",
+                            jsonText = """{"ok":false,"error":"请使用 POST 修改访问口令"}""",
+                            extraHeaders = listOf("Allow: POST"),
+                        )
                     }
 
                     method == "GET" && path == "/api/config" -> {
@@ -857,6 +917,11 @@ class WebConfigServer(
             ?.substring(key.length + 1)
     }
 
+    private fun urlDecode(raw: String): String =
+        runCatching { URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw)
+
+    private fun encodeCookieValue(token: String): String = URLEncoder.encode(token, "UTF-8")
+
     private fun jsonString(body: String, key: String): String = runCatching {
         WebConfigCodec.json.parseToJsonElement(body).jsonObject[key]?.jsonPrimitive?.content.orEmpty()
     }.getOrDefault("")
@@ -978,9 +1043,7 @@ object WebConfigManager {
                 htmlProvider = { html },
                 loadSnapshot = { buildSnapshot(app) },
                 saveConfig = { patch, remoteIp ->
-                    val current = runBlocking { app.settingsRepository.settings.first() }
-                    val updated = WebConfigCodec.applyPatch(current, patch)
-                    runBlocking { app.settingsRepository.save(updated) }
+                    val (current, updated) = mutateSettings(app) { WebConfigCodec.applyPatch(it, patch) }
                     if (updated.keepAliveEnabled != current.keepAliveEnabled) {
                         if (updated.keepAliveEnabled) KeepAliveService.start(app)
                         else KeepAliveService.stop(app)
@@ -1022,6 +1085,20 @@ object WebConfigManager {
                     r.fold({ "已合并到「${it.name}」，现有 ${it.embeddings.size} 条声样" }, { it.message ?: "合并失败" })
                 },
                 voiceprintDelete = { id -> runBlocking { app.voiceprintStore.remove(id); "已删除" } },
+                loadStoredPassword = {
+                    runBlocking { app.settingsRepository.settings.first().webConfigPassword }
+                },
+                savePassword = { newPassword ->
+                    mutateSettings(app) { it.copy(webConfigPassword = newPassword) }
+                },
+                onPasswordChanged = { newPassword ->
+                    val cur = _status.value
+                    val newUrl = cur.url?.substringBefore("?t=")?.let {
+                        "$it?t=${URLEncoder.encode(newPassword, "UTF-8")}"
+                    } ?: cur.url
+                    _status.value = cur.copy(token = newPassword, url = newUrl)
+                    LogStore.log("webcfg", "网页端已更新访问口令")
+                },
             )
             val endpoint = srv.start()
             if (endpoint == null) {
@@ -1055,6 +1132,19 @@ object WebConfigManager {
         _status.value = Status()
         if (had) LogStore.log("webcfg", "HTTP 网页配置服务已关闭")
     }
+
+    /** 串行化网页配置保存与访问口令保存，避免读改写竞态互相覆盖（尤其是 webConfigPassword 字段）。 */
+    private val settingsWriteLock = Any()
+
+    private fun mutateSettings(app: TravelApp, transform: (AiSettings) -> AiSettings): Pair<AiSettings, AiSettings> =
+        synchronized(settingsWriteLock) {
+            runBlocking {
+                val current = app.settingsRepository.settings.first()
+                val updated = transform(current)
+                app.settingsRepository.save(updated)
+                current to updated
+            }
+        }
 
     private fun buildSnapshot(app: TravelApp, settingsOverride: AiSettings? = null): WebConfigSnapshot {
         val s = settingsOverride ?: runBlocking { app.settingsRepository.settings.first() }

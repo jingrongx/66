@@ -81,6 +81,13 @@ class AiClient(private val settings: AiSettings) {
 
     private val preset = presetById(settings.presetId)
     private val isDeepSeek get() = preset.id == "deepseek"
+
+    /**
+     * DeepSeek 服务端联网工具（deepseek_web_search / deepseek_read_url）与 title 只有 deepseek-flash 支持；
+     * 用 deepseek-v4-pro 带这两样会直接 400（官方文档「请使用 deepseek-flash 模型」+ v0.9.124 实测）。
+     */
+    private val supportsServerWebTools: Boolean
+        get() = isDeepSeek && settings.model == "deepseek-flash"
     private val baseUrl get() = settings.baseUrl.trimEnd('/')
     private val authHeader get() = "Bearer ${settings.apiKey}"
 
@@ -99,6 +106,7 @@ class AiClient(private val settings: AiSettings) {
         onReasoning: ((String) -> Unit)? = null,
         onRetry: (() -> Unit)? = null,
         onTitle: ((String) -> Unit)? = null,
+        requestTitle: Boolean = true,
     ): Result<AssistantReply> = withContext(Dispatchers.IO) {
         guard {
             val lastUser = messages.lastOrNull { it.role == "user" }?.text.orEmpty()
@@ -107,7 +115,7 @@ class AiClient(private val settings: AiSettings) {
                 "ai",
                 when {
                     !searchEnabled -> "联网：关"
-                    isDeepSeek && settings.apiKey.isNotBlank() -> "联网：服务端工具 deepseek_web_search（DeepSeek 官方）"
+                    supportsServerWebTools && settings.apiKey.isNotBlank() -> "联网：服务端工具 deepseek_web_search（DeepSeek 官方）"
                     else -> "联网：客户端检索注入（免费通道）"
                 },
             )
@@ -115,7 +123,7 @@ class AiClient(private val settings: AiSettings) {
             // 且"深度思考搜索"才真正多层调用工具（最多约 20 次 search/open_page/find_in_page）——
             // 思考关着时模型往往只"宣布要查"不动手（v0.9.82 真机实测两轮均如此）。
             // 用户点名时效信息时本条强制开思考，其余场景尊重设置里的思考开关。
-            val wantsFresh = searchEnabled && isDeepSeek && settings.apiKey.isNotBlank() &&
+            val wantsFresh = searchEnabled && supportsServerWebTools && settings.apiKey.isNotBlank() &&
                 explicitSearchRegex.containsMatchIn(lastUser) && !weatherWordsRegex.containsMatchIn(lastUser)
             val effectiveThinking = thinking || wantsFresh
             if (wantsFresh && !thinking) LogStore.log("ai", "深度思考搜索：本条强制开启思考（点名时效信息）")
@@ -127,13 +135,13 @@ class AiClient(private val settings: AiSettings) {
                 if (explicitUrl != null) tryUrlInject(explicitUrl, messages) else messages
             }
             try {
-                generate(effective, effectiveThinking, toolExecutor, onAnswer, onReasoning, onRetry, onTitle)
+                generate(effective, effectiveThinking, toolExecutor, onAnswer, onReasoning, onRetry, onTitle, requestTitle)
             } catch (e: ApiException) {
                 // DeepSeek 服务端会校验 latest_reminder 契约头（platform/language 枚举随版本收紧，
                 // v0.8.59 就因 platform=Android 整条请求 400）。头只是情境装饰，问答不依赖它——
                 // 被拒时剥掉重试一次，其余 400 原样抛出
                 if (e.code == 400 && effective.any { it.role == "latest_reminder" }) {
-                    generate(effective.filter { it.role != "latest_reminder" }, effectiveThinking, toolExecutor, onAnswer, onReasoning, onRetry, onTitle)
+                    generate(effective.filter { it.role != "latest_reminder" }, effectiveThinking, toolExecutor, onAnswer, onReasoning, onRetry, onTitle, requestTitle)
                 } else throw e
             }
         }
@@ -202,7 +210,7 @@ class AiClient(private val settings: AiSettings) {
         // DeepSeek 官方且配了 Key：主链路靠请求里声明的服务端 deepseek_web_search / deepseek_read_url 工具
         // （系统提示词经 webSearchRule 告知模型它可以联网），客户端不强行粗暴拼接大段文本；
         // 但用户点名要搜时模型可能仍不去调工具——客户端检索注入兜底，双保险
-        if (isDeepSeek && settings.apiKey.isNotBlank()) {
+        if (isDeepSeek && settings.apiKey.isNotBlank() && settings.model == "deepseek-flash") {
             val wantsFresh = explicitSearchRegex.containsMatchIn(query) && !weatherWordsRegex.containsMatchIn(query)
             if (wantsFresh) {
                 LogStore.log("ai", "联网：命中时效/点名搜索，客户端检索兜底注入")
@@ -287,8 +295,14 @@ class AiClient(private val settings: AiSettings) {
 
         if (isDeepSeek && settings.apiKey.isNotBlank()) {
             results = runCatching {
+                // 官方字段限制：query/ori_question 都只收 1~128 字符，超长会被 400 拒绝
                 val body = json.encodeToJsonElement(
-                    SearchRequestBody(query = query, count = 5, need_content = false, ori_question = oriQuestion),
+                    SearchRequestBody(
+                        query = query.take(128),
+                        count = 5,
+                        need_content = false,
+                        ori_question = oriQuestion?.takeIf { it.isNotBlank() }?.take(128),
+                    ),
                 ).toString()
                 val request = Request.Builder()
                     .url("$baseUrl/v1/tools/search")
@@ -341,9 +355,10 @@ class AiClient(private val settings: AiSettings) {
         onReasoning: ((String) -> Unit)?,
         onRetry: (() -> Unit)? = null,
         onTitle: ((String) -> Unit)? = null,
+        requestTitle: Boolean = true,
     ): AssistantReply {
         val convo = sanitized(messages)
-        val first = generateOnce(convo, thinking, toolExecutor, onAnswer, onReasoning, onTitle)
+        val first = generateOnce(convo, thinking, toolExecutor, onAnswer, onReasoning, onTitle, requestTitle)
         if (first.answer != DEGENERATE_ANSWER && first.answer.isNotBlank()) {
             return first
         }
@@ -351,10 +366,10 @@ class AiClient(private val settings: AiSettings) {
         // 第 1 级自愈：若深度思考或工具链偶发退化，关闭思考状态重试一次
         onRetry?.invoke()
         val second = if (thinking) {
-            generateOnce(convo, thinking = false, toolExecutor, onAnswer, onReasoning, onTitle)
+            generateOnce(convo, thinking = false, toolExecutor, onAnswer, onReasoning, onTitle, requestTitle)
         } else {
             // 原本未开思考若退化，尝试纯生成（去除工具调用声明）
-            generateOnce(convo, thinking = false, toolExecutor = null, onAnswer, onReasoning, onTitle)
+            generateOnce(convo, thinking = false, toolExecutor = null, onAnswer, onReasoning, onTitle, requestTitle)
         }
         if (second.answer != DEGENERATE_ANSWER && second.answer.isNotBlank()) {
             return second
@@ -363,7 +378,7 @@ class AiClient(private val settings: AiSettings) {
         // 第 2 级自愈：彻底降级为通用纯生成模式（无 tools、无 thinking、三级参数降级），保证绝不向用户返回空卡片
         onRetry?.invoke()
         return runCatching {
-            generateWithAttempts(convo, thinking = false, withTools = false, executor = null, onAnswer, onReasoning, onTitle)
+            generateWithAttempts(convo, thinking = false, withTools = false, executor = null, onAnswer, onReasoning, onTitle, requestTitle)
         }.getOrElse {
             if (second.answer.isNotBlank() && second.answer != DEGENERATE_ANSWER) second
             else if (first.answer.isNotBlank() && first.answer != DEGENERATE_ANSWER) first
@@ -378,10 +393,11 @@ class AiClient(private val settings: AiSettings) {
         onAnswer: ((String) -> Unit)?,
         onReasoning: ((String) -> Unit)?,
         onTitle: ((String) -> Unit)? = null,
+        requestTitle: Boolean = true,
     ): AssistantReply {
         logOutgoing(messages)
         val useTools = toolExecutor != null && isDeepSeek
-        if (!useTools) return generateWithAttempts(messages, thinking, withTools = false, executor = null, onAnswer, onReasoning, onTitle)
+        if (!useTools) return generateWithAttempts(messages, thinking, withTools = false, executor = null, onAnswer, onReasoning, onTitle, requestTitle)
 
         // 回答字段增量提取器：每轮独立——文本工具调用被抑制的轮次不把脏文本留给下一轮拼接
         var convo: JsonArray = buildMessagesJson(messages)
@@ -397,9 +413,10 @@ class AiClient(private val settings: AiSettings) {
                     onContent = { streamer.feed(it) },
                     onReasoning = onReasoning,
                     onTitle = onTitle,
+                    requestTitle = requestTitle,
                 )
             } catch (e: ApiException) {
-                if (e.code == 400) return generateWithAttempts(messages, thinking, withTools = false, executor = null, onAnswer, onReasoning, onTitle)
+                if (e.code == 400) return generateWithAttempts(messages, thinking, withTools = false, executor = null, onAnswer, onReasoning, onTitle, requestTitle)
                 throw e
             }
             // 文本形式工具调用救援：模型偶尔把联网工具当正文写出来（<tool_call>…</tool_call>{"query":…}），
@@ -557,6 +574,7 @@ class AiClient(private val settings: AiSettings) {
         onAnswer: ((String) -> Unit)?,
         onReasoning: ((String) -> Unit)?,
         onTitle: ((String) -> Unit)? = null,
+        requestTitle: Boolean = true,
     ): AssistantReply {
         val attempts = listOf(
             Attempt(withJson = true, withThinking = true, withTools = false),
@@ -576,6 +594,7 @@ class AiClient(private val settings: AiSettings) {
                     onContent = streamer?.let { s -> { d: String -> s.feed(d) } },
                     onReasoning = onReasoning,
                     onTitle = onTitle,
+                    requestTitle = requestTitle,
                 )
                 turn.content?.takeIf { it.isNotBlank() }?.let { return parseReply(it) }
                 // content 为空白时视为本次没生成出内容，继续下一次尝试（避免返回空卡片）
@@ -624,9 +643,9 @@ class AiClient(private val settings: AiSettings) {
                     put("safety_check", buildJsonObject { put("level", "high") })
                 }
             }
-            if (withTools || (allowWebTools && isDeepSeek && settings.searchEnabled)) {
+            if (withTools || (allowWebTools && supportsServerWebTools && settings.searchEnabled)) {
                 val toolList = buildJsonArray {
-                    if (allowWebTools && isDeepSeek && settings.searchEnabled) {
+                    if (allowWebTools && supportsServerWebTools && settings.searchEnabled) {
                         add(buildJsonObject { put("type", "deepseek_web_search") })
                         add(buildJsonObject { put("type", "deepseek_read_url") })
                     }
@@ -686,6 +705,7 @@ class AiClient(private val settings: AiSettings) {
         onContent: ((String) -> Unit)?,
         onReasoning: ((String) -> Unit)?,
         onTitle: ((String) -> Unit)? = null,
+        requestTitle: Boolean = true,
     ): ChatTurn {
         val body = buildJsonObject {
             put("model", settings.model)
@@ -700,14 +720,15 @@ class AiClient(private val settings: AiSettings) {
                 if (thinking) {
                     put("reasoning_effort", settings.reasoningEffort.ifBlank { "high" })
                 }
-                put("title", buildJsonObject { put("enabled", true) })
+                // 官方文档：title 建议只在会话第一次请求开启（回答后最多再等 5 秒才结束）
+                if (requestTitle) put("title", buildJsonObject { put("enabled", true) })
                 if (settings.safetyCheckEnabled) {
                     put("safety_check", buildJsonObject { put("level", "high") })
                 }
             }
-            if (withTools || (isDeepSeek && settings.searchEnabled)) {
+            if (withTools || (supportsServerWebTools && settings.searchEnabled)) {
                 val toolList = buildJsonArray {
-                    if (isDeepSeek && settings.searchEnabled) {
+                    if (supportsServerWebTools && settings.searchEnabled) {
                         add(buildJsonObject { put("type", "deepseek_web_search") })
                         add(buildJsonObject { put("type", "deepseek_read_url") })
                     }
@@ -797,7 +818,7 @@ class AiClient(private val settings: AiSettings) {
             }
             if (serverSearches.any { it > 0 }) {
                 LogStore.log("ai", "服务端联网工具：检索${serverSearches[0]}次 抓取${serverSearches[1]}次 图片搜索${serverSearches[2]}次")
-            } else if (isDeepSeek && settings.searchEnabled) {
+            } else if (supportsServerWebTools && settings.searchEnabled) {
                 LogStore.log("ai", "服务端联网工具：本轮 0 次调用（模型自行判断未联网）")
             }
             return ChatTurn(
@@ -1269,6 +1290,8 @@ class AiClient(private val settings: AiSettings) {
          */
         fun webSearchRule(settings: AiSettings): String? {
             if (settings.presetId != "deepseek" || settings.apiKey.isBlank() || !settings.searchEnabled) return null
+            // 联网工具/title 仅 deepseek-flash 支持；v4-pro 会被服务端 400 拒掉整个请求
+            if (settings.model != "deepseek-flash") return null
             return "联网能力：本请求已挂载 deepseek_web_search / deepseek_read_url 服务端工具，联网检索由服务端自动完成、结果自动进入你的上下文。涉及时效性信息（新产品/新版本/新闻/价格/型号/赛事等训练截止后可能变化的事实），或用户要求\"搜一下/查一下/查最新\"时，先联网检索再回答，绝不凭训练记忆断言\"没有/不存在\"，也绝不对用户说\"我无法联网/无法检索\"。注意：绝不要在回答正文里输出 <tool_search>、<tool_call>、<tool_arguments> 等任何工具调用标签或参数 JSON——那是给系统看的数据，用户会原样看到甚至被朗读出来；你只管输出正常回答。确实检索后仍无可靠结果时，才明说不确定并建议查证渠道。"
         }
 

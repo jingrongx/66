@@ -727,6 +727,9 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
         return com.lvyoubao.app.data.VoicePolish.judgeComplete(cur, text)
     }
 
+    /** 出题卡是否正在等答案：经典串行通话据此跳过语义裁决/碎片词过滤，答题语音直接派发 */
+    fun isKidQuizAwaiting(): Boolean = kidQuizEngine?.awaiting == true
+
     fun setHoldTalkCancelling(cancelling: Boolean) {
         holdTalk.setCancelling(cancelling)
         if (_eyeState.value == SparkEyeState.LISTENING || cancelling) {
@@ -1109,6 +1112,8 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
                 messages = fullPayload,
                 thinking = if (isCallTurn) false else curSettings.thinking,
                 searchEnabled = curSettings.searchEnabled,
+                // 官方文档：title 只在会话第一次请求开启；之后每轮再开，回答结束最多白等 5 秒
+                requestTitle = fullPayload.count { it.role == "user" } <= 1,
                 // 始终传执行器：DeepSeek 联网工具（deepseek_web_search 等）由 AiClient 内部拦截执行，
                 // POI/路线走 AppTools——executor 为 null 时模型发起的工具调用会被静默丢弃
                 toolExecutor = { name, args ->
@@ -1217,12 +1222,16 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
                 sensitivity = cur.voiceBargeIn,
                 asrKey = cur.asrKey,
                 dialect = cur.effectiveVoiceDialect(),
+                asrModel = cur.voiceAsrModel,
+                deepSeekKey = cur.apiKey,
                 aiSettings = cur,
                 amapKey = cur.amapKey,
                 preferDirectCall = cur.wakeAction == "call",
                 shouldSuppressHit = {
                     holdTalk.state.value.isBusy || callController.ui.value.active || classicCallActive
                 },
+                // 出题卡等待作答时：待机语音不喊唤醒词也能直接送达答题拦截（说「第一个」有反应）
+                acceptUngatedSpeech = { kidQuizEngine?.awaiting == true },
             ),
             listener = object : WakeHub.Listener {
                 override fun onStandbySpeechStart() {

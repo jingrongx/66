@@ -462,7 +462,7 @@ fun SettingsScreen(
                                     fontWeight = FontWeight.Medium,
                                 )
                                 Text(
-                                    "访问口令：${webCfg.token}（直接扫码或带 ?t= 链接免输口令）",
+                                    "访问口令：${webCfg.token}（直接扫码或带 ?t= 链接免输口令；可在网页「访问口令」里改成 4~32 位固定口令）",
                                     color = p.textSecondary,
                                     fontSize = 11.sp,
                                 )
@@ -1047,7 +1047,7 @@ fun SettingsScreen(
                             Text(webCfg.url.orEmpty(), color = p.accent, fontSize = 11.sp)
                             Spacer(Modifier.height(4.dp))
                             Text(
-                                "用另一台手机系统相机扫码即可在浏览器打开修改，电脑浏览器可直接输入地址与口令 ${webCfg.token}。",
+                                "用另一台手机系统相机扫码即可在浏览器打开修改，电脑浏览器可直接输入地址与口令 ${webCfg.token}（口令可在网页里直接修改）。",
                                 color = p.dim,
                                 fontSize = 11.sp,
                                 lineHeight = 16.sp,

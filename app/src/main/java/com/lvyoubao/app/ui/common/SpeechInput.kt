@@ -5,6 +5,10 @@ import com.lvyoubao.app.data.LogStore
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioFormat
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.MediaRecorder
 import android.os.Build
 import android.os.Bundle
@@ -15,6 +19,8 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import androidx.core.content.ContextCompat
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 import kotlinx.coroutines.Dispatchers
@@ -29,6 +35,7 @@ import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.asRequestBody
+import okhttp3.RequestBody.Companion.toRequestBody
 import java.util.concurrent.TimeUnit
 
 /**
@@ -63,6 +70,8 @@ object SpeechInput {
     }
 
     private const val ASR_BASE_URL = "https://api.siliconflow.cn/v1"
+    /** DeepSeek 官方语音识别（文档：POST https://api.deepseek.com/v1/tools/asr，multipart file 字段，WAV/Ogg Opus） */
+    private const val DEEPSEEK_ASR_URL = "https://api.deepseek.com/v1/tools/asr"
 
     /** 普通识别：SenseVoice 免费模型，普通话准、响应快 */
     private const val ASR_MODEL = "FunAudioLLM/SenseVoiceSmall"
@@ -400,6 +409,8 @@ object SpeechInput {
         dialect: Boolean = false,
         postRollMs: Long = 400L,
         onBeforeDeleteAudio: (suspend (File) -> Unit)? = null,
+        asrModel: String = "",
+        deepSeekKey: String = "",
     ): Result<String> {
         if (postRollMs > 0) {
             kotlinx.coroutines.delay(postRollMs)
@@ -425,7 +436,7 @@ object SpeechInput {
                     async(Dispatchers.Default) { runCatching { cb(recording.file) } }
                 }
                 val transJob = async(Dispatchers.IO) {
-                    transcribeFile(recording.file, asrKey, dialect)
+                    transcribeFile(recording.file, asrKey, dialect, asrModel, deepSeekKey)
                 }
                 identifyJob?.await()
                 transJob.await()
@@ -450,7 +461,9 @@ object SpeechInput {
         file: File,
         asrKey: String,
         dialect: Boolean = false,
-    ): Result<String> = transcribe(file, asrKey, dialect)
+        asrModel: String = "",
+        deepSeekKey: String = "",
+    ): Result<String> = transcribe(file, asrKey, dialect, asrModel, deepSeekKey)
 
     fun cancelRecording(recording: Recording) {
         runCatching { recording.recorder.stop() }
@@ -458,8 +471,15 @@ object SpeechInput {
         recording.file.delete()
     }
 
-    private suspend fun transcribe(file: File, asrKey: String, dialect: Boolean): Result<String> =
-        withContext(Dispatchers.IO) {
+    private suspend fun transcribe(
+        file: File,
+        asrKey: String,
+        dialect: Boolean,
+        asrModel: String = "",
+        deepSeekKey: String = "",
+    ): Result<String> {
+        if (asrModel == "deepseek_asr") return transcribeDeepSeek(file, deepSeekKey)
+        return withContext(Dispatchers.IO) {
             runCatching {
                 val mediaType = if (file.name.endsWith(".wav", ignoreCase = true)) {
                     "audio/wav".toMediaType()
@@ -504,6 +524,7 @@ object SpeechInput {
                 throw SpeechException(SpeechFailure.NETWORK, message = "网络服务有问题，请稍后再试")
             }
         }
+    }
 
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -516,7 +537,142 @@ object SpeechInput {
     }
 
     /**
-     * 清洗云端 ASR 转写结果：
+     * DeepSeek 官方语音识别（POST /v1/tools/asr，multipart 的 file 字段，Authorization 用主对话 Key）。
+     * 官方只收 16 位 PCM WAV / Ogg Opus（≤8MiB，≤120 秒）；按住说话的 m4a 先解码转 16k WAV 再传。
+     */
+    private suspend fun transcribeDeepSeek(file: File, apiKey: String): Result<String> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                if (apiKey.isBlank()) {
+                    throw SpeechException(SpeechFailure.CONFIG, message = "还没有配置 DeepSeek API Key，无法使用 DeepSeek 语音识别")
+                }
+                val wavBytes = if (file.name.endsWith(".wav", ignoreCase = true)) {
+                    file.readBytes()
+                } else {
+                    decodeToPcm16Wav(file)
+                        ?: throw SpeechException(SpeechFailure.OTHER, message = "录音转 WAV 失败，DeepSeek 语音识别只支持 WAV/Ogg Opus")
+                }
+                if (wavBytes.size > 8 * 1024 * 1024) {
+                    throw SpeechException(SpeechFailure.OTHER, message = "这段录音超过 DeepSeek 语音识别 8MB 上限，请分段说")
+                }
+                val body = MultipartBody.Builder()
+                    .setType(MultipartBody.FORM)
+                    .addFormDataPart("file", "speech.wav", wavBytes.toRequestBody("audio/wav".toMediaType()))
+                    .build()
+                val request = Request.Builder()
+                    .url(DEEPSEEK_ASR_URL)
+                    .header("Authorization", "Bearer $apiKey")
+                    .post(body)
+                    .build()
+                httpClient.newCall(request).execute().use { response ->
+                    val text = response.body?.string().orEmpty()
+                    if (!response.isSuccessful) {
+                        val hint = when (response.code) {
+                            400 -> "DeepSeek 语音识别参数被拒（需 16 位 PCM WAV 或 Ogg Opus）"
+                            401 -> "DeepSeek API Key 无效，请到设置里检查"
+                            413 -> "录音超过 DeepSeek 语音识别 8MB 上限"
+                            429 -> "DeepSeek 语音识别太频繁，稍后再试"
+                            503, 504 -> "DeepSeek 语音识别服务繁忙，稍后再试"
+                            else -> "DeepSeek 语音识别服务异常（HTTP ${response.code}）"
+                        }
+                        val failure = if (response.code == 401) SpeechFailure.CONFIG else SpeechFailure.NETWORK
+                        throw SpeechException(failure, response.code, hint)
+                    }
+                    val parsed = runCatching { json.decodeFromString<TranscribeResponse>(text).text }.getOrDefault("")
+                    cleanAsrTranscript(parsed).ifBlank {
+                        throw SpeechException(SpeechFailure.NOT_HEARD, message = "没听清楚，请再试一次")
+                    }
+                }
+            }.recoverCatching { e ->
+                if (e is IllegalStateException) throw e
+                throw SpeechException(SpeechFailure.NETWORK, message = "网络服务有问题，请稍后再试")
+            }
+        }
+
+    /** m4a/AAC 录音 → 16kHz 单声道 16-bit WAV 字节（官方 ASR 不接受 m4a） */
+    private fun decodeToPcm16Wav(file: File): ByteArray? = runCatching {
+        val extractor = MediaExtractor()
+        extractor.setDataSource(file.absolutePath)
+        var track = -1
+        var format: MediaFormat? = null
+        for (i in 0 until extractor.trackCount) {
+            val f = extractor.getTrackFormat(i)
+            if ((f.getString(MediaFormat.KEY_MIME) ?: "").startsWith("audio/")) { track = i; format = f; break }
+        }
+        if (track < 0 || format == null) { extractor.release(); return@runCatching null }
+        extractor.selectTrack(track)
+        val mime = format.getString(MediaFormat.KEY_MIME)!!
+        var srcRate = if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) format.getInteger(MediaFormat.KEY_SAMPLE_RATE) else 16000
+        var channels = if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) format.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else 1
+        val codec = MediaCodec.createDecoderByType(mime)
+        codec.configure(format, null, null, 0)
+        codec.start()
+        val pcm = ArrayList<Short>(srcRate * 2)
+        val info = MediaCodec.BufferInfo()
+        var eos = false
+        var done = false
+        try {
+            while (!done && pcm.size < 16000 * 120) {
+                if (!eos) {
+                    val inIdx = codec.dequeueInputBuffer(10_000)
+                    if (inIdx >= 0) {
+                        val buf = codec.getInputBuffer(inIdx)!!
+                        val sz = extractor.readSampleData(buf, 0)
+                        if (sz < 0) {
+                            codec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            eos = true
+                        } else {
+                            codec.queueInputBuffer(inIdx, 0, sz, extractor.sampleTime, 0)
+                            extractor.advance()
+                        }
+                    }
+                }
+                val outIdx = codec.dequeueOutputBuffer(info, 10_000)
+                when {
+                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        val outFmt = codec.outputFormat
+                        if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) srcRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                        if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) channels = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                    }
+                    outIdx >= 0 -> {
+                        val outBuf = codec.getOutputBuffer(outIdx)
+                        if (outBuf != null && info.size > 0) {
+                            outBuf.position(info.offset); outBuf.limit(info.offset + info.size)
+                            val sb = outBuf.slice().order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+                            val chunk = ShortArray(sb.remaining()); sb.get(chunk)
+                            if (channels <= 1) { for (s in chunk) pcm.add(s) }
+                            else {
+                                var i = 0
+                                while (i + channels <= chunk.size) {
+                                    var s = 0; for (c in 0 until channels) s += chunk[i + c]
+                                    pcm.add((s / channels).toShort()); i += channels
+                                }
+                            }
+                        }
+                        codec.releaseOutputBuffer(outIdx, false)
+                        if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) done = true
+                    }
+                }
+            }
+        } finally {
+            runCatching { codec.stop() }; runCatching { codec.release() }; runCatching { extractor.release() }
+        }
+        if (pcm.isEmpty()) return@runCatching null
+        val out: ShortArray = if (srcRate == 16000) pcm.toShortArray() else {
+            val ratio = srcRate.toDouble() / 16000.0
+            ShortArray((pcm.size / ratio).toInt().coerceAtLeast(1)) { i ->
+                val srcPos = i * ratio
+                val i0 = srcPos.toInt().coerceIn(0, pcm.lastIndex)
+                val i1 = (i0 + 1).coerceAtMost(pcm.lastIndex)
+                val frac = (srcPos - i0).toFloat()
+                (pcm[i0] * (1f - frac) + pcm[i1] * frac).toInt().coerceIn(-32768, 32767).toShort()
+            }
+        }
+        AudioSegmentFilter.pcm16ToWav(out, 16000)
+    }.getOrNull()
+
+    /**
+    * 清洗云端 ASR 转写结果：
      * - 去掉 SenseVoice 偶尔夹带的控制标签（如 `<|zh|>`, `<|NEUTRAL|>`）
      * - 去掉情绪 Emoji / 符号字符（如 `😡`、`😊` 等非文本字符），避免进对话与被 TTS 读出异常
      */

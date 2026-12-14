@@ -85,7 +85,9 @@ class HoldTalkController(private val scope: CoroutineScope) {
         WakeHub.cancelOneShot()
         WakeHub.stopStandby()
 
-        val preferSystem = settings.asrKey.isBlank() || settings.voiceAsrModel == "system_asr"
+        // 选了 DeepSeek 官方 ASR 时用的是主对话 apiKey，不需要再填硅基流动 asrKey
+        val useDeepSeekAsr = settings.voiceAsrModel == "deepseek_asr"
+        val preferSystem = settings.voiceAsrModel == "system_asr" || (!useDeepSeekAsr && settings.asrKey.isBlank())
         if (!preferSystem && !SpeechInput.hasRecordPermission(context)) {
             WakeHub.resumeStandby()
             onRequestPermission()
@@ -341,9 +343,11 @@ class HoldTalkController(private val scope: CoroutineScope) {
         scope.launch {
             try {
                 val asrKey = settings.asrKey.trim()
-                if (asrKey.isBlank()) {
+                val useDeepSeekAsr = settings.voiceAsrModel == "deepseek_asr"
+                val missingKey = if (useDeepSeekAsr) settings.apiKey.isBlank() else asrKey.isBlank()
+                if (missingKey) {
                     withContext(Dispatchers.IO) { SpeechInput.cancelRecording(rec) }
-                    val msg = "请先在设置中配置语音识别 Key（硅基流动免费）"
+                    val msg = if (useDeepSeekAsr) "请先在设置中配置 DeepSeek API Key" else "请先在设置中配置语音识别 Key（硅基流动免费）"
                     activeOnError?.invoke(msg, msg)
                     return@launch
                 }
@@ -352,6 +356,8 @@ class HoldTalkController(private val scope: CoroutineScope) {
                     asrKey = asrKey,
                     dialect = settings.effectiveVoiceDialect(),
                     onBeforeDeleteAudio = activeOnIdentifyAudio,
+                    asrModel = settings.voiceAsrModel,
+                    deepSeekKey = settings.apiKey,
                 )
                 if (token != sessionToken) return@launch
                 result.fold(

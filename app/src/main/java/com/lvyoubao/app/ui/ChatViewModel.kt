@@ -128,10 +128,14 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                 sensitivity = settings.voiceBargeIn,
                 asrKey = settings.asrKey,
                 dialect = settings.effectiveVoiceDialect(),
+                asrModel = settings.voiceAsrModel,
+                deepSeekKey = settings.apiKey,
                 aiSettings = settings,
                 amapKey = settings.amapKey,
                 preferDirectCall = settings.wakeAction == "call",
                 shouldSuppressHit = { holdTalk.state.value.isBusy || shouldSuppressHit() },
+                // 出题卡等待作答时：待机语音不喊唤醒词也能直接送达答题拦截（说「第一个」有反应）
+                acceptUngatedSpeech = { kidQuizEngine?.awaiting == true },
             ),
             listener = object : WakeHub.Listener {
                 override fun onWakeCallRequested() {
@@ -576,6 +580,9 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
         val settingsValue = repo.settings.firstOrNull() ?: return null
         return VoicePolish.judgeComplete(settingsValue, text)
     }
+
+    /** 出题卡是否正在等答案：经典串行通话据此跳过语义裁决/碎片词过滤，答题语音直接派发 */
+    fun isKidQuizAwaiting(): Boolean = kidQuizEngine?.awaiting == true
 
     /** 最近几轮对话拼成纠错参考（专有名词写法的来源） */
     private fun recentDialogue(): String = currentSessionId.value
@@ -1361,6 +1368,8 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
             }
 
             val reminderMsg = if (settingsValue.presetId == "deepseek") {
+                // 官方文档：latest_reminder 必须紧挨在它所属的 user 消息之前（放在 messages[0] 会 400：
+                // a message with role 'latest_reminder' must be immediately followed by a message with role 'user'）
                 val now = Date()
                 val dateStr = SimpleDateFormat("yyyy-MM-dd", Locale.CHINA).format(now)
                 val weekStr = SimpleDateFormat("EEEE", Locale.CHINA).format(now)
@@ -1375,7 +1384,6 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
             } else null
 
             val payload = listOfNotNull(
-                reminderMsg,
                 OutMessage("system", AiClient.SYSTEM_PROMPT),
                 // 回答详略档（设置页：简洁/中等/详尽），优先级高于基础提示词里的长度要求
                 OutMessage("system", AiClient.answerStyleRule(settingsValue.answerStyle)),
@@ -1384,7 +1392,7 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                 // 联网能力声明（DeepSeek 官方+联网开）：不声明的话模型不知道自己有服务端检索工具，会自称"无法联网"
                 AiClient.webSearchRule(settingsValue)?.let { OutMessage("system", it) },
                 OutMessage("system", contextBlock),
-            ) + (weatherBlock?.let { listOf(OutMessage("system", it)) } ?: emptyList()) + summaryBlock + history + listOf(
+            ) + (weatherBlock?.let { listOf(OutMessage("system", it)) } ?: emptyList()) + summaryBlock + history + listOfNotNull(reminderMsg) + listOf(
                 OutMessage(
                     role = "user",
                     text = userText,
@@ -1412,6 +1420,8 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                 messages = payload,
                 thinking = effectiveThinking,
                 searchEnabled = settingsValue.searchEnabled,
+                // 官方文档：title 只在会话第一次请求开启（每次开会让回答结束后最多再等 5 秒）
+                requestTitle = payload.count { it.role == "user" } <= 1,
                 toolExecutor = { name, args ->
                     AppTools.execute(context, settingsValue, name, args) { card -> mapCards.add(card) }
                 },
@@ -1843,6 +1853,7 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
             messages = payload,
             thinking = false,
             searchEnabled = false,
+            requestTitle = false,
             onAnswer = { d ->
                 _stream.update { cur -> val s = cur ?: StreamState(); s.copy(answer = s.answer + d) }
                 if (liveSpeakEnabled && d.isNotBlank()) {

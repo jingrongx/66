@@ -34,6 +34,11 @@ class HandsFreeCallSession(
     private val listener: Listener,
     /** 可选：与云端转写并发运行的端侧声纹识别钩子（文件删除前完成） */
     private val onIdentifyAudio: (suspend (File) -> Unit)? = null,
+    /** 出题卡等答案窗口：序号答题（「第一个」/单字答案）立即派发，不等语义裁决、不被碎片词过滤 */
+    private val isQuizAnswerWindow: () -> Boolean = { false },
+    /** 语音识别模型：deepseek_asr 走官方 /v1/tools/asr（用 deepSeekKey）；其余走硅基流动 asrKey */
+    private val asrModel: String = "",
+    private val deepSeekKey: String = "",
 ) {
 
     interface Listener {
@@ -178,6 +183,13 @@ class HandsFreeCallSession(
         val prev = pendingText
         pendingText = if (prev.isNullOrBlank()) text else joinTurn(prev, text)
         val merged = pendingText ?: return
+        if (isQuizAnswerWindow()) {
+            // 「第一个」以「一个」结尾会被判成悬空半句，等 1~2 秒大模型裁决、再等 2.5 秒静默预算，
+            // 孩子听到的就是「说第一个没反应」。答题窗口内直接派发，交给本地秒判。
+            LogStore.log("call", "免按：答题窗口，不等裁决直接派发「$merged」")
+            dispatchTurn(merged)
+            return
+        }
 
         judgeJob?.cancel()
         judgeJob = null
@@ -262,7 +274,7 @@ class HandsFreeCallSession(
                     }
                 }
                 val asrDeferred = async(kotlinx.coroutines.Dispatchers.IO) {
-                    SpeechInput.transcribeFile(wav, asrKey, dialect)
+                    SpeechInput.transcribeFile(wav, asrKey, dialect, asrModel, deepSeekKey)
                 }
                 idJob?.await()
                 asrDeferred.await()
@@ -291,7 +303,8 @@ class HandsFreeCallSession(
             return STOP_ONLY_SENTINEL
         }
         // 极短碎片词与多字语气幻觉（嗯/嗯嗯嗯/啊/呃呃/单字）静默过滤，绝不进大模型
-        if (WakeHub.isFragmentUtterance(text)) {
+        // 答题窗口里单字答案（如「明」「朋」）是合法回答，不能按无实义语气碎片过滤掉
+        if (!isQuizAnswerWindow() && WakeHub.isFragmentUtterance(text)) {
             LogStore.log("call", "免按：过滤无实义语气碎片「$text」")
             return null
         }

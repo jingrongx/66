@@ -55,6 +55,7 @@ import com.lvyoubao.app.data.speaker.SpeakerRecognizer
 import com.lvyoubao.app.data.speaker.VoiceprintProfile
 import com.lvyoubao.app.data.speaker.VoiceprintStore
 import com.lvyoubao.app.ui.SettingsViewModel
+import com.lvyoubao.app.ui.common.WakeHub
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -626,6 +627,8 @@ private fun VoiceprintEnrollDialog(
         onDispose {
             activeRecorder?.stopAndGetPcm16()
             activeRecorder = null
+            // 录音期间停了待机唤醒（让麦）；弹窗被系统收起也要把耳朵还给唤醒
+            WakeHub.resumeStandby()
         }
     }
 
@@ -731,10 +734,15 @@ private fun VoiceprintEnrollDialog(
                                         return@detectTapGestures
                                     }
                                     errorMsg = null
+                                    // Android 8.1 同一时刻只给一个 AudioRecord 供声：设置页的待机唤醒
+                                    // (WakeHub/KWS) 还在占着麦，这里直接再开录音只能读到 -38、0 个样本，
+                                    // 说多久都报「有效发声太短（仅 0ms）」。录音前先让麦，结束/失败再恢复。
+                                    WakeHub.stopStandby()
                                     val rec = SpeakerRecognizer.EnrollRecorder { amp ->
                                         amplitude = amp
                                     }
                                     if (!rec.start()) {
+                                        WakeHub.resumeStandby()
                                         errorMsg = "麦克风打开失败，请关闭其他录音或通话再试"
                                         return@detectTapGestures
                                     }
@@ -754,6 +762,7 @@ private fun VoiceprintEnrollDialog(
                                             personaNote = note.trim(),
                                         )
                                         processing = false
+                                        WakeHub.resumeStandby()
                                         res.fold(
                                             onSuccess = { onEnrolled() },
                                             onFailure = { e -> errorMsg = e.message ?: "录入失败，请重录" },

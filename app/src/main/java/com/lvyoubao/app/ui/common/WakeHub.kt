@@ -64,11 +64,19 @@ object WakeHub {
         val sensitivity: Int = 1,
         val asrKey: String = "",
         val dialect: Boolean = false,
+        /** 语音识别模型：deepseek_asr 走官方 /v1/tools/asr（用主对话 apiKey）；其余走硅基流动 */
+        val asrModel: String = "",
+        val deepSeekKey: String = "",
         val aiSettings: AiSettings? = null,
         val amapKey: String = "",
         val preferDirectCall: Boolean = false,
         /** 返回 true 表示当前正在通话/按住录音/不可被打断，命中回调需拦截 */
         val shouldSuppressHit: () -> Boolean = { false },
+        /**
+         * 出题卡等待作答期间返回 true：待机语音不必喊唤醒词，转写直接透传给 onTranscript 当答案。
+         * 否则朗读完题目后只剩「待机听唤醒词」一条路，孩子说「第一个」会被当无唤醒词的闲聊丢掉。
+         */
+        val acceptUngatedSpeech: () -> Boolean = { false },
     )
 
     interface Listener {
@@ -214,7 +222,10 @@ object WakeHub {
 
                         override fun onUtterance(wav: File, snrDb: Float) {
                             val activeKey = currentConfig?.asrKey?.trim().orEmpty()
-                            if (activeKey.isBlank()) {
+                            val activeCfg = currentConfig
+                            val canAsr = activeKey.isNotBlank() || (activeCfg?.asrModel == "deepseek_asr" &&
+                                activeCfg.deepSeekKey.isNotBlank())
+                            if (!canAsr) {
                                 wav.delete()
                                 return
                             }
@@ -419,12 +430,14 @@ object WakeHub {
             return false
         }
         val spoken = withContext(Dispatchers.IO) {
-            SpeechInput.transcribeFile(wav, cfg.asrKey.trim(), cfg.dialect).getOrNull()
+            SpeechInput.transcribeFile(wav, cfg.asrKey.trim(), cfg.dialect, cfg.asrModel, cfg.deepSeekKey).getOrNull()
         }
         val asrDoneAt = SystemClock.elapsedRealtime()
         wav.delete()
         val text = spoken.orEmpty().trim()
-        if (text.length <= 1) registerEmptyWake() else clearEmptyWake()
+        // 答题窗口里单字答案（「明」「朋」）是有效回答，不能算空转唤醒去抬高灵敏度
+        val quizWindow = cfg.acceptUngatedSpeech()
+        if (text.length <= 1 && !quizWindow) registerEmptyWake() else clearEmptyWake()
 
         val speakStart = wakeSpeechStartedAt
         val e2e = if (speakStart in 1 until arrivedAt) "${asrDoneAt - speakStart}ms" else "?"
@@ -468,6 +481,13 @@ object WakeHub {
             }
             lastWakeHitAt = SystemClock.elapsedRealtime()
             onWakeConfirmed(ask, listener)
+            return true
+        }
+        // 出题卡等答案：孩子直接说「第一个 / 东边」，没有唤醒词也要送进答题流程。
+        // 出题卡没上屏、或题目已答完时该开关为 false，保持原样只认唤醒词。
+        if (ask == null && text.isNotBlank() && !cfg.shouldSuppressHit() && quizWindow) {
+            LogStore.log("wake", "答题窗口：无唤醒词直接透传「${text.take(30)}」")
+            listener.onTranscript(text, fromDirectWake = true)
             return true
         }
         return false
@@ -523,8 +543,9 @@ object WakeHub {
 
     private fun startOneShotInternal(ctx: Context, cfg: StandbyConfig, listener: Listener) {
         val key = cfg.asrKey.trim()
+        val useDeepSeekAsr = cfg.asrModel == "deepseek_asr" && cfg.deepSeekKey.isNotBlank()
         stopStandby()
-        if (key.isBlank()) {
+        if (key.isBlank() && !useDeepSeekAsr) {
             // 没配云端 ASR Key 时，退回系统 SpeechRecognizer，不再无声失败
             if (!SpeechInput.isAvailable(ctx)) {
                 listener.onOneShotFailed("未配置语音识别 Key，且设备无系统语音识别")
@@ -592,7 +613,7 @@ object WakeHub {
                             clearOneShotIfSame(session, stillListening = true)
                             val t0 = SystemClock.elapsedRealtime()
                             val res = withContext(Dispatchers.IO) {
-                                SpeechInput.transcribeFile(wav, key, cfg.dialect)
+                                SpeechInput.transcribeFile(wav, key, cfg.dialect, cfg.asrModel, cfg.deepSeekKey)
                             }
                             val recMs = ((wav.length() - 44).coerceAtLeast(0)) / 32
                             wav.delete()
