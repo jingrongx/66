@@ -435,18 +435,19 @@ class ContinuousConversation(
             // 必须显式 startRecording：v0.8.90 漏了这一步，AudioRecord 不进入采集态，read 全部失败，
             // 5 秒后误报「麦克风读不到数据」退出（长按说话走 MediaRecorder 是另一条路所以没事）
             runCatching { rec.startRecording() }
-            if (rec.recordingState != AudioRecord.RECORDSTATE_RECORDING && !stopRequested) {
-                // 上一路会话刚释放时 start() 常回 -38（ENOSYS），等一下重试同一路大概率就成。
-                // 不重试的话会白白降级到 16k/voip 那条削顶通道（实测 48k/mic 是唯一干净的一路）。
+            var startRetries = 0
+            while (rec.recordingState != AudioRecord.RECORDSTATE_RECORDING && !stopRequested && startRetries < 5) {
+                // 上一路会话刚释放时 start() 常回 -38（ENOSYS）：多等几次再判失败。
+                // 以前只重试一次 80ms，旧会话让麦稍慢就降级到 48k/asr 这条采样率偏差 1.33x 的源，
+                // KWS 从此永远认不出「小源小源」（v0.9.124 升级后真机日志命中这个状态）。
+                startRetries++
                 try {
                     Thread.sleep(80)
                 } catch (_: InterruptedException) {
                     releaseAudioHandles(rec, null, null)
                     return "已取消启动"
                 }
-                if (!stopRequested) {
-                    runCatching { rec.startRecording() }
-                }
+                if (!stopRequested) runCatching { rec.startRecording() }
             }
             if (stopRequested) {
                 releaseAudioHandles(rec, null, null)

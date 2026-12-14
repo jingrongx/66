@@ -163,6 +163,7 @@ object WakeHub {
     fun startStandby(context: Context, config: StandbyConfig, listener: Listener) {
         val ctx = context.applicationContext
         val oldToStop: ContinuousConversation?
+        var restartAfterStop = false
         synchronized(opLock) {
             val prevCfg = currentConfig
             currentContext = ctx
@@ -183,6 +184,12 @@ object WakeHub {
                 oldToStop = detachStandbyLocked()
             } else {
                 oldToStop = detachStandbyLocked()
+                if (oldToStop != null) {
+                    // 旧会话还拿着 AudioRecord 时不能先建新会话：48k/mic 会 startRecording 失败，
+                    // 被降级到 48k/asr（实测其采样率偏差 1.33x，KWS 从此永远认不出「小源小源」）。
+                    // 先退出锁让旧会话 stop()，再重入 startStandby 用同一配置起新会话。
+                    restartAfterStop = true
+                } else {
                 SparkAck.preload(ctx)
                 LocalKws.start(ctx) { keyword ->
                     scope.launch { handleLocalKwsHit(keyword) }
@@ -269,9 +276,11 @@ object WakeHub {
                     "wake",
                     "待机监听启动（${if (config.asrKey.isNotBlank()) "KWS+云端双通道" else "端侧 KWS 零配额"}，灵敏度=$sens 档）",
                 )
+                }
             }
         }
         oldToStop?.stop()
+        if (restartAfterStop) startStandby(context, config, listener)
     }
 
     fun stopStandby() {
