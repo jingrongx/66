@@ -96,6 +96,7 @@ import com.lvyoubao.app.data.duplex.DoubaoDuplexClient
 import com.lvyoubao.app.ui.common.DoubaoCallOverlay
 import com.lvyoubao.app.ui.common.HandsFreeUi
 import com.lvyoubao.app.ui.common.KidQuizCard
+import com.lvyoubao.app.ui.common.RoleInlineSelector
 import com.lvyoubao.app.ui.common.SerialCallOverlay
 import com.lvyoubao.app.ui.common.TtsPlayer
 import com.lvyoubao.app.ui.common.rememberHoldTalkGestureModifier
@@ -144,6 +145,8 @@ fun SparkModeScreen(
     val classicKidQuiz by vm.kidQuiz.collectAsState()
     val ttsState by TtsPlayer.state.collectAsState()
     val liveSpeaker by vm.liveSpeaker.collectAsState()
+    val activeRole by vm.activeRole.collectAsState()
+    val voiceProfiles by app.voiceprintStore.profiles.collectAsState()
     var showClassicCall by remember { mutableStateOf(false) }
 
     val showDuplexCall = duplexUi.active
@@ -330,6 +333,15 @@ fun SparkModeScreen(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
+            // 当前和谁说话：小屏上也一眼可见、可点按切换（声纹命中自动切）
+            RoleInlineSelector(
+                activeRole = activeRole,
+                profiles = voiceProfiles,
+                onSelect = { vm.selectRole(it) },
+                color = SparkColors.accent,
+                fontSize = 10,
+            )
+            Spacer(Modifier.width((3 * scale).dp))
             Row(horizontalArrangement = Arrangement.spacedBy((6 * scale).dp)) {
                 SparkIconButton(
                     iconRes = if (showEyes) R.drawable.ic_spark_chat else R.drawable.ic_spark_eye,

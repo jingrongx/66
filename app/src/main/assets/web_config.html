@@ -778,7 +778,7 @@
     <!-- 10. 记忆管理 -->
     <section class="card cfg-block" data-sec="memory" data-kw="记忆 长期记忆 画像 收藏 事实 删除">
       <div class="card-title">记忆管理</div>
-      <div class="card-sub">查看助手记住的长期事实与收藏证据，按条删除；也可以手动添加一条记忆</div>
+      <div class="card-sub">查看助手记住的长期事实与收藏证据，按条删除；每条记忆都标明归属角色，只在和该角色对话时使用</div>
       <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px;">
         <input id="memoryQuery" class="search-box" style="flex:1;min-width:160px;" placeholder="搜索记忆内容…" onkeydown="if(event.key==='Enter')loadMemories()">
         <button class="btn btn-sm" onclick="loadMemories()">搜索</button>
@@ -788,6 +788,7 @@
       <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:12px;align-items:flex-end;">
         <div style="flex:1;min-width:160px;"><label style="font-size:11px;color:var(--muted);">标题</label><input id="memNewTitle" type="text" placeholder="如：家中宠物狗叫旺财" style="width:100%;"></div>
         <div style="flex:2;min-width:200px;"><label style="font-size:11px;color:var(--muted);">内容</label><input id="memNewDetail" type="text" placeholder="补充细节（可选）" style="width:100%;"></div>
+        <div style="min-width:130px;"><label style="font-size:11px;color:var(--muted);">属于谁</label><select id="memNewOwner"><option value="">当前对话对象</option><option value="owner">机主（我）</option></select></div>
         <button class="btn btn-sm" onclick="addNewMemory()">+ 添加记忆</button>
       </div>
     </section>
@@ -1554,7 +1555,7 @@ async function loadSessions() {
           <input type="checkbox" ${selectedSessions.has(s.id) ? "checked" : ""} onchange="toggleSession('${s.id}',this.checked)">
           <div class="grow" onclick="openSession('${s.id}')" style="cursor:pointer;">
             <div class="ttl">${esc(s.title)}</div>
-            <div class="sub">${s.messageCount} 条消息 · 更新 ${fmtTime(s.updatedAt)}${s.lastText ? " · " + esc(s.lastText.slice(0, 60)) : ""}</div>
+            <div class="sub">${esc(s.ownerName || "机主")} · ${s.messageCount} 条消息 · 更新 ${fmtTime(s.updatedAt)}${s.lastText ? " · " + esc(s.lastText.slice(0, 60)) : ""}</div>
             ${s.summaryText ? `<div class="sub" style="color:var(--accent)">摘要：${esc(s.summaryText.slice(0, 80))}</div>` : ""}
           </div>
           <button class="btn btn-sm" onclick="openSession('${s.id}')">查看</button>
@@ -1593,7 +1594,7 @@ async function openSession(id) {
         </div>
       </div>`).join("");
     box.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
-        <b>${esc(d.title)}</b>
+        <b>${esc(d.title)} <span class="pill">${esc(d.ownerName || "机主")}</span></b>
         <div style="display:flex;gap:6px;">
           <button class="btn btn-sm btn-danger" onclick="deleteSessionMessages('${id}')">删除勾选消息</button>
           <button class="btn btn-sm" onclick="el('sessionDetail').classList.add('hidden')">收起</button>
@@ -1658,6 +1659,7 @@ async function summarizeSelectedSessions() {
 async function loadMemories() {
   const box = el("memoryList");
   box.textContent = "加载中…";
+  refreshMemoryOwnerOptions();
   try {
     const q = encodeURIComponent(el("memoryQuery").value.trim());
     const res = await apiFetch("/api/memories?q=" + q);
@@ -1672,7 +1674,7 @@ async function loadMemories() {
         <div class="mgr-row">
           <input type="checkbox" ${selectedMemories.has(m.ts) ? "checked" : ""} onchange="toggleMemory(${m.ts},this.checked)">
           <div class="grow">
-            <div class="ttl">${esc(m.title)} <span class="pill">${kindName[m.kind] || esc(m.kind)}</span></div>
+            <div class="ttl">${esc(m.title)} <span class="pill">${esc(m.ownerName || "机主")}</span> <span class="pill">${kindName[m.kind] || esc(m.kind)}</span></div>
             <div class="sub">${esc(m.detail)}${m.source ? " · 来源：" + esc(m.source) : ""} · ${fmtTime(m.ts)}</div>
           </div>
         </div>`).join("");
@@ -1699,12 +1701,25 @@ async function deleteSelectedMemories() {
     await loadMemories();
   } catch (e) { alert("删除失败：" + e.message); }
 }
+async function refreshMemoryOwnerOptions() {
+  const sel = el("memNewOwner");
+  if (!sel) return;
+  try {
+    const res = await apiFetch("/api/voiceprints");
+    const d = await res.json();
+    const prev = sel.value;
+    sel.innerHTML = `<option value="">当前对话对象</option><option value="owner">机主（我）</option>` +
+      (d.profiles || []).map(p => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join("");
+    sel.value = prev;
+    if (sel.value !== prev) sel.value = "";
+  } catch (e) {}
+}
 async function addNewMemory() {
   const title = el("memNewTitle").value.trim();
   if (!title) { alert("请填写标题"); return; }
   try {
     const res = await apiFetch("/api/memories/add", {
-      method: "POST", body: JSON.stringify({ kind: "收藏", title: title, detail: el("memNewDetail").value.trim() })
+      method: "POST", body: JSON.stringify({ kind: "收藏", title: title, detail: el("memNewDetail").value.trim(), ownerId: el("memNewOwner").value })
     });
     const r = await res.json();
     if (!r.ok) { alert(r.message || "保存失败"); return; }

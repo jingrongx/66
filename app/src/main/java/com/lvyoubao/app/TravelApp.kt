@@ -51,6 +51,16 @@ class TravelApp : Application() {
         }
         // 通话 FC 的共享倒计时到点要开口说话，先喂 applicationContext
         CallTimer.attach(this)
+        // 启动预热：会话/记忆/随手记/声纹档案的磁盘解析挪到 IO 线程提前做，
+        // 与首帧构建重叠；UI 真正取用时大概率已经就绪（懒加载本身线程安全）。
+        CoroutineScope(Dispatchers.IO).launch {
+            runCatching {
+                sessionStore
+                memoryStore
+                noteStore
+                voiceprintStore
+            }
+        }
         val ver = runCatching {
             val pi = packageManager.getPackageInfo(packageName, 0)
             "v${pi.versionName}(${pi.longVersionCode})"

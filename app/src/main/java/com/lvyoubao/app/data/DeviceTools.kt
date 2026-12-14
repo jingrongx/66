@@ -80,7 +80,14 @@ object DeviceTools {
     }
 
     /** 工具执行：返回给模型的文本（成功摘要或失败原因，模型据此口头回应） */
-    suspend fun execute(context: Context, settings: AiSettings, name: String, argumentsJson: String): String {
+    suspend fun execute(
+        context: Context,
+        settings: AiSettings,
+        name: String,
+        argumentsJson: String,
+        ownerSpeakerId: String = com.lvyoubao.app.data.speaker.SpeakerRoles.OWNER_ID,
+        ownerSpeakerName: String = com.lvyoubao.app.data.speaker.SpeakerRoles.OWNER_NAME,
+    ): String {
         val args: kotlinx.serialization.json.JsonObject? = runCatching {
             json.parseToJsonElement(argumentsJson.ifBlank { "{}" }) as? kotlinx.serialization.json.JsonObject
         }.getOrNull()
@@ -100,13 +107,21 @@ object DeviceTools {
                 TIMER_CANCEL -> if (CallTimer.cancel()) "倒计时已取消" else "当前没有在计时的任务"
                 NOTE -> {
                     val content = arg("content") ?: throw ApiException("缺少 content")
-                    val note = (context.applicationContext as? TravelApp)?.noteStore?.add(content)
+                    val note = (context.applicationContext as? TravelApp)?.noteStore?.add(
+                        content,
+                        ownerId = ownerSpeakerId,
+                        ownerName = ownerSpeakerName,
+                    )
                     if (note != null) "已记好：$content" else "记事保存失败"
                 }
                 MEMORY -> {
                     val kw = arg("keyword") ?: throw ApiException("缺少 keyword")
                     val store = (context.applicationContext as? TravelApp)?.memoryStore
-                    val hit = store?.relevantContext(kw, limit = 3).orEmpty()
+                    val hit = store?.relevantContext(
+                        query = kw,
+                        ownerId = ownerSpeakerId,
+                        limit = 3,
+                    ).orEmpty()
                     if (hit.isBlank()) "记忆和随手记里没找到相关内容" else hit
                 }
                 VOLUME -> {

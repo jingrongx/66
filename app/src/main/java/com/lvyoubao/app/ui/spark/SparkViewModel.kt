@@ -31,6 +31,9 @@ import com.lvyoubao.app.data.SessionMessage
 import com.lvyoubao.app.data.WeatherClient
 import com.lvyoubao.app.data.duplex.DuplexCallController
 import com.lvyoubao.app.data.duplex.DuplexCallSetup
+import com.lvyoubao.app.data.speaker.RoleConversations
+import com.lvyoubao.app.data.speaker.SpeakerRole
+import com.lvyoubao.app.data.speaker.SpeakerRoles
 import com.lvyoubao.app.ui.ChatViewModel
 import com.lvyoubao.app.ui.common.EdgeTts
 import com.lvyoubao.app.ui.common.HoldTalkController
@@ -51,11 +54,16 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
 
@@ -106,6 +114,9 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
     private val speakerRecognizer = app.speakerRecognizer
     private val voiceprintStore = app.voiceprintStore
     val liveSpeaker = voiceprintStore.liveSpeaker
+    /** 当前对话对象（机主/某位声纹成员）：UI 徽章与提示词归属都用它，切换即切会话 */
+    val activeRole: StateFlow<SpeakerRole> = voiceprintStore.activeRole
+    private val roleSessionMutex = Mutex()
 
     suspend fun identifyVoiceFile(file: java.io.File) {
         val enabled = settings.value.speakerIdEnabled
@@ -141,6 +152,9 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
                     hadImage = m.photos.isNotEmpty(),
                     mapCard = m.mapCard,
                     ts = idx.toLong(),
+                    speakerName = m.speakerName,
+                    ownerId = SparkChatStore.boundOwnerId(),
+                    ownerName = SparkChatStore.boundOwnerName(),
                 )
             }
         }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
@@ -173,13 +187,20 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
     /** 唤醒后动作=直接通话时的跳转事件 */
     val wakeCallRequest = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
 
+    /** 全双工开工时锁定的角色与会话：整通电话只落这个角色的历史/记忆（全双工没有逐轮声纹） */
+    private var duplexRole: SpeakerRole = SpeakerRoles.OWNER
+    private var duplexSessionId: String? = null
+
     /** 统一豆包全双工通话控制器（配自动收起回萌眼不断连 + 本地命令抢断） */
     val callController = DuplexCallController(
         context = appContext,
         scope = viewModelScope,
         onCommitTurn = { asr, answer, _ ->
-            SparkChatStore.appendDuplexTurn(asr, answer)
-            summarizeCallTurns()
+            // 只接受开工时锁定会话的落库；若中途被别的入口换了绑定，不能把这通电话写进别人的历史
+            if (duplexSessionId == null || SparkChatStore.boundSessionId() == duplexSessionId) {
+                SparkChatStore.appendDuplexTurn(asr, answer)
+                summarizeCallTurns()
+            }
         },
         onAttachMapCard = { card -> SparkChatStore.attachMapCard(card) },
         onLocalAsrCommand = { text -> handleCallCommand(appContext, text) },
@@ -237,10 +258,35 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
             runCatching {
                 val store = app.sessionStore
                 val cur = runCatching { repo.currentSessionId.firstOrNull() }.getOrNull()
-                val sid = cur
-                    ?: store.sessions.value.firstOrNull()?.id
-                    ?: store.create().id.also { store.setCurrent(it) }
-                SparkChatStore.bind(appContext, store, sid, viewModelScope)
+                // 启动时先以当前会话的归属为准同步「当前对话对象」，再确保该角色有可用会话
+                cur?.let { store.get(it) }?.let { s ->
+                    val role = voiceprintStore.resolveRole(s.ownerId, s.ownerName)
+                    if (voiceprintStore.activeRole.value.id != role.id) voiceprintStore.selectRole(role.id, s.ownerName)
+                }
+                // 无条件重新挂载：SparkChatStore 是进程级对象，上一个 ViewModel 被重建后
+                // 其 viewModelScope 上的落库 worker 已取消，必须用新 scope 重新 bind 同一会话
+                ensureActiveRoleSession(forceRebind = true)
+            }
+        }
+        // 声纹命中/手动切换等任何 activeRole 变化 → 立刻切到该角色的会话并换绑（不再等到发送时）
+        viewModelScope.launch {
+            voiceprintStore.activeRole.drop(1).collect {
+                runCatching { ensureActiveRoleSession() }
+            }
+        }
+        // 普通/大字模式里新建或切换了会话（或手动切角色）后，灵动这边同步换绑，绝不把新消息写进旧会话。
+        viewModelScope.launch {
+            repo.currentSessionId.filterNotNull().distinctUntilChanged().collect { sid ->
+                roleSessionMutex.withLock {
+                    runCatching {
+                        if (sid == SparkChatStore.boundSessionId()) return@withLock
+                        val s = app.sessionStore.get(sid) ?: return@withLock
+                        stopAnswering()
+                        SparkChatStore.bind(appContext, app.sessionStore, sid, viewModelScope)
+                        val role = voiceprintStore.resolveRole(s.ownerId, s.ownerName)
+                        if (voiceprintStore.activeRole.value.id != role.id) voiceprintStore.selectRole(role.id, s.ownerName)
+                    }
+                }
             }
         }
 
@@ -285,18 +331,49 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
         viewModelScope.launch { WakeHub.standbyAllowed.collect { syncWakeEngine() } }
     }
 
+    /**
+     * 角色 → 会话：当前角色有自己的会话串。当前会话不属于该角色时切到这个人最近的会话，
+     * 没有就新建；同时把 [SparkChatStore] 的落库绑定与内存消息切过去。
+     */
+    private suspend fun ensureActiveRoleSession(forceRebind: Boolean = false): String = roleSessionMutex.withLock {
+        val role = voiceprintStore.activeRole.value
+        val currentSid = runCatching { repo.currentSessionId.firstOrNull() }.getOrNull()
+        val sid = RoleConversations.ensureSession(app.sessionStore, role, currentSid)
+        if (forceRebind || SparkChatStore.boundSessionId() != sid) {
+            // stopAnswering 会递增 activeTurnId，旧请求即使因阻塞 IO 还没退出，它的回调也会被守卫丢弃
+            stopAnswering()
+            SparkChatStore.bind(appContext, app.sessionStore, sid, viewModelScope)
+        }
+        sid
+    }
+
+    /** 手动选择对话对象（机主 / 某位声纹成员）：切换并续上这个人的会话 */
+    fun selectRole(roleId: String) {
+        voiceprintStore.selectRole(roleId)
+        viewModelScope.launch { runCatching { ensureActiveRoleSession() } }
+    }
+
     fun startDuplexCall() {
         activeTurnId++
         kidQuizStartJob?.cancel()
         kidQuizStartJob = null
         val cur = settings.value
-        callController.start(
-            settings = cur,
-            persona = DuplexCallSetup.PERSONA_SPARK,
-            history = SparkChatStore.historyBudget(8_000),
-            deviceTools = false,
-            autoCollapse = true,
-        )
+        viewModelScope.launch {
+            runCatching {
+                ensureActiveRoleSession()
+                duplexRole = voiceprintStore.activeRole.value
+                duplexSessionId = SparkChatStore.boundSessionId()
+                callController.start(
+                    settings = cur,
+                    persona = DuplexCallSetup.PERSONA_SPARK,
+                    history = SparkChatStore.historyBudget(8_000),
+                    deviceTools = false,
+                    autoCollapse = true,
+                    ownerSpeakerId = duplexRole.id,
+                    ownerSpeakerName = duplexRole.name,
+                )
+            }
+        }
     }
 
     fun setClassicCallActive(active: Boolean) {
@@ -535,8 +612,10 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
     fun toggleFavorite(msg: SparkMessage, onResult: (String) -> Unit) {
         viewModelScope.launch {
             val title = msg.text.take(60)
+            val ownerId = SparkChatStore.boundOwnerId()
             val existing = memory.entries.value.firstOrNull {
-                it.kind == com.lvyoubao.app.data.MemoryStore.MemoryEntry.EVIDENCE && it.title == title
+                it.kind == com.lvyoubao.app.data.MemoryStore.MemoryEntry.EVIDENCE &&
+                    it.title == title && it.ownerId == ownerId
             }
             if (existing != null) {
                 memory.remove(existing.ts)
@@ -547,6 +626,8 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
                     title = title,
                     detail = msg.text.take(2000),
                     source = "灵动模式（用户收藏）",
+                    ownerId = ownerId,
+                    ownerName = SparkChatStore.boundOwnerName(),
                 )
                 onResult("已收藏 ✓")
             }
@@ -638,6 +719,8 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
      * 用户接着说的那句话照常走 answerVoiceQuestion，不用等旧回答流完。
      */
     fun stopAnswering() {
+        // 把节流窗口里还没落盘的最后一段正文先刷到当前会话，打断/切角色也不丢末段
+        SparkChatStore.flushPendingAssistant()
         activeTurnId++
         kidQuizStartJob?.cancel()
         kidQuizStartJob = null
@@ -672,17 +755,18 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
             EdgeTts.warmUp()
             val cur = settings.value
             val callSettings = cur.resolveLlmSettings(cur.callLlmModel)
+            val callRole = voiceprintStore.activeRole.value
             val canPolish = draft.length >= 4 &&
                 callSettings.apiKey.isNotBlank() &&
                 !LocalCommandRouter.isInstantLocalCommand(draft)
             val callDialect = cur.effectiveCallDialect()
 
             if (canPolish && draft.length <= CALL_SYNC_POLISH_MAX) {
-                val facts = memory.profileFacts().take(8).joinToString("；")
+                val facts = memory.profileFacts(callRole.id).take(8).joinToString("；")
                 val recent = SparkChatStore.historyBudget(4_000)
                     .takeLast(6)
                     .joinToString("\n") { m ->
-                        (if (m.role == "user") "用户" else "助手") + "：" + m.text.take(80)
+                        (if (m.role == "user") callRole.name else "助手") + "：" + m.text.take(80)
                     }
                 val polished = com.lvyoubao.app.data.VoicePolish.correct(
                     settings = callSettings,
@@ -701,11 +785,11 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
             answerVoiceQuestion(draft, isCallTurn = true)
             if (canPolish) {
                 launch {
-                    val facts = memory.profileFacts().take(8).joinToString("；")
+                    val facts = memory.profileFacts(callRole.id).take(8).joinToString("；")
                     val recent = SparkChatStore.historyBudget(4_000)
                         .takeLast(6)
                         .joinToString("\n") { m ->
-                            (if (m.role == "user") "用户" else "助手") + "：" + m.text.take(80)
+                            (if (m.role == "user") callRole.name else "助手") + "：" + m.text.take(80)
                         }
                     val polished = com.lvyoubao.app.data.VoicePolish.correct(
                         settings = callSettings,
@@ -788,17 +872,20 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
         prompt: String,
         attachToLastUser: Boolean = false,
     ) {
-        val bitmaps = photos.map { it.bitmap }
-        val attached = attachToLastUser && SparkChatStore.attachPhotosToLastUser(bitmaps)
-        if (!attached) {
-            appendMessage(SparkMessage("user", userLabel, bitmaps))
+        viewModelScope.launch {
+            runCatching { ensureActiveRoleSession() }
+            val bitmaps = photos.map { it.bitmap }
+            val attached = attachToLastUser && SparkChatStore.attachPhotosToLastUser(bitmaps)
+            if (!attached) {
+                appendMessage(SparkMessage("user", userLabel, bitmaps))
+            }
+            SparkChatStore.upsertAssistantPlaceholder("小源正在观察画面…")
+            _pendingPhotos.value = emptyList()
+            _showEyes.value = false
+            _eyeState.value = SparkEyeState.THINKING
+            _statusHint.value = "小源正在观察…"
+            sendAiRequest(context, prompt, photos.map { it.dataUrl }, reuseLastAssistant = true)
         }
-        SparkChatStore.upsertAssistantPlaceholder("小源正在观察画面…")
-        _pendingPhotos.value = emptyList()
-        _showEyes.value = false
-        _eyeState.value = SparkEyeState.THINKING
-        _statusHint.value = "小源正在观察…"
-        sendAiRequest(context, prompt, photos.map { it.dataUrl }, reuseLastAssistant = true)
     }
 
     /** 统一问答与本地指令入口 */
@@ -809,6 +896,8 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
     ) {
         // 儿童闯关：答题期间这句话只当答案，绝不发给模型（答不对就不能聊）
         if (consumeKidAnswer(clean)) return
+        // 声纹命中已在识别阶段切了「当前对话对象」；这里把会话/落库绑定同步到这位角色的会话。
+        runCatching { ensureActiveRoleSession() }
         if (LocalCommandRouter.matchByeFast(clean) || RobotIntent.matchEndFast(clean)) {
             activeTurnId++
             kidQuizStartJob?.cancel()
@@ -833,7 +922,9 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
         }
         ScreenAwake.keepOn()
         val curSettings = settings.value
-        val activeSpeaker = if (curSettings.speakerIdEnabled) voiceprintStore.currentSpeakerName() else null
+        val role = voiceprintStore.activeRole.value
+        // 气泡里的身份徽章：家庭成员显示称呼；机主本人不显示（保持简洁）
+        val activeSpeaker = if (role.isOwner) null else role.name
         appendMessage(
             SparkMessage(
                 role = "user",
@@ -861,6 +952,8 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
             text = clean,
             noteStore = notes,
             memoryStore = memory,
+            roleId = role.id,
+            roleName = role.name,
             isContinuousActive = isCallTurn || classicCallActive,
             host = object : LocalCommandRouter.Host {
                 override fun onStatusHint(hint: String?) {
@@ -928,6 +1021,8 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
                     text = text,
                     noteStore = notes,
                     memoryStore = memory,
+                    roleId = duplexRole.id,
+                    roleName = duplexRole.name,
                 )
             ) {
                 is LocalCommandRouter.Outcome.Replied -> {
@@ -988,6 +1083,13 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
         isCallTurn: Boolean = false,
     ) {
         val turnId = ++activeTurnId
+        val role = voiceprintStore.activeRole.value
+        // 本轮请求锁定的会话：流式回调可能晚于「切角色/换绑」到达（OkHttp 阻塞读不响应协程取消），
+        // 所有落库/UI 写入都必须确认自己仍属于发起时的会话与轮次，绝不写进新绑定的别人的会话。
+        val requestSid = SparkChatStore.boundSessionId()
+        val requestGen = SparkChatStore.bindGeneration()
+        fun stillThisTurn(): Boolean = turnId == activeTurnId &&
+            SparkChatStore.boundSessionId() == requestSid && SparkChatStore.bindGeneration() == requestGen
         kidQuizStartJob?.cancel()
         kidQuizStartJob = null
         aiRequestJob?.cancel()
@@ -1002,14 +1104,16 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
         val tEnter = SystemClock.elapsedRealtime()
 
         val requestJob = viewModelScope.launch(Dispatchers.IO) {
+            if (!stillThisTurn()) return@launch
             val rawSettings = repo.settings.firstOrNull() ?: AiSettings()
             val curSettings = rawSettings.resolveLlmSettings(
                 if (isCallTurn) rawSettings.callLlmModel else rawSettings.voiceLlmModel,
             )
+            if (!stillThisTurn()) return@launch
             if (curSettings.apiKey.isBlank()) {
                 _eyeState.value = SparkEyeState.IDLE
                 _isStreaming.value = false
-                SparkChatStore.updateLastAssistant("未配置 API Key，请去「设置」选择服务商并填写 Key。")
+                SparkChatStore.finalizeLastAssistant("未配置 API Key，请去「设置」选择服务商并填写 Key。")
                 _statusHint.value = "未配置 API Key"
                 speakHint(context, "未配置 API Key，请去设置填写")
                 return@launch
@@ -1035,26 +1139,30 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
                 CalendarContext.block()?.let { appendLine(it) }
                 place?.description?.let { appendLine("位置：$it") }
                 if (weatherLine != null) appendLine("【实时天气】$weatherLine")
-                runCatching {
-                    val store = (appContext as? TravelApp)?.memoryStore
-                    val facts = store?.profileFacts().orEmpty()
-                    if (facts.isNotEmpty()) {
-                        appendLine("【关于用户】")
-                        facts.take(10).forEach { appendLine("- $it") }
-                    }
+                // 只注入当前对话对象的画像与收藏——别的成员的记忆一条都不能进这次请求
+                val profileBlock = memory.profileContext(role.id, role.name, limit = 10)
+                if (profileBlock.isNotBlank()) {
+                    appendLine()
+                    append(profileBlock)
+                }
+                val memoryBlock = memory.relevantContext(
+                    query = userText,
+                    ownerId = role.id,
+                    ownerName = role.name,
+                    excludeKinds = setOf(com.lvyoubao.app.data.MemoryStore.MemoryEntry.PROFILE),
+                )
+                if (memoryBlock.isNotBlank()) {
+                    appendLine()
+                    append(memoryBlock)
                 }
                 val relationBlock = voiceprintStore.relationshipContextBlock()
                 if (relationBlock.isNotBlank()) {
                     appendLine()
                     append(relationBlock)
                 }
-                if (rawSettings.speakerIdEnabled) {
-                    val speakerBlock = voiceprintStore.speakerContextBlock()
-                    if (speakerBlock.isNotBlank()) {
-                        appendLine()
-                        append(speakerBlock)
-                    }
-                }
+                // 每轮都明确告诉模型「在和谁说话、下面的记忆属于谁」——无论声纹开关是否开启
+                appendLine()
+                append(voiceprintStore.roleContextBlock(role.id, role.name))
             }
 
             val systemPrompt = """
@@ -1082,7 +1190,7 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
             val tSend = SystemClock.elapsedRealtime()
             val slowHint = launch {
                 delay(6_000)
-                if (speechBuffer.isEmpty() && _isStreaming.value) {
+                if (speechBuffer.isEmpty() && _isStreaming.value && stillThisTurn()) {
                     _statusHint.value = "还在等回应（网络有点慢）…"
                 }
             }
@@ -1120,51 +1228,65 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
                     AppTools.execute(appContext, curSettings, name, args) { card -> mapCards.add(card) }
                 },
                 onAnswer = { chunk ->
-                    if (speechBuffer.isEmpty() && chunk.isNotBlank()) {
-                        slowHint.cancel()
-                        LogStore.log("ai", "首字 ${SystemClock.elapsedRealtime() - tSend}ms（准备 ${tSend - tEnter}ms）")
+                    if (stillThisTurn()) {
+                        if (speechBuffer.isEmpty() && chunk.isNotBlank()) {
+                            slowHint.cancel()
+                            LogStore.log("ai", "首字 ${SystemClock.elapsedRealtime() - tSend}ms（准备 ${tSend - tEnter}ms）")
+                        }
+                        speechBuffer.append(chunk)
+                        SparkChatStore.updateLastAssistant(speechBuffer.toString())
+                        if (_eyeState.value != SparkEyeState.SPEAKING) {
+                            _eyeState.value = SparkEyeState.SPEAKING
+                            _statusHint.value = null
+                        }
+                        if (chunk.isNotBlank()) live.feed(chunk)
                     }
-                    speechBuffer.append(chunk)
-                    SparkChatStore.updateLastAssistant(speechBuffer.toString())
-                    if (_eyeState.value != SparkEyeState.SPEAKING) {
-                        _eyeState.value = SparkEyeState.SPEAKING
-                        _statusHint.value = null
-                    }
-                    if (chunk.isNotBlank()) live.feed(chunk)
                 },
             ).fold(
                 onSuccess = { reply ->
-                    slowHint.cancel()
-                    val finalAnswer = reply.answer.trim()
-                    SparkChatStore.updateLastAssistant(finalAnswer)
-                    mapCards.lastOrNull()?.let { SparkChatStore.attachMapCard(it) }
-                    _isStreaming.value = false
-                    SparkChatStore.appendHistory(OutMessage("user", userText, imageDataUrls))
-                    SparkChatStore.appendHistory(OutMessage("assistant", finalAnswer))
-
-                    live.finish()
-                    val spoke = live.awaitSpoken(4_000)
-                    if (!spoke && finalAnswer.isNotBlank()) {
+                    if (!stillThisTurn()) {
+                        // 会话已切走：丢弃这条已过期的流，连旧播报一起停掉
+                        live.cancel()
                         if (liveTts === live) liveTts = null
-                        _eyeState.value = SparkEyeState.SPEAKING
-                        TtsPlayer.speak(appContext, finalAnswer)
+                    } else {
+                        slowHint.cancel()
+                        val finalAnswer = reply.answer.trim()
+                        SparkChatStore.finalizeLastAssistant(finalAnswer)
+                        mapCards.lastOrNull()?.let { SparkChatStore.attachMapCard(it) }
+                        _isStreaming.value = false
+                        SparkChatStore.appendHistory(OutMessage("user", userText, imageDataUrls))
+                        SparkChatStore.appendHistory(OutMessage("assistant", finalAnswer))
+
+                        live.finish()
+                        val spoke = live.awaitSpoken(4_000)
+                        if (!spoke && finalAnswer.isNotBlank()) {
+                            if (liveTts === live) liveTts = null
+                            _eyeState.value = SparkEyeState.SPEAKING
+                            TtsPlayer.speak(appContext, finalAnswer)
+                        }
+                        scheduleKidQuizAfterPlayback(turnId, live = live, settingsSnapshot = rawSettings)
+                        LogStore.log("ai", "全文完成 总耗时 ${SystemClock.elapsedRealtime() - tEnter}ms（${finalAnswer.length} 字）")
+                        maybeSummarizeCurrentSession(rawSettings)
                     }
-                    scheduleKidQuizAfterPlayback(turnId, live = live, settingsSnapshot = rawSettings)
-                    LogStore.log("ai", "全文完成 总耗时 ${SystemClock.elapsedRealtime() - tEnter}ms（${finalAnswer.length} 字）")
                 },
                 onFailure = { err ->
-                    slowHint.cancel()
-                    live.cancel()
-                    if (liveTts === live) liveTts = null
-                    _eyeState.value = SparkEyeState.IDLE
-                    _isStreaming.value = false
-                    SparkChatStore.updateLastAssistant("请求出错啦：${err.message ?: "网络超时"}")
-                    _statusHint.value = "请求失败"
+                    if (stillThisTurn()) {
+                        slowHint.cancel()
+                        live.cancel()
+                        if (liveTts === live) liveTts = null
+                        _eyeState.value = SparkEyeState.IDLE
+                        _isStreaming.value = false
+                        SparkChatStore.finalizeLastAssistant("请求出错啦：${err.message ?: "网络超时"}")
+                        _statusHint.value = "请求失败"
+                    } else {
+                        live.cancel()
+                        if (liveTts === live) liveTts = null
+                    }
                 },
             )
         }
         requestJob.invokeOnCompletion {
-            if (liveTts == null) _isStreaming.value = false
+            if (liveTts == null && turnId == activeTurnId) _isStreaming.value = false
         }
         aiRequestJob = requestJob
     }
@@ -1190,15 +1312,31 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
         val settingsNow = settings.value
         if (settingsNow.apiKey.isBlank()) return
         viewModelScope.launch {
-            runCatching {
-                val store = (appContext as? TravelApp)?.sessionStore ?: return@launch
-                val sid = repo.currentSessionId.firstOrNull() ?: return@launch
-                val session = store.get(sid) ?: return@launch
-                val userCount = session.messages.count { it.role == "user" }
-                if (userCount <= session.summarizedUserCount || userCount - session.summarizedUserCount < 3) return@launch
-                if (memory.updateProfileFromSession(session, settingsNow)) {
-                    store.updateSummarizedUserCount(sid, userCount)
-                }
+            val sid = SparkChatStore.boundSessionId() ?: repo.currentSessionId.firstOrNull() ?: return@launch
+            maybeSummarizeSessionNow(sid, settingsNow)
+        }
+    }
+
+    /** 灵动模式每轮回答完也参与长期画像总结（此前只有全双工触发，对按住说话/唤醒/经典通话零记忆） */
+    private fun maybeSummarizeCurrentSession(settingsNow: AiSettings) {
+        val sid = SparkChatStore.boundSessionId() ?: return
+        viewModelScope.launch { maybeSummarizeSessionNow(sid, settingsNow) }
+    }
+
+    private suspend fun maybeSummarizeSessionNow(sid: String, settingsNow: AiSettings) {
+        if (settingsNow.apiKey.isBlank()) return
+        runCatching {
+            // SparkChatStore 的落库是异步入队的，稍等一拍让本轮问答写进 SessionStore 再总结
+            delay(300)
+            val store = app.sessionStore
+            val session = store.get(sid) ?: return
+            val userCount = session.messages.count { it.role == "user" }
+            if (userCount == 0 || userCount <= session.summarizedUserCount ||
+                userCount - session.summarizedUserCount < 3
+            ) return
+            // MemoryStore 自己按会话的 ownerId 只读写这位角色的画像，并内置全局串行锁
+            if (memory.updateProfileFromSession(session, settingsNow)) {
+                store.updateSummarizedUserCount(sid, userCount)
             }
         }
     }

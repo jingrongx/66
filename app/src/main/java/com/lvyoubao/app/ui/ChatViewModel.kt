@@ -44,6 +44,9 @@ import com.lvyoubao.app.ui.common.TtsPlayer
 import com.lvyoubao.app.ui.common.WakeHub
 import com.lvyoubao.app.ui.spark.CameraSnapshotHelper
 import com.lvyoubao.app.data.presetById
+import com.lvyoubao.app.data.speaker.RoleConversations
+import com.lvyoubao.app.data.speaker.SpeakerRole
+import com.lvyoubao.app.data.speaker.SpeakerRoles
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.text.SimpleDateFormat
@@ -82,6 +85,10 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
     private val voiceprintStore = app.voiceprintStore
     /** 端侧声纹识别出的当前活跃说话人（用于顶部与气泡实时显示） */
     val liveSpeaker = voiceprintStore.liveSpeaker
+    /** 当前对话对象（机主 / 某位声纹成员）：历史、记忆、提示词归属都以它为准 */
+    val activeRole = voiceprintStore.activeRole
+    /** 角色 → 会话切换串行化：声纹自动切、手动切、发送时 ensure 可能同时发生，不能各建一份会话 */
+    private val roleSessionMutex = Mutex()
 
     /** 与云端 ASR 并发执行的端侧声纹识别 */
     suspend fun identifyVoiceFile(file: File) {
@@ -93,6 +100,10 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
 
     /** 统一按住说话控制器（普通模式、大字模式主界面及经典通话共用） */
     val holdTalk = HoldTalkController(viewModelScope)
+
+    /** 全双工开工时锁定的对话对象与会话：整通电话只落这个角色的历史/记忆（全双工没有逐轮声纹） */
+    private var duplexRole: SpeakerRole = SpeakerRoles.OWNER
+    private var duplexSessionId: String? = null
 
     /** 统一豆包全双工通话控制器（普通模式、大字模式共用） */
     val callController = DuplexCallController(
@@ -162,13 +173,22 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
         kidQuizStartJob = null
         cancelLiveTts()
         _speech.value = Speech.NONE
-        callController.start(
-            settings = settings,
-            persona = DuplexCallSetup.PERSONA_TRAVEL,
-            history = duplexHistory(currentSessionId.value),
-            deviceTools = true,
-            autoCollapse = false,
-        )
+        viewModelScope.launch {
+            runCatching {
+                val role = voiceprintStore.activeRole.value
+                duplexRole = role
+                duplexSessionId = ensureSessionForRole(role)
+                callController.start(
+                    settings = settings,
+                    persona = DuplexCallSetup.PERSONA_TRAVEL,
+                    history = duplexHistory(duplexSessionId),
+                    deviceTools = true,
+                    autoCollapse = false,
+                    ownerSpeakerId = role.id,
+                    ownerSpeakerName = role.name,
+                )
+            }
+        }
     }
 
     /** 当前草稿是否由语音识别注入（发送时据此切用 voiceLlmModel，手清草稿时复位） */
@@ -534,7 +554,8 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                 callSettings.apiKey.isNotBlank() &&
                 !LocalCommandRouter.isInstantLocalCommand(draft)
             val recent = if (canPolish) recentDialogue() else ""
-            val facts = if (canPolish) memory.profileFacts().take(8).joinToString("；") else ""
+            val callRole = voiceprintStore.activeRole.value
+            val facts = if (canPolish) memory.profileFacts(callRole.id).take(8).joinToString("；") else ""
             val callDialect = settingsValue.effectiveCallDialect()
 
             // 通话问句（≤ CALL_SYNC_POLISH_MAX 字）：限时同步 AI 纠错，纠错稿真正进模型
@@ -590,7 +611,7 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
         ?.messages
         ?.takeLast(6)
         ?.joinToString("\n") { m ->
-            (if (m.role == "user") "用户" else "助手") + "：" + m.text.take(80)
+            (if (m.role == "user") voiceprintStore.activeRole.value.name else "助手") + "：" + m.text.take(80)
         }
         .orEmpty()
 
@@ -613,6 +634,29 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
     }
 
     init {
+        // 启动时以「当前会话」的归属为准对齐当前对话对象（升级后旧会话默认归机主）；然后持续监听
+        // activeRole 的任何变化（声纹命中/手动选择）立刻切会话，保证界面、历史、收藏状态始终同源。
+        viewModelScope.launch {
+            runCatching {
+                val cur = repo.currentSessionId.firstOrNull()?.let { sessions.get(it) }
+                if (cur != null) {
+                    val role = voiceprintStore.resolveRole(cur.ownerId, cur.ownerName)
+                    if (voiceprintStore.activeRole.value.id != role.id) {
+                        voiceprintStore.selectRole(role.id, cur.ownerName)
+                    }
+                }
+            }
+            voiceprintStore.activeRole.collect { role ->
+                runCatching {
+                    val before = repo.currentSessionId.firstOrNull()
+                    val target = ensureSessionForRole(role)
+                    if (target != before && (_ui.value.sending || _stream.value != null)) {
+                        // 用户/声纹切了对话对象：旧角色的在途回答不再显示在新角色会话上，取消掉
+                        stopAnswering()
+                    }
+                }
+            }
+        }
         // 纠错飞轮：加载用户纠正记录（语音稿 vs 用户实际发送的差异对），AI 纠错时注入提示词
         HotwordCorrector.loadLearnedFixes(app.applicationContext)
         // 监听边聊边学设置，实时开关/更新出题引擎（通话与按住说话共享）
@@ -638,9 +682,11 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
             memory.entries.value.filter { it.kind == MemoryStore.MemoryEntry.EVIDENCE }.map { it.title }
 
     /** 已收藏证据的标题集：回答卡底部「收藏/已收藏」按钮状态的唯一数据源，收藏/取消收藏实时刷新 */
-    val savedEvidenceTitles: StateFlow<Set<String>> = memory.entries
-        .map { list -> list.filter { it.kind == MemoryStore.MemoryEntry.EVIDENCE }.map { it.title }.toSet() }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptySet())
+    val savedEvidenceTitles: StateFlow<Set<String>> =
+        combine(memory.entries, voiceprintStore.activeRole) { list, role ->
+            list.filter { it.kind == MemoryStore.MemoryEntry.EVIDENCE && it.ownerId == role.id }
+                .map { it.title }.toSet()
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptySet())
 
     /** 回答对应的证据标题（与 MemoryStore.add 落盘时的 take(60) 截断规则一致，用于判断是否已收藏） */
     fun evidenceTitle(message: SessionMessage): String = message.text.take(60).ifBlank { "无标题" }
@@ -735,8 +781,12 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
         if (asr.isBlank() && answer.isBlank() && imagePaths.isEmpty()) return
         viewModelScope.launch {
             duplexCommitMutex.withLock {
-                var sid = sessions.currentSessionId.firstOrNull()
-                if (sid == null || sessions.get(sid) == null) sid = sessions.create().id
+                // 用开工时锁定的归属会话：即使中途别人动了「当前对话对象」，这通电话的问答也不串角色
+                var sid = duplexSessionId ?: sessions.currentSessionId.firstOrNull()
+                if (sid == null || sessions.get(sid) == null) {
+                    sid = ensureSessionForRole(duplexRole)
+                    duplexSessionId = sid
+                }
                 val msgs = sessions.get(sid)?.messages.orEmpty()
                 val norm = { s: String -> s.filterNot { it.isWhitespace() } }
                 val lastTwo = msgs.takeLast(2)
@@ -763,6 +813,7 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                         hadImage = hadImage,
                         imagePaths = imagePaths,
                         ts = System.currentTimeMillis(),
+                        speakerName = if (duplexRole.isOwner) null else duplexRole.name,
                     ),
                 )
                 if (answer.isNotBlank()) {
@@ -782,12 +833,14 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
 
     /** 豆包通话开工配置用：当前会话转 OutMessage（DuplexCallSetup 裁成成对 QA 注入记忆） */
     fun duplexHistory(sid: String?): List<OutMessage> =
-        sessions.get(sid)?.messages.orEmpty().map { OutMessage(role = it.role, text = it.text) }
+        sessions.get(sid)?.messages.orEmpty()
+            .filter { (it.role == "user" || it.role == "assistant") && it.text.isNotBlank() }
+            .map { OutMessage(role = it.role, text = it.toChatText()) }
 
     /** 通话中 FC 工具带回的地图卡，挂到当前会话最后一条回答上 */
     fun attachDuplexMapCard(card: com.lvyoubao.app.data.MapCardData) {
         viewModelScope.launch {
-            val sid = sessions.currentSessionId.firstOrNull() ?: return@launch
+            val sid = duplexSessionId ?: sessions.currentSessionId.firstOrNull() ?: return@launch
             sessions.attachMapCard(sid, card)
         }
     }
@@ -795,7 +848,7 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
     /** 通话落库后触发：通话也是会话，攒够新 user 消息就总结进长期画像（与文本聊天同口径） */
     fun summarizeCallTurns() {
         viewModelScope.launch {
-            val sid = sessions.currentSessionId.firstOrNull() ?: return@launch
+            val sid = duplexSessionId ?: sessions.currentSessionId.firstOrNull() ?: return@launch
             maybeSummarizeSession(sid, repo.settings.firstOrNull() ?: AiSettings())
         }
     }
@@ -846,6 +899,7 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
     }
 
     private val polishInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+    private var polishJob: Job? = null
 
     /** 在途回答的发送协程：免按通话打断时取消（半截答案不落库），send() 里赋值 */
     private var sendJob: Job? = null
@@ -865,7 +919,7 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
      *   或夹带无关内容；用户已手动改动/已发送则不覆盖。
      */
     private fun polishDraftWithAi() {
-        viewModelScope.launch {
+        val job = viewModelScope.launch {
             if (!polishInFlight.compareAndSet(false, true)) return@launch
             try {
                 val rawSettings = repo.settings.firstOrNull() ?: return@launch
@@ -878,10 +932,10 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                     ?.messages
                     ?.takeLast(6)
                     ?.joinToString("\n") { m ->
-                        (if (m.role == "user") "用户" else "助手") + "：" + m.text.take(80)
+                        (if (m.role == "user") voiceprintStore.activeRole.value.name else "助手") + "：" + m.text.take(80)
                     }
                     .orEmpty()
-                val facts = memory.profileFacts().take(8).joinToString("；")
+                val facts = memory.profileFacts(voiceprintStore.activeRole.value.id).take(8).joinToString("；")
                 val polished = VoicePolish.correct(
                     settings = settingsValue,
                     draft = draft,
@@ -898,6 +952,8 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                 _ui.update { it.copy(polishing = false) }
             }
         }
+        polishJob = job
+        job.invokeOnCompletion { if (polishJob === job) polishJob = null }
     }
 
     private fun String.trimMatching(vararg quotes: Char): String {
@@ -941,6 +997,7 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
         if (state.sending || state.polishing) return
         val sid = currentSessionId.value ?: return
         viewModelScope.launch {
+            syncRoleFromSession(sid)
             sessions.truncateFrom(sid, message.ts)
             restoreToDraft(message)
         }
@@ -951,6 +1008,7 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
         if (state.sending || state.polishing) return
         val sid = currentSessionId.value ?: return
         viewModelScope.launch {
+            syncRoleFromSession(sid)
             sessions.truncateFrom(sid, message.ts)
             restoreToDraft(message)
             send(context)
@@ -1047,9 +1105,15 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
         val state = _ui.value
         val question = (directQuestion ?: state.question).trim()
         val attachmentsForSend = if (directQuestion == null) state.attachments else emptyList()
-        val isPolishingBlocked = directQuestion == null && state.polishing
-        // 纠错中禁发：发出去的就是没改对的稿子；等改完回填或 8 秒超时放行
-        if ((question.isBlank() && attachmentsForSend.isEmpty()) || state.sending || isPolishingBlocked) return
+        // 用户主动点发送时不再让「智能纠错」拖住：取消在途纠错，直接用当前输入框里的稿子发。
+        // 用户想等纠错可以等它自动回填；急着问就直接发——发送权永远优先于后台润色。
+        if (directQuestion == null && state.polishing) {
+            polishJob?.cancel()
+            polishJob = null
+            polishInFlight.set(false)
+            _ui.update { it.copy(polishing = false) }
+        }
+        if ((question.isBlank() && attachmentsForSend.isEmpty()) || state.sending) return
 
         val isVoiceInput = voiceTurn || isCallTurn || (directQuestion == null && hasVoiceInputInDraft)
         if (directQuestion == null) {
@@ -1112,12 +1176,9 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                 pickedImages.take(preset.maxImages)
             } else pickedImages
 
-            // 确保有当前会话
-            var sid = currentSessionId.value
-            if (sid == null || sessions.get(sid) == null) {
-                sid = sessions.create().id
-            }
-            val sessionId = sid
+            // 角色 → 会话：历史、滚动摘要、当前消息流都是这个人的；声纹命中/手动切换后在这里落到对应会话
+            val role = voiceprintStore.activeRole.value
+            val sessionId = ensureSessionForRole(role)
 
             val now = System.currentTimeMillis()
             val hadImage = imageAttachments.isNotEmpty()
@@ -1126,9 +1187,8 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                 if (hadImage) "（看看这个）" else "（附件）"
             }
             val sentImagePaths = imageAttachments.mapNotNull { it.localPath }
-            val currentSpeaker = if (isVoiceInput && rawSettings.speakerIdEnabled) {
-                voiceprintStore.currentSpeakerName()
-            } else null
+            // 会话归属就是当前角色；家庭成员在气泡上显示身份徽章，机主本人保持简洁
+            val currentSpeaker = if (role.isOwner) null else role.name
             sessions.appendMessage(
                 sessionId,
                 SessionMessage(
@@ -1138,6 +1198,8 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                     imagePaths = sentImagePaths,
                     ts = now,
                     speakerName = currentSpeaker,
+                    ownerId = role.id,
+                    ownerName = role.name,
                 ),
             )
 
@@ -1172,6 +1234,8 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                         text = question,
                         noteStore = noteStore,
                         memoryStore = memory,
+                        roleId = role.id,
+                        roleName = role.name,
                         isContinuousActive = isCallTurn || classicCallActive,
                     )
                 ) {
@@ -1240,6 +1304,18 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                 }
             }
 
+            // 只有天气/附近/路线这类真要位置的问题才等一次新鲜定位（最长 1.2 秒）；
+            // 普通问题用 O(1) 的缓存位置直接放行，后台顺便预热，绝不再为每句话白等 8 秒。
+            val wantsWeather = WEATHER_INTENT.containsMatchIn(question)
+            val wantsPlace = wantsWeather || PLACE_INTENT.containsMatchIn(question)
+            var place: LocationContext.Place? = LocationContext.current(context)
+            if (wantsPlace) {
+                place = withTimeoutOrNull(1_600L) {
+                    LocationContext.fresh(context, timeoutMs = 1_200)
+                } ?: place
+            } else {
+                LocationContext.prewarm(context)
+            }
             // 组装上下文：位置 + 本地记忆（个人飞轮）
             val contextBlock = buildString {
                 appendLine("【当前情境】")
@@ -1250,11 +1326,12 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                 } else {
                     appendLine("时间：" + SimpleDateFormat("yyyy-MM-dd HH:mm EEEE", Locale.CHINA).format(Date()))
                 }
-                if (LocationContext.hasPermission(context)) {
-                    // fresh：缓存过期就主动定位一次，别拿几小时前的旧位置答「附近」
-                    LocationContext.fresh(context)?.let { appendLine("位置：${it.description}") }
-                } else {
+                if (place != null) {
+                    appendLine("位置：${place!!.description}")
+                } else if (!LocationContext.hasPermission(context)) {
                     appendLine("位置：未授权定位（不要假设用户位置，答不了就问）")
+                } else {
+                    appendLine("位置：暂时没有可用的定位（不要假设用户位置，答不了就问）")
                 }
                 val home = settingsValue.homeAddress.trim()
                 if (home.isNotBlank()) {
@@ -1262,13 +1339,18 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                     appendLine("【常用地址】家的地址：$home")
                     appendLine("用户问回家/回家的路怎么走时，目的地就是它：map 字段 type=route、destination 填这个地址、origin 留空（=当前位置），answer 一句话报距离和预计时间；绝不要反问回哪，也不要联想成歌名/游戏/影视。")
                 }
-                val profileBlock = memory.profileContext()
+                val profileBlock = memory.profileContext(role.id, role.name)
                 if (profileBlock.isNotBlank()) {
                     appendLine()
                     append(profileBlock)
                 }
                 // 画像已整体注入，此处排除 PROFILE 避免同一条记忆在 Prompt 里重复出现两次
-                val memoryBlock = memory.relevantContext(question, excludeKinds = setOf(MemoryStore.MemoryEntry.PROFILE))
+                val memoryBlock = memory.relevantContext(
+                    query = question,
+                    ownerId = role.id,
+                    ownerName = role.name,
+                    excludeKinds = setOf(MemoryStore.MemoryEntry.PROFILE),
+                )
                 if (memoryBlock.isNotBlank()) {
                     appendLine()
                     append(memoryBlock)
@@ -1279,13 +1361,9 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                     appendLine()
                     append(relationBlock)
                 }
-                if (rawSettings.speakerIdEnabled) {
-                    val speakerBlock = voiceprintStore.speakerContextBlock()
-                    if (speakerBlock.isNotBlank()) {
-                        appendLine()
-                        append(speakerBlock)
-                    }
-                }
+                // 每轮都明确告诉模型「现在在和谁说话、下面的记忆属于谁」——不再依赖声纹开关或过期 live 状态
+                appendLine()
+                append(voiceprintStore.roleContextBlock(role.id, role.name))
             }
 
             val userText = buildString {
@@ -1338,10 +1416,10 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
             // 位置：先吃缓存（0ms），没有再定位 ≤1.2 秒；没授权定位也能走 IP 反查，别把天气整条堵死。
             // 预报本身在 WeatherClient 里有 10 分钟缓存——Open-Meteo 在境外，跨境查一次要一两秒。
             var weatherBlock: String? = null
-            if (WEATHER_INTENT.containsMatchIn(question)) {
+            if (wantsWeather) {
                 runCatching {
-                    val here = LocationContext.current(context)
-                        ?: LocationContext.fresh(context, timeoutMs = 1_200)
+                    // 复用上面按位置意图拿到的新鲜定位，不再串行等第二次
+                    val here = place
                     if (here != null) {
                         val fc = withContext(Dispatchers.IO) {
                             runCatching {
@@ -1373,9 +1451,8 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                 val now = Date()
                 val dateStr = SimpleDateFormat("yyyy-MM-dd", Locale.CHINA).format(now)
                 val weekStr = SimpleDateFormat("EEEE", Locale.CHINA).format(now)
-                val locDesc = if (LocationContext.hasPermission(context)) {
-                    LocationContext.current(context)?.description?.ifBlank { "中国" } ?: "中国"
-                } else "中国"
+                // 用本次上下文已解析的定位描述（缓存命中 0ms），不在组装提示词时再调 Geocoder
+                val locDesc = place?.description?.ifBlank { "中国" } ?: "中国"
                 // DeepSeek 契约头 <date>,<weekday>,<location>,<platform>,<language>：
                 // platform 只认 App/Web（"Android" 被服务端 400 拒绝）；location 含逗号会把
                 // 5 字段挤成 6 字段（描述里"坐标 114.70, 23.74"），逗号一律换成空格
@@ -1426,25 +1503,33 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                     AppTools.execute(context, settingsValue, name, args) { card -> mapCards.add(card) }
                 },
                 onAnswer = { d ->
-                    _stream.update { cur -> val s = cur ?: StreamState(); s.copy(answer = s.answer + d) }
-                    // 要出声的话：这一段刚吐出来的字顺带喂给播报流水线，凑够一句就先开口
-                    if (liveSpeakEnabled && d.isNotBlank()) {
-                        liveTtsOrCreate().feed(d)
+                    // 切角色/切会话/被打断后 activeReplyTurnId 已变：阻塞 IO 迟到的旧回调一律不接收，
+                    // 否则会把旧角色的回答重新显示/念出来（并喂进新角色的播报会话）。
+                    if (turnId == activeReplyTurnId) {
+                        _stream.update { cur -> val s = cur ?: StreamState(); s.copy(answer = s.answer + d) }
+                        // 要出声的话：这一段刚吐出来的字顺带喂给播报流水线，凑够一句就先开口
+                        if (liveSpeakEnabled && d.isNotBlank()) {
+                            liveTtsOrCreate().feed(d)
+                        }
                     }
                 },
                 // 思考链展示清洗：模型在 reasoning_content 里也会"演练"工具调用（XML 标签逐字到达），
                 // 原样上屏就是一坨代码——剥掉成对块、藏住未闭合的半截，普通思考内容不受影响
                 onReasoning = { d ->
-                    _stream.update { cur ->
-                        val s = cur ?: StreamState()
-                        s.copy(reasoning = AiClient.stripReasoningDisplay(s.reasoning + d))
+                    if (turnId == activeReplyTurnId) {
+                        _stream.update { cur ->
+                            val s = cur ?: StreamState()
+                            s.copy(reasoning = AiClient.stripReasoningDisplay(s.reasoning + d))
+                        }
                     }
                 },
                 // 退化输出自动重试时复位流式卡：重试的内容从头累积，不和上一轮的垃圾拼在一起
                 onRetry = {
-                    _stream.value = StreamState()
-                    cancelLiveTts()
-                    _speech.value = Speech.NONE
+                    if (turnId == activeReplyTurnId) {
+                        _stream.value = StreamState()
+                        cancelLiveTts()
+                        _speech.value = Speech.NONE
+                    }
                 },
                 onTitle = { title ->
                     viewModelScope.launch {
@@ -1453,50 +1538,67 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                 },
             ).fold(
                 onSuccess = { reply ->
-                    // 地图卡三级来源：工具捕获 > AI 输出的地图意图 > 关键词兜底
-                    val mapCard = mapCards.lastOrNull()
-                        ?: reply.map?.let { buildMapCardFromIntent(context, settingsValue, it) }
-                        ?: buildFallbackPlaceCard(context, settingsValue, question)
-                    sessions.appendMessage(
-                        sessionId,
-                        SessionMessage(
-                            role = "assistant",
-                            text = reply.answer,
-                            steps = reply.steps,
-                            action = reply.action,
-                            // 兜底提示语本身不该再被规则校验挑刺（「没带数字」）
-                            violations = if (reply.answer == AiClient.DEGENERATE_ANSWER) emptyList() else RuleValidator.validate(reply),
-                            mapCard = mapCard,
-                            ts = System.currentTimeMillis(),
-                        ),
-                    )
-                    _stream.value = null
-                    _ui.update(clearDraftUi)
-                    // 播报收尾：等整段流式/兜底播报与音轨彻底排空后再协调「边聊边学」出题，严防抢弹中断播报
-                    val live = takeLiveTts()
-                    live?.finish()
-                    if (live == null) {
-                        _speech.value = Speech.NONE
+                    if (turnId == activeReplyTurnId) {
+                        // 地图卡三级来源：工具捕获 > AI 输出的地图意图 > 关键词兜底
+                        val mapCard = mapCards.lastOrNull()
+                            ?: reply.map?.let { buildMapCardFromIntent(context, settingsValue, it) }
+                            ?: buildFallbackPlaceCard(context, settingsValue, question)
+                        sessions.appendMessage(
+                            sessionId,
+                            SessionMessage(
+                                role = "assistant",
+                                text = reply.answer,
+                                steps = reply.steps,
+                                action = reply.action,
+                                // 兜底提示语本身不该再被规则校验挑刺（「没带数字」）
+                                violations = if (reply.answer == AiClient.DEGENERATE_ANSWER) emptyList() else RuleValidator.validate(reply),
+                                mapCard = mapCard,
+                                ts = System.currentTimeMillis(),
+                            ),
+                        )
+                        _stream.value = null
+                        _ui.update(clearDraftUi)
+                        // 播报收尾：等整段流式/兜底播报与音轨彻底排空后再协调「边聊边学」出题，严防抢弹中断播报
+                        val live = takeLiveTts()
+                        live?.finish()
+                        if (live == null) {
+                            _speech.value = Speech.NONE
+                        }
+                        scheduleKidQuizAfterPlayback(
+                            turnId = turnId,
+                            context = context,
+                            settingsValue = rawSettings,
+                            live = live,
+                            waitedFallback = live != null && liveSpeakEnabled,
+                            allowSpeakQuiz = classicCallActive || rawSettings.autoSpeak,
+                        )
+                        maybeSummarizeSession(sessionId, settingsValue)
+                        refreshSessionSummary(sessionId, settingsValue)
                     }
-                    scheduleKidQuizAfterPlayback(
-                        turnId = turnId,
-                        context = context,
-                        settingsValue = rawSettings,
-                        live = live,
-                        waitedFallback = live != null && liveSpeakEnabled,
-                        allowSpeakQuiz = classicCallActive || rawSettings.autoSpeak,
-                    )
-                    maybeSummarizeSession(sessionId, settingsValue)
-                    refreshSessionSummary(sessionId, settingsValue)
                 },
                 onFailure = { e ->
-                    cancelLiveTts()
-                    _speech.value = Speech.NONE
-                    _stream.value = null
-                    _ui.update { it.copy(sending = false, error = e.message ?: "请求失败") }
+                    if (turnId == activeReplyTurnId) {
+                        cancelLiveTts()
+                        _speech.value = Speech.NONE
+                        _stream.value = null
+                        _ui.update { it.copy(sending = false, error = e.message ?: "请求失败") }
+                    }
                 },
             )
         }
+    }
+
+    /** 当前角色 → 其会话：当前会话属于这个角色就不动；否则续上该角色最近的会话，没有就新建 */
+    private suspend fun ensureSessionForRole(role: SpeakerRole): String = roleSessionMutex.withLock {
+        // 以 DataStore 的当前会话为准（setCurrent 挂起直到写入完成），不用可能慢一帧的 stateIn 缓存
+        val cur = runCatching { repo.currentSessionId.firstOrNull() }.getOrNull()
+        RoleConversations.ensureSession(sessions, role, cur)
+    }
+
+    /** 手动选择对话对象（机主 / 某位声纹成员）：立刻显示这个人的历史并续上他的会话 */
+    fun selectRole(roleId: String) {
+        // activeRole 收集器会同步切换会话（含串行锁）
+        voiceprintStore.selectRole(roleId)
     }
 
     fun newSession(onReady: (String) -> Unit = {}) {
@@ -1505,14 +1607,35 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
             currentSessionId.value?.let {
                 maybeSummarizeSession(it, repo.settings.firstOrNull() ?: AiSettings(), force = true)
             }
-            onReady(sessions.create().id)
+            val role = voiceprintStore.activeRole.value
+            onReady(sessions.create(role.id, role.name).id)
         }
     }
 
     fun switchSession(id: String, onReady: () -> Unit = {}) {
         viewModelScope.launch {
+            val oldSid = currentSessionId.value
             sessions.setCurrent(id)
+            // 打开别人的会话 = 切换当前对话对象；之后新问题归这个人，历史/记忆跟随该角色
+            sessions.get(id)?.let { s ->
+                if (sessions.get(oldSid)?.ownerId != s.ownerId && (_ui.value.sending || _stream.value != null)) {
+                    // 切到另一个角色的会话：旧角色的在途回答不显示在这个人的页面上
+                    stopAnswering()
+                }
+                if (voiceprintStore.activeRole.value.id != s.ownerId) {
+                    // fallbackName 让已删除成员的旧会话仍保持自己的归档角色，不会被当成机主的
+                    voiceprintStore.selectRole(s.ownerId, s.ownerName)
+                }
+            }
             onReady()
+        }
+    }
+
+    /** 编辑/重发前把「当前对话对象」对齐到这条消息所在会话的角色，避免改机主的问题却发进别人的会话 */
+    private suspend fun syncRoleFromSession(sessionId: String) {
+        val s = sessions.get(sessionId) ?: return
+        if (voiceprintStore.activeRole.value.id != s.ownerId) {
+            voiceprintStore.selectRole(s.ownerId, s.ownerName)
         }
     }
 
@@ -1620,8 +1743,12 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
     fun toggleSaveMemory(message: SessionMessage) {
         viewModelScope.launch {
             val title = evidenceTitle(message)
+            // 收藏属于被答复的人：优先用消息自己的归属，旧消息回落到当前对话对象
+            val fallback = voiceprintStore.activeRole.value
+            val ownerId = message.ownerId?.takeIf { it.isNotBlank() } ?: fallback.id
+            val ownerName = message.ownerName?.takeIf { it.isNotBlank() } ?: fallback.name
             val existing = memory.entries.value.firstOrNull {
-                it.kind == MemoryStore.MemoryEntry.EVIDENCE && it.title == title
+                it.kind == MemoryStore.MemoryEntry.EVIDENCE && it.title == title && it.ownerId == ownerId
             }
             if (existing != null) {
                 memory.remove(existing.ts)
@@ -1631,6 +1758,8 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                     title = title,
                     detail = (message.steps.takeIf { it.isNotEmpty() }?.joinToString("；") ?: message.text),
                     source = "AI 回答（用户收藏）",
+                    ownerId = ownerId,
+                    ownerName = ownerName,
                 )
             }
             _ui.update { it.copy(error = null) }
@@ -1924,6 +2053,8 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
 
         /** 天气类问题（强制注入专业气象数据） */
         val WEATHER_INTENT = Regex("天气|下雨|下雪|降雪|降雨|天晴|放晴|转晴|晴不晴|气温|温度|几度|冷不冷|热不热|穿什么|带伞|雨伞|刮风|风力|风速|湿度|降水")
+        /** 位置类问题：只有这些才值得在发送前等一次新鲜定位；其余问题用缓存快照直接放行 */
+        val PLACE_INTENT = Regex("附近|周边|在哪|在哪儿|在哪里|哪儿有|什么地方|多远|怎么走|怎么去|怎么到|导航|路线|带我去|定位|位置|这是哪")
         /** 拼一条消息的可朗读文本（回答 + 要点 + 建议），会话页与大字模式共用 */
         fun speakableText(message: SessionMessage): String = message.speechText ?: buildString {
             // v0.8.48：正文里的表格读成「列头…第1行…」、图表跳过（读代码没意义），其余文本原样

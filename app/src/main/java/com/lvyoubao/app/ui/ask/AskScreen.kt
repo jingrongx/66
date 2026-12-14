@@ -118,6 +118,7 @@ import com.lvyoubao.app.ui.common.CardShareDialog
 import com.lvyoubao.app.ui.common.CardShareTipDialog
 import com.lvyoubao.app.ui.common.rememberCardShareState
 import com.lvyoubao.app.ui.common.rememberDraftValue
+import com.lvyoubao.app.ui.common.RoleChipSelector
 import com.lvyoubao.app.ui.map.RouteMapCard
 import com.lvyoubao.app.ui.update.UpdateReadyDialog
 import java.time.Instant
@@ -167,6 +168,8 @@ fun AskScreen(
     val duplexUi by vm.callController.ui.collectAsState()
     val classicKidQuiz by vm.kidQuiz.collectAsState()
     val liveSpeaker by vm.liveSpeaker.collectAsState()
+    val activeRole by vm.activeRole.collectAsState()
+    val voiceProfiles by app.voiceprintStore.profiles.collectAsState()
     var showClassicCall by remember { mutableStateOf(false) }
     val standbyAllowed by WakeHub.standbyAllowed.collectAsState()
     val wakeOneShot by WakeHub.listeningOneShot.collectAsState()
@@ -326,10 +329,17 @@ fun AskScreen(
         }
     }
 
-    // 新消息到达 / 流式内容增长时滚到底部
-    LaunchedEffect(messages.size, state.sending, streamState?.answer?.length) {
+    // 新消息到达 / 流式内容增长时滚到底部：按 160 字分桶，避免每个 delta 都中断并重启滚动动画
+    val streamBucket = (streamState?.answer?.length ?: 0) / 160
+    LaunchedEffect(messages.size, state.sending, streamBucket) {
         if (messages.isNotEmpty()) {
-            listState.animateScrollToItem((messages.size + if (state.sending) 1 else 0).coerceAtLeast(0))
+            try {
+                listState.animateScrollToItem((messages.size + if (state.sending) 1 else 0).coerceAtLeast(0))
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // 列表项尚未布局完成等瞬时错误：下一次分桶触发会再滚
+            }
         }
     }
 
@@ -487,6 +497,19 @@ fun AskScreen(
                     Icon(Icons.Default.Settings, contentDescription = "设置")
                 }
             }
+            // 当前在和谁说话：点按切换对话对象，历史/记忆/提示词归属随之切换（声纹命中会自动切）
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                RoleChipSelector(
+                    activeRole = activeRole,
+                    profiles = voiceProfiles,
+                    onSelect = { vm.selectRole(it) },
+                )
+            }
 
             if (updateAvailable) {
                 Spacer(Modifier.height(8.dp))
@@ -599,7 +622,7 @@ fun AskScreen(
                     }
                 }
                 val latestAssistantTs = messages.lastOrNull { it.role == "assistant" }?.ts
-                items(messages) { message ->
+                items(messages, key = { it.ts }) { message ->
                     when (message.role) {
                         "user" -> UserBubble(
                             message,
@@ -703,7 +726,7 @@ fun AskScreen(
                     // 不然识别结果停在原光标处，看着像「跑到最前面」
                     if (state.polishing) {
                         Text(
-                            "⏳ 正在智能纠错（结合上下文修识别错字），改完才能发送…",
+                            "⏳ 正在智能纠错… 可以直接点发送，用当前文字发出",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.secondary,
                             modifier = Modifier.padding(start = 8.dp, bottom = 4.dp),
@@ -835,7 +858,7 @@ fun AskScreen(
                                     keyboard?.hide()
                                     vm.send(context)
                                 },
-                                enabled = !state.sending && !state.polishing,
+                                enabled = !state.sending,
                             ) {
                                 Icon(
                                     Icons.Default.Send,
@@ -1008,7 +1031,8 @@ private fun SessionDrawerRow(
                 overflow = TextOverflow.Ellipsis,
             )
             Text(
-                session.messages.lastOrNull()?.text?.take(30) ?: "（空会话）",
+                "${session.ownerName.ifBlank { "机主" }} · " +
+                    (session.messages.lastOrNull()?.text?.take(30) ?: "（空会话）"),
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,

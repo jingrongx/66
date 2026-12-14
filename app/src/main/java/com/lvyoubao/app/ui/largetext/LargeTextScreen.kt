@@ -110,9 +110,11 @@ import com.lvyoubao.app.R
 import com.lvyoubao.app.TravelApp
 import com.lvyoubao.app.data.CallTimer
 import com.lvyoubao.app.data.ChatSession
+import com.lvyoubao.app.data.LocationContext
 import com.lvyoubao.app.data.SessionMessage
 import com.lvyoubao.app.ui.ChatViewModel
 import com.lvyoubao.app.ui.SentImageThumbnails
+import com.lvyoubao.app.ui.common.RoleChipSelector
 import com.lvyoubao.app.ui.common.CardShareDialog
 import com.lvyoubao.app.ui.common.AutoSpeakEffect
 import com.lvyoubao.app.ui.common.CardShareTipDialog
@@ -323,6 +325,8 @@ fun LargeTextScreen(
     val alarmText by CallTimer.alarmText.collectAsState()
     val ttsState by TtsPlayer.state.collectAsState()
     val liveSpeaker by vm.liveSpeaker.collectAsState()
+    val activeRole by vm.activeRole.collectAsState()
+    val voiceProfiles by app.voiceprintStore.profiles.collectAsState()
 
     val context = LocalContext.current
     val keyboard = LocalSoftwareKeyboardController.current
@@ -361,6 +365,10 @@ fun LargeTextScreen(
             vm.stopAnswering()
             showClassicCall = false
         }
+    }
+    // 与普通模式一致：进大字会话页后台预热一次定位，发问时直接用缓存，不用等定位
+    LaunchedEffect(Unit) {
+        if (LocationContext.hasPermission(context)) LocationContext.prewarm(context)
     }
 
     // ---------- 语音：按住说话（与普通/灵动共用 HoldTalkController） ----------
@@ -449,10 +457,18 @@ fun LargeTextScreen(
         suppressed = showSettings || showUpdate,
     )
 
-    LaunchedEffect(messages.size, state.sending, streamState?.answer?.length) {
+    // 流式正文按 160 字分桶触发滚动，不再每来一个 delta 就打断上一次滚动动画
+    val streamBucket = (streamState?.answer?.length ?: 0) / 160
+    LaunchedEffect(messages.size, state.sending, streamBucket) {
         if (messages.isNotEmpty()) {
             val target = (messages.size - 1 + if (state.sending) 1 else 0).coerceAtLeast(0)
-            runCatching { listState.animateScrollToItem(target) }
+            try {
+                listState.animateScrollToItem(target)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // 列表项尚未布局完成等瞬时错误：下一次分桶触发会再滚
+            }
         }
     }
 
@@ -498,7 +514,7 @@ fun LargeTextScreen(
     val wakeReady = standbyAllowed && settings.wakeWordEnabled && SpeechInput.hasRecordPermission(context) &&
         !holdState.isBusy && !duplexUi.active && !showClassicCall
     val canSend = (state.question.isNotBlank() || state.attachments.isNotEmpty()) &&
-        !state.sending && !state.polishing
+        !state.sending
     val isTtsBusy = ttsState is TtsPlayer.State.Speaking || ttsState is TtsPlayer.State.Loading
 
     BoxWithConstraints(
@@ -538,6 +554,17 @@ fun LargeTextScreen(
                 onStopAlarm = { CallTimer.stopAlarm() },
                 onCancelTimer = { CallTimer.cancel() },
             )
+            // 当前对话对象：大字可见、可点选切换；历史与记忆随角色走
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                RoleChipSelector(
+                    activeRole = activeRole,
+                    profiles = voiceProfiles,
+                    onSelect = { vm.selectRole(it) },
+                )
+            }
 
             // ---------- 中间核心阅读区：欢迎引导首页 或 完整对话卡片流 ----------
             LazyColumn(
@@ -562,7 +589,7 @@ fun LargeTextScreen(
                     }
                 }
                 val latestAssistantTs = messages.lastOrNull { it.role == "assistant" }?.ts
-                items(messages) { message ->
+                items(messages, key = { it.ts }) { message ->
                     when (message.role) {
                         "user" -> LargeTextUserBubble(
                             palette = palette,
@@ -1876,7 +1903,7 @@ private fun LargeTextBottomDock(
                                 )
                                 Spacer(Modifier.width(8.dp))
                                 Text(
-                                    "正在帮您顺一下识别文字，马上就好…",
+                                    "正在帮您顺一下识别文字；现在点发送也会直接发出",
                                     fontSize = 15.sp,
                                     fontWeight = FontWeight.Medium,
                                     color = palette.warmText,
@@ -2335,7 +2362,7 @@ private fun LargeTextHistoryOverlay(
                                     Spacer(Modifier.height(6.dp))
                                     Text(
                                         SimpleDateFormat("MM月dd日 HH:mm", Locale.CHINA).format(Date(session.updatedAt)) +
-                                            " · 共 ${session.messages.size} 条",
+                                            " · ${session.ownerName.ifBlank { "机主" }} · 共 ${session.messages.size} 条",
                                         fontSize = 14.sp,
                                         color = palette.mutedText,
                                     )

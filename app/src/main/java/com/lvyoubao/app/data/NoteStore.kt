@@ -1,6 +1,7 @@
 package com.lvyoubao.app.data
 
 import android.content.Context
+import com.lvyoubao.app.data.speaker.SpeakerRoles
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -17,6 +18,9 @@ data class QuickNote(
     val ts: Long,
     val text: String,
     val place: String = "",
+    /** 随手记同样按对话角色归属（旧数据默认归机主）；游记/记忆搜索只取当前角色本人 */
+    val ownerId: String = SpeakerRoles.OWNER_ID,
+    val ownerName: String = SpeakerRoles.OWNER_NAME,
 )
 
 /** 随手记本地存储（JSONL，只存本机） */
@@ -52,10 +56,21 @@ class NoteStore(context: Context) {
         }.getOrDefault(emptyList())
     }
 
-    suspend fun add(text: String, place: String = ""): QuickNote? {
+    suspend fun add(
+        text: String,
+        place: String = "",
+        ownerId: String = SpeakerRoles.OWNER_ID,
+        ownerName: String = SpeakerRoles.OWNER_NAME,
+    ): QuickNote? {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return null
-        val note = QuickNote(ts = nextTs(), text = trimmed, place = place)
+        val note = QuickNote(
+            ts = nextTs(),
+            text = trimmed,
+            place = place,
+            ownerId = SpeakerRoles.normalizeId(ownerId),
+            ownerName = SpeakerRoles.normalizeName(ownerName),
+        )
         mutex.withLock {
             _notes.value = (_notes.value + note).takeLast(MAX_NOTES)
             runCatching {
@@ -81,5 +96,17 @@ class NoteStore(context: Context) {
 
     companion object {
         const val MAX_NOTES = 2000
+    }
+
+    /** 合并声纹档案后把旧角色的随手记一并转给新档案 */
+    suspend fun reassignOwner(fromId: String, toId: String, toName: String) = mutex.withLock {
+        if (fromId == toId) return@withLock
+        val next = _notes.value.map {
+            if (it.ownerId == fromId) it.copy(ownerId = toId, ownerName = SpeakerRoles.normalizeName(toName)) else it
+        }
+        if (next != _notes.value) {
+            _notes.value = next
+            rewrite()
+        }
     }
 }

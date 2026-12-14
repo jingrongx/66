@@ -1,6 +1,7 @@
 package com.lvyoubao.app.data
 
 import android.content.Context
+import com.lvyoubao.app.data.speaker.SpeakerRoles
 import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -160,6 +161,8 @@ object LocalCommandRouter {
         text: String,
         noteStore: NoteStore,
         memoryStore: MemoryStore,
+        roleId: String = SpeakerRoles.OWNER_ID,
+        roleName: String = SpeakerRoles.OWNER_NAME,
         isContinuousActive: Boolean = false,
         host: Host = object : Host {},
     ): Outcome {
@@ -236,7 +239,7 @@ object LocalCommandRouter {
         }
 
         matchNoteFast(text)?.let { content ->
-            return executeNote(noteStore, content, host)
+            return executeNote(noteStore, content, host, roleId, roleName)
         }
 
         QuickAnswers.answer(context, text)?.let { quick ->
@@ -276,10 +279,10 @@ object LocalCommandRouter {
             return Outcome.Replied(RobotIntent.Command.TimerStop.confirmText)
         }
         chain.filterIsInstance<RobotIntent.Command.Note>().firstOrNull()?.let { n ->
-            return executeNote(noteStore, n.content, host)
+            return executeNote(noteStore, n.content, host, roleId, roleName)
         }
         chain.filterIsInstance<RobotIntent.Command.MemorySearch>().firstOrNull()?.let { ms ->
-            return executeMemorySearch(memoryStore, noteStore, ms.keyword, host)
+            return executeMemorySearch(memoryStore, noteStore, ms.keyword, host, roleId)
         }
         if (chain.contains(RobotIntent.Command.AssistantOff)) {
             host.onStatusHint(null)
@@ -328,8 +331,16 @@ object LocalCommandRouter {
         return Outcome.Replied(spoken)
     }
 
-    private suspend fun executeNote(noteStore: NoteStore, content: String, host: Host): Outcome {
-        val ok = runCatching { noteStore.add(content) }.getOrNull() != null
+    private suspend fun executeNote(
+        noteStore: NoteStore,
+        content: String,
+        host: Host,
+        roleId: String,
+        roleName: String,
+    ): Outcome {
+        val ok = runCatching {
+            noteStore.add(content, ownerId = roleId, ownerName = roleName)
+        }.getOrNull() != null
         return if (ok) {
             host.onStatusHint(null)
             Outcome.Replied("记好了：$content", "记好了")
@@ -344,20 +355,22 @@ object LocalCommandRouter {
         notes: NoteStore,
         keyword: String,
         host: Host,
+        roleId: String,
     ): Outcome {
         val k = keyword.trim()
         if (k.isBlank()) return Outcome.NotHandled
         val sdf = SimpleDateFormat("M月d日", Locale.CHINA)
         val lines = mutableListOf<String>()
+        val cleanRole = SpeakerRoles.normalizeId(roleId)
         memory.entries.value
-            .filter { it.title.contains(k) || it.detail.contains(k) }
+            .filter { it.ownerId == cleanRole && (it.title.contains(k) || it.detail.contains(k)) }
             .take(3)
             .forEach { e ->
                 val title = e.title.ifBlank { e.detail.take(30) }
                 lines += "▪ $title（${sdf.format(Date(e.ts))}）"
             }
         notes.notes.value
-            .filter { it.text.contains(k) }
+            .filter { SpeakerRoles.normalizeId(it.ownerId) == cleanRole && it.text.contains(k) }
             .take(3)
             .forEach { n ->
                 lines += "▪ 📝 ${n.text.take(40)}（${sdf.format(Date(n.ts))}）"

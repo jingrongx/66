@@ -83,6 +83,16 @@ object LocationContext {
     @Volatile
     private var ipFailAt = 0L
 
+    /**
+     * 反向地理解析结果缓存：同一次定点会被 current()/fresh()/latest_reminder 多次用到，
+     * 每次 Geocoder.getFromLocation 都是同步网络解析（主线程调用时直接卡住）。坐标相同就复用描述。
+     */
+    @Volatile
+    private var placeCache: Place? = null
+    /** 缓存描述是否已做过反向地理编码（current 只做 O(1) 坐标描述，fresh 在 IO 上才补城市名） */
+    @Volatile
+    private var placeCacheDetailed = false
+
     /** 并发的 fresh 请求共用一次主动定位：预热和发送撞车时不会重复定位 */
     private val refreshMutex = Mutex()
 
@@ -90,7 +100,8 @@ object LocationContext {
 
     fun current(context: Context): Place? {
         if (hasPermission(context)) {
-            latestFix(context)?.let { return toPlace(context, it) }
+            // 缓存快照必须 O(1)：主线程调用 current() 时绝不触发同步 Geocoder
+            latestFix(context)?.let { return toPlace(context, it, allowGeocode = false) }
         }
         // 无 GPS/无权限：读 IP 定位缓存（fresh 填充）。缓存过期这里不联网——同步签名，等 fresh
         val ip = ipPlace
@@ -133,14 +144,34 @@ object LocationContext {
         prewarmScope.launch { runCatching { fresh(context.applicationContext) } }
     }
 
-    private fun toPlace(context: Context, loc: Location): Place {
+    /**
+     * [allowGeocode]=false 用于 current()：调用方常在主线程/点击路径，不能做同步网络 Geocoder；
+     * 先用 O(1) 的坐标描述返回，位置类问题的 fresh() 会在 IO 线程上补齐并回写详细描述。
+     */
+    private fun toPlace(context: Context, loc: Location, allowGeocode: Boolean = true): Place {
         val accuracy = if (loc.hasAccuracy()) loc.accuracy else null
-        return Place(
+        val cached = placeCache
+        val sameFix = cached != null && cached.lat == loc.latitude && cached.lon == loc.longitude &&
+            cached.accuracyM == accuracy
+        if (sameFix && (!allowGeocode || placeCacheDetailed)) {
+            return cached!!
+        }
+        val coords = String.format(Locale.US, "%.2f, %.2f", loc.longitude, loc.latitude)
+        val description = if (allowGeocode) {
+            describe(context, loc) + coarseNote(accuracy)
+        } else {
+            // 只给坐标，不做网络反查：粗粒度但对主线程零阻塞；后续 fresh 会升级为城市名描述
+            "坐标 $coords 附近" + coarseNote(accuracy)
+        }
+        val place = Place(
             lat = loc.latitude,
             lon = loc.longitude,
-            description = describe(context, loc) + coarseNote(accuracy),
+            description = description,
             accuracyM = accuracy,
         )
+        placeCache = place
+        placeCacheDetailed = allowGeocode
+        return place
     }
 
     /** 粗精度附注：误差大时写进描述，AI 知道位置只是大概，不会拿去精确指路 */

@@ -256,6 +256,8 @@ data class WebMessageInfo(
     val text: String,
     val speakerName: String = "",
     val hadImage: Boolean = false,
+    val ownerId: String = "",
+    val ownerName: String = "",
 )
 
 @Serializable
@@ -267,6 +269,8 @@ data class WebSessionInfo(
     val messageCount: Int,
     val lastText: String = "",
     val summaryText: String = "",
+    val ownerId: String = "",
+    val ownerName: String = "",
 )
 
 @Serializable
@@ -275,6 +279,8 @@ data class WebSessionDetail(
     val title: String,
     val messages: List<WebMessageInfo>,
     val summaryText: String = "",
+    val ownerId: String = "",
+    val ownerName: String = "",
 )
 
 @Serializable
@@ -284,6 +290,8 @@ data class WebMemoryInfo(
     val title: String,
     val detail: String,
     val source: String = "",
+    val ownerId: String = "",
+    val ownerName: String = "",
 )
 
 @Serializable
@@ -511,7 +519,8 @@ class WebConfigServer(
     private val deleteMessages: (sessionId: String, timestamps: List<Long>) -> Int = { _, _ -> 0 },
     private val summarizeSessions: (ids: List<String>) -> String = { "" },
     private val listMemories: (query: String) -> List<WebMemoryInfo> = { emptyList() },
-    private val addMemory: (kind: String, title: String, detail: String) -> Boolean = { _, _, _ -> false },
+    private val addMemory: (kind: String, title: String, detail: String, ownerId: String, ownerName: String) -> Boolean =
+        { _, _, _, _, _ -> false },
     private val deleteMemories: (timestamps: List<Long>) -> Int = { 0 },
     private val voiceprintStatus: () -> WebVoiceprintStatus = { WebVoiceprintStatus() },
     private val voiceprintDownload: () -> String = { "未实现" },
@@ -848,7 +857,9 @@ class WebConfigServer(
                         val kind = jsonString(body, "kind").ifBlank { "收藏" }
                         val title = jsonString(body, "title")
                         val detail = jsonString(body, "detail")
-                        val ok = runCatching { addMemory(kind, title, detail) }.getOrDefault(false)
+                        val ownerId = jsonString(body, "ownerId")
+                        val ownerName = jsonString(body, "ownerName")
+                        val ok = runCatching { addMemory(kind, title, detail, ownerId, ownerName) }.getOrDefault(false)
                         writeJson(s, "200 OK", """{"ok":$ok,"message":"${if (ok) "已保存为记忆" else "保存失败"}"}""")
                     }
 
@@ -1068,8 +1079,20 @@ object WebConfigManager {
                 deleteMessages = { sid, ts -> runBlocking { deleteSessionMessages(app, sid, ts) } },
                 summarizeSessions = { ids -> runBlocking { summarizeSessions(app, ids) } },
                 listMemories = { q -> buildMemoryList(app, q) },
-                addMemory = { kind, title, detail ->
-                    runBlocking { app.memoryStore.add(kind, title, detail); true }
+                addMemory = { kind, title, detail, ownerId, ownerName ->
+                    runBlocking {
+                        val role = if (ownerId.isBlank()) {
+                            app.voiceprintStore.activeRole.value
+                        } else {
+                            app.voiceprintStore.selectableRoles().firstOrNull { it.id == ownerId }
+                        } ?: app.voiceprintStore.resolveRole(ownerId, ownerName)
+                        app.memoryStore.add(
+                            kind, title, detail,
+                            ownerId = role.id,
+                            ownerName = role.name,
+                        )
+                        true
+                    }
                 },
                 deleteMemories = { ts -> runBlocking { ts.forEach { app.memoryStore.remove(it) } }; ts.size },
                 voiceprintStatus = { buildVoiceprintStatus(app) },
@@ -1082,7 +1105,17 @@ object WebConfigManager {
                 voiceprintEnrollWav = { name, wavB64, note -> runBlocking { enrollVoiceprintWav(app, name, wavB64, note) } },
                 voiceprintMerge = { src, dst ->
                     val r = runBlocking { app.voiceprintStore.mergeProfiles(src, dst) }
-                    r.fold({ "已合并到「${it.name}」，现有 ${it.embeddings.size} 条声样" }, { it.message ?: "合并失败" })
+                    r.fold(
+                        {
+                            runBlocking {
+                                com.lvyoubao.app.data.speaker.RoleConversations.reassignRoleData(
+                                    app.sessionStore, app.memoryStore, app.noteStore, src, dst, it.name,
+                                )
+                            }
+                            "已合并到「${it.name}」，现有 ${it.embeddings.size} 条声样（历史与记忆已一并转入）"
+                        },
+                        { it.message ?: "合并失败" },
+                    )
                 },
                 voiceprintDelete = { id -> runBlocking { app.voiceprintStore.remove(id); "已删除" } },
                 loadStoredPassword = {
@@ -1197,6 +1230,8 @@ object WebConfigManager {
                 messageCount = s.messages.size,
                 lastText = s.messages.lastOrNull()?.text?.take(140).orEmpty(),
                 summaryText = s.summaryText,
+                ownerId = s.ownerId,
+                ownerName = app.voiceprintStore.resolveRole(s.ownerId, s.ownerName).name,
             )
         }
     }
@@ -1207,8 +1242,18 @@ object WebConfigManager {
             id = s.id,
             title = s.title,
             summaryText = s.summaryText,
+            ownerId = s.ownerId,
+            ownerName = app.voiceprintStore.resolveRole(s.ownerId, s.ownerName).name,
             messages = s.messages.map { m ->
-                WebMessageInfo(m.ts, m.role, m.toChatText(), m.speakerName.orEmpty(), m.hadImage)
+                WebMessageInfo(
+                    ts = m.ts,
+                    role = m.role,
+                    text = m.toChatText(),
+                    speakerName = m.speakerName.orEmpty(),
+                    hadImage = m.hadImage,
+                    ownerId = m.ownerId.orEmpty(),
+                    ownerName = m.ownerName.orEmpty(),
+                )
             },
         )
     }
@@ -1233,10 +1278,11 @@ object WebConfigManager {
         val transcript = buildString {
             ids.forEach { id ->
                 val s = app.sessionStore.get(id) ?: return@forEach
-                appendLine("=== 会话：${s.title} ===")
+                appendLine("=== 会话：${s.title}（属于：${s.ownerName.ifBlank { "机主" }}）===")
                 if (s.summaryText.isNotBlank()) appendLine("已有摘要：${s.summaryText}")
                 s.messages.takeLast(60).forEach { m ->
-                    val who = if (m.role == "user") "用户" else "助手"
+                    // 每条 user 用该会话所属角色的称呼，不再笼统叫「用户」，避免多人信息被揉成同一个人
+                    val who = if (m.role == "user") s.ownerName.ifBlank { "机主" } else "助手"
                     appendLine("$who：${m.text.take(300)}")
                 }
                 appendLine()
@@ -1268,7 +1314,17 @@ object WebConfigManager {
         val matched = if (q.isEmpty()) all else all.filter { e ->
             e.title.contains(q, true) || e.detail.contains(q, true) || e.source.contains(q, true)
         }
-        return matched.map { WebMemoryInfo(it.ts, it.kind, it.title, it.detail, it.source) }
+        return matched.map {
+            WebMemoryInfo(
+                ts = it.ts,
+                kind = it.kind,
+                title = it.title,
+                detail = it.detail,
+                source = it.source,
+                ownerId = it.ownerId,
+                ownerName = app.voiceprintStore.resolveRole(it.ownerId, it.ownerName).name,
+            )
+        }
     }
 
     private fun buildVoiceprintStatus(app: TravelApp): WebVoiceprintStatus {

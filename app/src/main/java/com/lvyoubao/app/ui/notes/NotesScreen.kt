@@ -64,6 +64,7 @@ fun NotesScreen(onClose: () -> Unit, app: TravelApp) {
     )
     val notes by vm.notes.collectAsState()
     val state by vm.ui.collectAsState()
+    val activeRole by app.voiceprintStore.activeRole.collectAsState()
     val context = LocalContext.current
     val dayFormat = remember { SimpleDateFormat("M月d日 EEEE", Locale.CHINA) }
 
@@ -87,7 +88,11 @@ fun NotesScreen(onClose: () -> Unit, app: TravelApp) {
             }
             Spacer(Modifier.width(4.dp))
             Column {
-                Text("随手记", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                Text(
+                    "随手记 · ${if (activeRole.isOwner) "机主" else activeRole.name}",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                )
                 Text(
                     "一句话记下见闻，攒够了合成一篇游记",
                     style = MaterialTheme.typography.labelSmall,

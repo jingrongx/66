@@ -6,6 +6,10 @@ import net.sourceforge.pinyin4j.format.HanyuPinyinOutputFormat
 import net.sourceforge.pinyin4j.format.HanyuPinyinCaseType
 import net.sourceforge.pinyin4j.format.HanyuPinyinToneType
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -25,6 +29,9 @@ object HotwordCorrector {
     private var lexicon: Map<String, String> = emptyMap()
     @Volatile
     private var builtAt = 0L
+    private val rebuildScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val rebuilding = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val pinyinCharCache = java.util.concurrent.ConcurrentHashMap<Char, String>()
 
     private const val LEARNED_FILE = "learned_asr_fixes.jsonl"
 
@@ -38,9 +45,42 @@ object HotwordCorrector {
         memoryFacts: List<String> = emptyList(),
     ) {
         val now = System.currentTimeMillis()
-        if (lexicon.isNotEmpty() && now - builtAt < 5 * 60_000L) return
-        builtAt = now
-        lexicon = withContext(Dispatchers.Default) { buildLexicon(sessions, notes, memoryFacts) }
+        // 已有词库就先拿来用（stale-while-revalidate）：过期后只在后台单飞重建，
+        // 不再把语音关键路径卡在 0.1~1s 的全量语料扫描上。
+        if (lexicon.isNotEmpty()) {
+            if (now - builtAt >= 5 * 60_000L && rebuilding.compareAndSet(false, true)) {
+                rebuildScope.launch {
+                    try {
+                        lexicon = buildLexicon(sessions, notes, memoryFacts)
+                        builtAt = System.currentTimeMillis()
+                        logBuilt()
+                    } finally {
+                        rebuilding.set(false)
+                    }
+                }
+            }
+            return
+        }
+        // 首次冷启动没有词库才等；多次并发调用只有一路真正构建
+        if (!rebuilding.compareAndSet(false, true)) {
+            // 已经在冷构建：等它完成（最多 3 秒），别直接拿空词库跳过这一轮纠错
+            var waited = 0
+            while (lexicon.isEmpty() && rebuilding.get() && waited < 3_000) {
+                delay(25)
+                waited += 25
+            }
+            return
+        }
+        try {
+            lexicon = withContext(Dispatchers.Default) { buildLexicon(sessions, notes, memoryFacts) }
+            builtAt = System.currentTimeMillis()
+            logBuilt()
+        } finally {
+            rebuilding.set(false)
+        }
+    }
+
+    private fun logBuilt() {
         android.util.Log.i(
             "lvyoubao.ai",
             "热词词库重建：${lexicon.size} 条，样例 ${lexicon.entries.take(8).joinToString { "${it.key}→${it.value}" }}",
@@ -255,10 +295,12 @@ object HotwordCorrector {
         val sb = StringBuilder()
         for (ch in s) {
             if (ch < '\u4e00' || ch > '\u9fa5') return null
-            val arr = runCatching { PinyinHelper.toHanyuPinyinStringArray(ch, pinyinFormat) }.getOrNull()
-                ?: return null
-            val p = arr.firstOrNull() ?: return null
-            if (p.isEmpty() || p[0] !in 'a'..'z') return null
+            // pinyin4j 查表是 correct() 主循环里最贵的部分：每个字缓存一次，整段识别只需 CPU 过一遍滑窗
+            val p = pinyinCharCache.getOrPut(ch) {
+                val arr = runCatching { PinyinHelper.toHanyuPinyinStringArray(ch, pinyinFormat) }.getOrNull()
+                arr?.firstOrNull()?.takeIf { it.isNotEmpty() && it[0] in 'a'..'z' }.orEmpty()
+            }
+            if (p.isEmpty()) return null
             sb.append(p)
         }
         return sb.toString()

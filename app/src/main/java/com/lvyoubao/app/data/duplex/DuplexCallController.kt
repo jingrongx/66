@@ -114,6 +114,11 @@ class DuplexCallController(
     private var localHandledAt = 0L
 
     private var currentSettings: AiSettings = AiSettings()
+    /** 本次通话锁定的对话对象：整通电话的历史/记忆都归这个角色（全双工没有逐轮声纹） */
+    @Volatile var ownerSpeakerId: String = com.lvyoubao.app.data.speaker.SpeakerRoles.OWNER_ID
+        private set
+    @Volatile var ownerSpeakerName: String = com.lvyoubao.app.data.speaker.SpeakerRoles.OWNER_NAME
+        private set
     private var autoCollapseEnabled = false
     private var collapseJob: Job? = null
     private var timerJob: Job? = null
@@ -162,8 +167,12 @@ class DuplexCallController(
         history: List<OutMessage>,
         deviceTools: Boolean,
         autoCollapse: Boolean = false,
+        ownerSpeakerId: String = com.lvyoubao.app.data.speaker.SpeakerRoles.OWNER_ID,
+        ownerSpeakerName: String = com.lvyoubao.app.data.speaker.SpeakerRoles.OWNER_NAME,
     ) {
         currentSettings = settings
+        this.ownerSpeakerId = ownerSpeakerId
+        this.ownerSpeakerName = ownerSpeakerName
         autoCollapseEnabled = autoCollapse
         kidQuizEngine = if (settings.kidLearningEnabled) {
             KidQuizTutor.engine(settings, settings.kidQuizEvery)
@@ -209,6 +218,8 @@ class DuplexCallController(
             history = history,
             settings = settings,
             deviceTools = deviceTools,
+            ownerSpeakerId = ownerSpeakerId,
+            ownerSpeakerName = ownerSpeakerName,
         )
         client.start(
             settings.duplexApiKey,
@@ -646,7 +657,11 @@ class DuplexCallController(
                                     AppTools.execute(appContext, currentSettings, ev.name, ev.arguments) {
                                         pendingMapCards.add(it)
                                     }
-                                else -> DeviceTools.execute(appContext, currentSettings, ev.name, ev.arguments)
+                                else -> DeviceTools.execute(
+                                    appContext, currentSettings, ev.name, ev.arguments,
+                                    ownerSpeakerId = ownerSpeakerId,
+                                    ownerSpeakerName = ownerSpeakerName,
+                                )
                             }
                         }.getOrElse { "工具执行失败：${it.message ?: "未知原因"}。请如实告知用户。" }
                     }

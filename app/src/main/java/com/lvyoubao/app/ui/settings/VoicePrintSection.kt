@@ -331,7 +331,15 @@ internal fun VoicePrintSection(
                         val src = mergeSource
                         val dst = target.id
                         mergeTarget = null
-                        scope.launch { store.mergeProfiles(src, dst) }
+                        scope.launch {
+                            val result = store.mergeProfiles(src, dst)
+                            result.getOrNull()?.let { merged ->
+                                // 合并成功后，旧档案名下的会话与长期记忆一并转给保留的成员，不能变成孤儿
+                                com.lvyoubao.app.data.speaker.RoleConversations.reassignRoleData(
+                                    app.sessionStore, app.memoryStore, app.noteStore, src, dst, merged.name,
+                                )
+                            }
+                        }
                     },
                 ) { Text("合并") }
             },

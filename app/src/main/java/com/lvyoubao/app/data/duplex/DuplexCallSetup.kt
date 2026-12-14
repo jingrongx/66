@@ -54,6 +54,8 @@ object DuplexCallSetup {
         history: List<OutMessage>,
         settings: AiSettings? = null,
         deviceTools: Boolean = false,
+        ownerSpeakerId: String = com.lvyoubao.app.data.speaker.SpeakerRoles.OWNER_ID,
+        ownerSpeakerName: String = com.lvyoubao.app.data.speaker.SpeakerRoles.OWNER_NAME,
     ): Built {
         val ctx = context.applicationContext
         val situation = buildString {
@@ -62,10 +64,17 @@ object DuplexCallSetup {
             LocationContext.current(ctx)?.let { appendLine("当前位置：${it.description}") }
         }
         val app = ctx as? TravelApp
-        val facts = runCatching { app?.memoryStore?.profileFacts().orEmpty() }.getOrDefault(emptyList())
-        // 人物关系档案（含「未登记的按陌生人」）与当前说话人身份一并进通话 instructions，
-        // 全双工 S2S 不走文本链路的 prompt，必须在这里补上，否则通话里认了人也不会用关系作答。
-        val relationBlock = runCatching { app?.voiceprintStore?.promptContextBlock().orEmpty() }.getOrDefault("")
+        // 全双工 S2S 不走文本链路 prompt：这里把「在和谁说话 + 这个人的长期记忆」与家庭关系图一并写进 instructions。
+        // 只读本次通话锁定角色的记忆；全双工中途不能逐轮换人，所以归属在开工时定死。
+        val profileBlock = runCatching {
+            app?.memoryStore?.profileContext(ownerSpeakerId, ownerSpeakerName, limit = 10).orEmpty()
+        }.getOrDefault("")
+        val relationBlock = runCatching {
+            app?.voiceprintStore?.relationshipContextBlock().orEmpty()
+        }.getOrDefault("")
+        val roleBlock = runCatching {
+            app?.voiceprintStore?.roleContextBlock(ownerSpeakerId, ownerSpeakerName).orEmpty()
+        }.getOrDefault("")
 
         val instructions = buildString {
             appendLine(persona)
@@ -74,13 +83,17 @@ object DuplexCallSetup {
                 append(situation.trimEnd())
                 appendLine()
             }
-            if (facts.isNotEmpty()) {
-                appendLine("【关于用户】")
-                facts.take(10).forEach { appendLine("- $it") }
+            if (roleBlock.isNotBlank()) {
+                appendLine(roleBlock)
+                appendLine()
+            }
+            if (profileBlock.isNotBlank()) {
+                appendLine(profileBlock)
+                appendLine()
             }
             if (relationBlock.isNotBlank()) {
-                appendLine()
                 append(relationBlock)
+                appendLine()
             }
             appendLine(
                 "你可以调用工具查询实时天气、附近地点和步行/驾车路线。" +

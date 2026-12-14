@@ -1,12 +1,17 @@
 package com.lvyoubao.app.data
 
 import android.content.Context
+import com.lvyoubao.app.data.speaker.SpeakerRoles
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.launch
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
@@ -31,6 +36,9 @@ data class SessionMessage(
     val fromDuplexCall: Boolean = false,
     // 端侧声纹识别出的说话人身份名称（空=未启用或未识别）
     val speakerName: String? = null,
+    // 这条消息属于哪位对话角色：用户消息=说话人；助手消息=被答复的人。追加时自动从会话归属补齐。
+    val ownerId: String? = null,
+    val ownerName: String? = null,
 ) {
     /** 还原会话上下文中的完整正文（含要点步骤 steps 与行动建议 action，杜绝多轮对话丢失上下文） */
     fun toChatText(): String {
@@ -68,6 +76,10 @@ data class ChatSession(
     val summaryText: String = "",
     // 已提取画像事实的用户提问条数（持久化，防重启后第1句就误触发总结）
     val summarizedUserCount: Int = 0,
+    // 会话按角色隔离：每个角色各自一串会话，标题、历史、滚动摘要与画像计数都互不混用。
+    // 旧会话没有这两个字段 → 默认归机主（此前全部历史/画像本来就被当成「用户」一人的）。
+    val ownerId: String = SpeakerRoles.OWNER_ID,
+    val ownerName: String = SpeakerRoles.OWNER_NAME,
 )
 
 /**
@@ -88,20 +100,76 @@ class SessionStore(private val context: Context, private val repo: SettingsRepos
     val currentSessionId: Flow<String?> = repo.currentSessionId
 
     init {
-        _sessions.value = runCatching {
+        val loaded = runCatching {
             file.readLines().filter { it.isNotBlank() }
                 .mapNotNull { runCatching { json.decodeFromString<ChatSession>(it) }.getOrNull() }
                 .sortedByDescending { it.updatedAt }
         }.getOrDefault(emptyList())
+        // 旧导入（DeepSeek 时间戳只到秒）/旧版本可能留下同一会话重复 ts；
+        // 会话列表用 ts 做 LazyColumn key，重复会直接崩，加载时像 MemoryStore 一样补齐严格递增。
+        _sessions.value = loaded.map { s ->
+            val fixed = normalizeMessageTimestamps(s.messages)
+            if (fixed === s.messages) s else s.copy(messages = fixed)
+        }
     }
 
-    suspend fun create(): ChatSession = mutex.withLock {
+    suspend fun create(
+        ownerId: String = SpeakerRoles.OWNER_ID,
+        ownerName: String = SpeakerRoles.OWNER_NAME,
+    ): ChatSession = mutex.withLock {
         val now = System.currentTimeMillis()
-        val session = ChatSession(id = UUID.randomUUID().toString(), title = "新的提问", createdAt = now, updatedAt = now)
+        val session = ChatSession(
+            id = UUID.randomUUID().toString(),
+            title = "新的提问",
+            createdAt = now,
+            updatedAt = now,
+            ownerId = SpeakerRoles.normalizeId(ownerId),
+            ownerName = SpeakerRoles.normalizeName(ownerName),
+        )
         _sessions.value = (listOf(session) + _sessions.value).take(MAX_SESSIONS)
         persist()
         repo.setCurrentSession(session.id)
         session
+    }
+
+    /** 某角色最近一次使用的会话（没有就返回 null）；切换对话对象时优先续上这个人的上次会话 */
+    fun latestIdForOwner(ownerId: String): String? {
+        val clean = SpeakerRoles.normalizeId(ownerId)
+        return _sessions.value.filter { SpeakerRoles.normalizeId(it.ownerId) == clean }
+            .maxByOrNull { it.updatedAt }?.id
+    }
+
+    /** 成员改了称呼后刷新该角色会话里展示用的名字快照；归属 id 不变，历史不会断链 */
+    suspend fun updateOwnerName(ownerId: String, ownerName: String) = mutex.withLock {
+        val cleanName = SpeakerRoles.normalizeName(ownerName)
+        var changed = false
+        _sessions.value = _sessions.value.map { s ->
+            if (s.ownerId == ownerId && s.ownerName != cleanName) {
+                changed = true
+                s.copy(ownerName = cleanName)
+            } else s
+        }
+        if (changed) persist()
+    }
+
+    /** 声纹档案合并后，把旧角色 id 的历史会话与其中的消息归属一并转给新档案（id 稳定，名字只更新快照） */
+    suspend fun reassignOwner(fromId: String, toId: String, toName: String) = mutex.withLock {
+        if (fromId == toId) return@withLock
+        var changed = false
+        _sessions.value = _sessions.value.map { s ->
+            if (s.ownerId != fromId) s
+            else {
+                changed = true
+                s.copy(
+                    ownerId = toId,
+                    ownerName = SpeakerRoles.normalizeName(toName),
+                    messages = s.messages.map { m ->
+                        if (m.ownerId == null || m.ownerId == fromId) m.copy(ownerId = toId, ownerName = toName) else m
+                    },
+                )
+            }
+        }.sortedByDescending { it.updatedAt }
+        if (changed) persist()
     }
 
     suspend fun updateTitle(sessionId: String, newTitle: String) = mutex.withLock {
@@ -119,7 +187,11 @@ class SessionStore(private val context: Context, private val repo: SettingsRepos
     }
 
     suspend fun importFromStream(inputStream: java.io.InputStream): Int = mutex.withLock {
-        val imported = SessionBackup.importFromStream(context, inputStream)
+        val importedRaw = SessionBackup.importFromStream(context, inputStream)
+        val imported = importedRaw.map { s ->
+            val fixed = normalizeMessageTimestamps(s.messages)
+            if (fixed === s.messages) s else s.copy(messages = fixed)
+        }
         if (imported.isEmpty()) return@withLock 0
         val existingMap = _sessions.value.associateBy { it.id }.toMutableMap()
         imported.forEach { s ->
@@ -151,7 +223,14 @@ class SessionStore(private val context: Context, private val repo: SettingsRepos
         _sessions.value = _sessions.value.map { s ->
             if (s.id != sessionId) s
             else {
-                val nextMessages = appendOrdered(s.messages, message, MAX_MESSAGES)
+                // 归属在入口处从会话补齐：任何模式/任何入口追加进来的消息都不会变成「无主」。
+                val owned = if (message.ownerId.isNullOrBlank()) {
+                    message.copy(
+                        ownerId = SpeakerRoles.normalizeId(s.ownerId),
+                        ownerName = message.ownerName?.takeIf { it.isNotBlank() } ?: s.ownerName,
+                    )
+                } else message
+                val nextMessages = appendOrdered(s.messages, owned, MAX_MESSAGES)
                 if (s.messages.size + 1 > MAX_MESSAGES) {
                     val keptTs = nextMessages.mapTo(HashSet()) { it.ts }
                     evictedImages = s.messages.filter { it.ts !in keptTs }.flatMap { it.imagePaths }
@@ -298,15 +377,16 @@ class SessionStore(private val context: Context, private val repo: SettingsRepos
 
     /** 网页端按时间戳精确删除指定单条/多条消息（不限末尾，联动图片 GC） */
     suspend fun replaceMessages(sessionId: String, messages: List<SessionMessage>) = mutex.withLock {
+        val safeMessages = normalizeMessageTimestamps(messages)
         var deadImages = emptyList<String>()
         var changed = false
         _sessions.value = _sessions.value.map { s ->
             if (s.id != sessionId) s else {
                 val oldTs = s.messages.map { it.ts }.toSet()
-                val keptTs = messages.map { it.ts }.toSet()
+                val keptTs = safeMessages.map { it.ts }.toSet()
                 deadImages = s.messages.filter { it.ts !in keptTs }.flatMap { it.imagePaths }
-                changed = oldTs != keptTs || s.messages.size != messages.size
-                s.copy(messages = messages, updatedAt = System.currentTimeMillis())
+                changed = oldTs != keptTs || s.messages.size != safeMessages.size
+                s.copy(messages = safeMessages, updatedAt = System.currentTimeMillis())
             }
         }.sortedByDescending { it.updatedAt }
         if (changed) {
@@ -347,9 +427,55 @@ class SessionStore(private val context: Context, private val repo: SettingsRepos
         }
     }
 
+    // ---------- 持久化：单写者 + 合并写（全量编码/写盘挪出主线程） ----------
+    //
+    // 以前每次 append/title/updateLastAssistant/updateSummary 都在调用者线程同步全量
+    // 编码所有会话并重写 sessions.jsonl——灵动模式流式每个 delta 一次，全落在主线程上，
+    // 长会话时直接卡帧；普通模式一轮也要重写 2~5 次。现在内存 StateFlow 仍同步更新（读取
+    // 永远是最新），磁盘写由 IO 单写者合并：连续变化只编码写盘最新快照，代价 O(1) 次写。
+    // 牺牲最多一次不跨进程的毫秒级落盘窗口；进程被杀前已完成的轮次仍可能已在写盘队列中。
+    private val persistScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val persistGate = Any()
+    private var persistVersion = 0L
+    private var persistScheduled = false
+
+    /** 可在测试/退出时等待落盘；正常链路不调用（写盘不再阻塞用户交互） */
+    internal suspend fun awaitPersisted() {
+        while (true) {
+            val idle = synchronized(persistGate) { !persistScheduled }
+            if (idle) return
+            kotlinx.coroutines.delay(10)
+        }
+    }
+
     private fun persist() {
+        synchronized(persistGate) {
+            persistVersion++
+            if (persistScheduled) return
+            persistScheduled = true
+        }
+        persistScope.launch {
+            try {
+                while (true) {
+                    val (version, snapshot) = synchronized(persistGate) { persistVersion to _sessions.value }
+                    writeSnapshot(snapshot)
+                    synchronized(persistGate) {
+                        if (persistVersion == version) {
+                            persistScheduled = false
+                            return@launch
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+                // 写失败保底：内存状态还在，下一次写操作会重新触发全量写
+                synchronized(persistGate) { persistScheduled = false }
+            }
+        }
+    }
+
+    private fun writeSnapshot(sessions: List<ChatSession>) {
         runCatching {
-            val text = _sessions.value.joinToString("\n") { json.encodeToString(it) }
+            val text = sessions.joinToString("\n") { json.encodeToString(it) }
             val tmp = File(file.parentFile, "${file.name}.tmp")
             tmp.writeText(text)
             if (!tmp.renameTo(file)) {
@@ -389,6 +515,26 @@ class SessionStore(private val context: Context, private val repo: SettingsRepos
                 imagePaths = (prev.imagePaths + imagePaths).distinct(),
             )
             return updated
+        }
+
+        /**
+         * 会话内消息时间戳保证严格递增唯一：重复/倒退的 ts 顺延补齐（顺序不变）。
+         * DeepSeek 导入时间戳只有秒级精度时，同一秒内的 user/assistant 会重复——这里是修复入口。
+         */
+        internal fun normalizeMessageTimestamps(messages: List<SessionMessage>): List<SessionMessage> {
+            if (messages.size < 2) return messages
+            var prev = Long.MIN_VALUE
+            var changed = false
+            val out = ArrayList<SessionMessage>(messages.size)
+            for (m in messages) {
+                val ts = if (m.ts > prev) m.ts else {
+                    changed = true
+                    prev + 1
+                }
+                prev = ts
+                out += if (ts == m.ts) m else m.copy(ts = ts)
+            }
+            return if (changed) out else messages
         }
     }
 }

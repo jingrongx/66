@@ -3,12 +3,15 @@ package com.lvyoubao.app.ui.spark
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import com.lvyoubao.app.data.speaker.SpeakerRoles
 import com.lvyoubao.app.data.LogStore
 import com.lvyoubao.app.data.OutMessage
 import com.lvyoubao.app.data.SessionMessage
 import com.lvyoubao.app.data.SessionStore
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
@@ -42,6 +45,8 @@ object SparkChatStore {
     // 换模式看不到、进程一死就没了；现在写穿到 SessionStore 的「当前会话」。
     private var store: SessionStore? = null
     private var sessionId: String? = null
+    private var boundOwnerId: String = SpeakerRoles.OWNER_ID
+    private var boundOwnerName: String = SpeakerRoles.OWNER_NAME
     private var scope: CoroutineScope? = null
     private var appCtx: Context? = null
     /** 单消费者串行落库队列：严格按内存更新顺序写入 SessionStore，杜绝主线程/IO 线程并发反序 */
@@ -50,23 +55,60 @@ object SparkChatStore {
     /** 当前这条 assistant 是否已经落库（流式只落一次，之后都是就地更新） */
     @Volatile
     private var assistantPersisted = false
+    /** 流式正文写盘节流：每个 delta 都整库重写曾经是灵动模式卡顿与写放大的主因 */
+    private var lastStreamPersistAt = 0L
+    private var pendingStreamText: String? = null
+    private var lastStreamPersistMs = 0L
+    /** 每次 bind（换会话或 ViewModel 重建重挂）递增：旧 VM 遗留的阻塞 IO 回调据此全部失效 */
+    private var generation: Long = 0L
+    /**
+     * 落库 worker 的生命周期跟进程走，不跟某个 ViewModel 走：
+     * 页面/ViewModel 被系统重建时旧 viewModelScope 取消，但已入队的写盘操作仍会被这里排空。
+     */
+    private val persistScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     /** 绑定到当前会话：把磁盘上的历史读进来，同时把 LLM 上下文也补齐 */
     @Synchronized
     fun bind(context: Context, sessionStore: SessionStore, sid: String, coroutineScope: CoroutineScope) {
+        generation++
+        // 换绑前先把旧会话节流窗口里最后一段正文交给旧队列（persistScope 保证它会被排空）
+        val prevSid = sessionId
+        val prevStore = store
+        val prevQueue = persistQueue
+        val prevScope = scope
+        val pending = pendingStreamText
+        if (!pending.isNullOrBlank() && prevSid != null && prevStore != null) {
+            val flushOp: suspend () -> Unit = { prevStore.updateLastAssistant(prevSid, pending) }
+            if (prevQueue == null || prevQueue.trySend(flushOp).isFailure) {
+                prevScope?.launch { flushOp() }
+            }
+        }
+        val sameBinding = prevSid == sid && prevStore === sessionStore
         appCtx = context.applicationContext
         store = sessionStore
         sessionId = sid
         scope = coroutineScope
+        val bound = sessionStore.get(sid)
+        boundOwnerId = SpeakerRoles.normalizeId(bound?.ownerId)
+        boundOwnerName = SpeakerRoles.normalizeName(bound?.ownerName)
+        lastStreamPersistAt = 0L
+        pendingStreamText = null
         persistQueue?.close()
-        persistWorkerJob?.cancel()
+        // 不取消旧 worker：让已入队的旧会话落库操作（含最后一次回答）先排空再退出，
+        // 只关闭 channel。新 worker 负责新会话；旧 worker 的 op 自带旧 sid，不会写错会话。
         val ch = Channel<suspend () -> Unit>(Channel.UNLIMITED)
         persistQueue = ch
-        persistWorkerJob = coroutineScope.launch {
+        persistWorkerJob = persistScope.launch {
             for (op in ch) {
                 runCatching { op() }
             }
         }
+        if (sameBinding) {
+            // 同一会话重新挂 worker/scope（如 ViewModel 重建）：保留内存里可能比磁盘更新的消息/LLM 历史，
+            // 不要用尚未写完整的磁盘快照把刚收到的正文盖回去（pending 已交给旧队列排空）。
+            return
+        }
+        lastStreamPersistMs = 0L
         val loaded = sessionStore.get(sid)?.messages.orEmpty()
         messages.value = loaded.map { it.toSpark() }
         history.clear()
@@ -74,6 +116,15 @@ object SparkChatStore {
         assistantPersisted = loaded.lastOrNull()?.let { it.role == "assistant" && it.text.isNotBlank() } == true
         LogStore.log("spark", "会话已打通：载入 " + loaded.size + " 条历史（session=" + sid.take(8) + "）")
     }
+
+    /** 当前绑定的会话 / 角色（只读，供角色切换与收藏归属判断） */
+    @Synchronized fun boundSessionId(): String? = sessionId
+    @Synchronized fun bindGeneration(): Long = generation
+    /** 动态取当前会话归属：改名/合并后 SessionStore 已更新，不会被 bind 时的旧缓存带偏 */
+    @Synchronized fun boundOwnerId(): String =
+        sessionId?.let { sid -> store?.get(sid) }?.let { SpeakerRoles.normalizeId(it.ownerId) } ?: boundOwnerId
+    @Synchronized fun boundOwnerName(): String =
+        sessionId?.let { sid -> store?.get(sid) }?.let { SpeakerRoles.normalizeName(it.ownerName) } ?: boundOwnerName
 
     private fun enqueuePersist(op: suspend (SessionStore, String) -> Unit) {
         val sid = sessionId ?: return
@@ -121,7 +172,15 @@ object SparkChatStore {
     @Synchronized
     private fun persistAppend(msg: SparkMessage) {
         // assistant 的空占位不落库：请求失败/被打断时不能给历史留一张空卡
-        if (msg.role == "assistant" && msg.text.isBlank()) return
+        if (msg.role == "assistant" && msg.text.isBlank()) {
+            // 新追加的空占位尚未落库：后续首块正文应 append 新 assistant，而不是覆盖上一条
+            assistantPersisted = false
+            pendingStreamText = null
+            return
+        }
+        // 追加新的 user/assistant 说明上一轮流式已结束或被新问题顶掉：
+        // 遗留的节流正文不能晚些时候再 flush 到这条新消息上（会覆盖别人的回答）
+        pendingStreamText = null
         val paths = savePhotos(msg.photos)
         assistantPersisted = msg.role == "assistant"
         val ts = System.currentTimeMillis()
@@ -145,9 +204,10 @@ object SparkChatStore {
     private fun persistAssistantText(text: String) {
         if (text.isBlank()) return
         if (assistantPersisted) {
-            enqueuePersist { st, sid -> st.updateLastAssistant(sid, text) }
+            persistAssistantTextThrottled(text)
         } else {
             assistantPersisted = true
+            lastStreamPersistAt = monoMs()
             val ts = System.currentTimeMillis()
             enqueuePersist { st, sid ->
                 st.appendMessage(
@@ -156,6 +216,52 @@ object SparkChatStore {
                 )
             }
         }
+    }
+
+    /**
+     * 流式正文节流落盘：首块立刻落一次（占位/断点可见），之后最多每 [STREAM_PERSIST_INTERVAL_MS]
+     * 写一次最新全文；窗口内的中间态只留在内存/磁盘上一次写入里，终稿用 [finalizeLastAssistant] 强制落。
+     */
+    @Synchronized
+    private fun persistAssistantTextThrottled(text: String) {
+        val now = monoMs()
+        if (now - lastStreamPersistAt < STREAM_PERSIST_INTERVAL_MS) {
+            pendingStreamText = text
+            return
+        }
+        lastStreamPersistAt = now
+        lastStreamPersistMs++
+        pendingStreamText = null
+        enqueuePersist { st, sid -> st.updateLastAssistant(sid, text) }
+    }
+
+    /** 回答终稿/错误文案：把节流窗口里最后一次正文立刻落库（不丢末段） */
+    @Synchronized
+    fun finalizeLastAssistant(text: String) {
+        val list = messages.value.toMutableList()
+        if (list.isNotEmpty() && list.last().role == "assistant") {
+            list[list.lastIndex] = list.last().copy(text = text)
+            messages.value = list
+        }
+        if (text.isBlank()) return
+        if (assistantPersisted) {
+            lastStreamPersistAt = monoMs()
+            lastStreamPersistMs++
+            pendingStreamText = null
+            enqueuePersist { st, sid -> st.updateLastAssistant(sid, text) }
+        } else {
+            persistAssistantText(text)
+        }
+    }
+
+    /** 打断/换绑前把节流窗口内最后一段正文立刻交给当前会话的落库队列 */
+    @Synchronized
+    fun flushPendingAssistant() {
+        val text = pendingStreamText ?: return
+        pendingStreamText = null
+        if (text.isBlank() || !assistantPersisted) return
+        lastStreamPersistAt = monoMs()
+        enqueuePersist { st, sid -> st.updateLastAssistant(sid, text) }
     }
 
     /** 把抓拍到的照片挂到最近一条 user 气泡上；若末尾非 user 返回 false 交由调用方先补一条 user */
@@ -341,7 +447,13 @@ object SparkChatStore {
         if (idx < 0) return
         list[idx] = list[idx].copy(text = text)
         messages.value = list
-        persistAssistantText(text)
+        if (assistantPersisted) {
+            lastStreamPersistAt = monoMs()
+            pendingStreamText = null
+            enqueuePersist { st, sid -> st.updateLastAssistant(sid, text) }
+        } else {
+            persistAssistantText(text)
+        }
     }
 
     @Synchronized
@@ -376,5 +488,13 @@ object SparkChatStore {
         lastCommittedAsr = ""
         lastCommittedAt = 0L
         assistantPersisted = false
+        lastStreamPersistAt = 0L
+        lastStreamPersistMs = 0L
+        pendingStreamText = null
     }
+
+    private const val STREAM_PERSIST_INTERVAL_MS = 280L
+
+    /** 单调时钟（纯 JVM 可用，单测不依赖 Android SystemClock） */
+    private fun monoMs(): Long = System.nanoTime() / 1_000_000L
 }
