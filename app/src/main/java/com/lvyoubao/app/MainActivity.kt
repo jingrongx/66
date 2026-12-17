@@ -50,27 +50,6 @@ import com.lvyoubao.app.ui.update.UpdateScreen
 import com.lvyoubao.app.ui.update.UpdateViewModel
 
 class MainActivity : ComponentActivity() {
-    private var activityStarted = false
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private val bgMicCheckRunnable = Runnable {
-        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
-        val screenOn = pm?.isInteractive ?: true
-        if (!activityStarted && screenOn) {
-            WakeHub.setStandbyAllowed(false)
-            LogStore.log("wake", "应用退至后台且屏幕亮着，主动让出待机麦克风")
-        }
-    }
-    private val screenReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            if (!activityStarted) scheduleBgMicCheck()
-        }
-    }
-
-    private fun scheduleBgMicCheck() {
-        mainHandler.removeCallbacks(bgMicCheckRunnable)
-        // 延迟 350ms 再判：按电源键息屏瞬间 isInteractive 可能尚未翻成 false，防止误杀息屏待机唤醒
-        mainHandler.postDelayed(bgMicCheckRunnable, 350L)
-    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -80,16 +59,6 @@ class MainActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true)
             setTurnScreenOn(true)
-        }
-        val filter = IntentFilter().apply {
-            addAction(Intent.ACTION_SCREEN_ON)
-            addAction(Intent.ACTION_USER_PRESENT)
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(screenReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
-        } else {
-            @Suppress("DEPRECATION")
-            registerReceiver(screenReceiver, filter)
         }
         com.lvyoubao.app.ui.common.ScreenAwake.bind(this)
         // 默认调节媒体流（与微软 TTS 一致）；全双工通话期间随音频路由切到通话流，确保音量键直接生效
@@ -257,9 +226,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        activityStarted = true
-        mainHandler.removeCallbacks(bgMicCheckRunnable)
-        WakeHub.setStandbyAllowed(true)
+        onAppInstanceStarted(applicationContext)
     }
 
     override fun onResume() {
@@ -271,15 +238,85 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
-        activityStarted = false
-        scheduleBgMicCheck()
+        onAppInstanceStopped()
     }
 
     override fun onDestroy() {
-        mainHandler.removeCallbacks(bgMicCheckRunnable)
-        runCatching { unregisterReceiver(screenReceiver) }
         com.lvyoubao.app.ui.common.ScreenAwake.unbind(this)
         super.onDestroy()
+    }
+
+    companion object {
+        private const val BG_MIC_CHECK_DELAY_MS = 350L
+
+        /**
+         * 待机麦克风门控是**进程级**的，不再挂在某个 Activity 实例上：
+         * 只有「App 退到后台且屏幕亮着」才让出麦克风，前台或息屏都保持待机唤醒。
+         *
+         * 之前用实例字段 activityStarted + 实例自己的 receiver/runnable：BootReceiver 在
+         * BOOT_COMPLETED 又用 NEW_TASK 起了一个 MainActivity（与系统按 HOME 拉起的实例并存），
+         * 旧实例只 stop 未 destroy，它残留的延迟回调仍按自己的 activityStarted=false 误判
+         * 「退到后台」，把新实例刚起的待机 KWS 停掉；之后每次亮屏，旧实例还注册着的
+         * screenReceiver 又会接住广播再杀一次，_standbyAllowed 再也回不到 true，唤醒彻底失效。
+         */
+        private var startedInstances = 0
+        private var gateContext: Context? = null
+        private var screenReceiverRegistered = false
+        private val gateHandler = Handler(Looper.getMainLooper())
+        private val screenReceiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                // 亮屏/息屏/解锁都会改变「后台是否让麦」的结论，统一延迟后再判
+                scheduleBgMicCheck()
+            }
+        }
+        private val bgMicCheckRunnable = Runnable { evaluateStandbyAllowed() }
+
+        private fun scheduleBgMicCheck() {
+            gateHandler.removeCallbacks(bgMicCheckRunnable)
+            // 延迟 350ms 再判：按电源键息屏瞬间 isInteractive 可能尚未翻成 false，防止误杀息屏待机唤醒
+            gateHandler.postDelayed(bgMicCheckRunnable, BG_MIC_CHECK_DELAY_MS)
+        }
+
+        private fun evaluateStandbyAllowed() {
+            val pm = gateContext?.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            val screenOn = pm?.isInteractive ?: true
+            // 前台（还有实例处于 started）或息屏：保持待机唤醒；只有「后台 + 亮屏」才让麦
+            if (startedInstances > 0 || !screenOn) {
+                WakeHub.setStandbyAllowed(true)
+            } else {
+                val wasAllowed = WakeHub.standbyAllowed.value
+                WakeHub.setStandbyAllowed(false)
+                if (wasAllowed) LogStore.log("wake", "应用退至后台且屏幕亮着，主动让出待机麦克风")
+            }
+        }
+
+        private fun onAppInstanceStarted(context: Context) {
+            gateContext = context.applicationContext
+            startedInstances++
+            gateHandler.removeCallbacks(bgMicCheckRunnable)
+            if (!screenReceiverRegistered) {
+                // 进程级单例接收器（application context 注册，进程存活期间常驻）：
+                // 必须覆盖息屏（SCREEN_OFF），后台待机才能在息屏时恢复唤醒、亮屏时让麦
+                val filter = IntentFilter().apply {
+                    addAction(Intent.ACTION_SCREEN_ON)
+                    addAction(Intent.ACTION_SCREEN_OFF)
+                    addAction(Intent.ACTION_USER_PRESENT)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    gateContext?.registerReceiver(screenReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+                } else {
+                    @Suppress("DEPRECATION")
+                    gateContext?.registerReceiver(screenReceiver, filter)
+                }
+                screenReceiverRegistered = true
+            }
+            WakeHub.setStandbyAllowed(true)
+        }
+
+        private fun onAppInstanceStopped() {
+            startedInstances = (startedInstances - 1).coerceAtLeast(0)
+            scheduleBgMicCheck()
+        }
     }
 }
 
