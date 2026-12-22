@@ -126,4 +126,14 @@ class WalkieTalkieProtocolTest {
         assertEquals("正东", WalkieTalkieProtocol.bearingLabel(90f))
         assertEquals("西南", WalkieTalkieProtocol.bearingLabel(225f))
     }
+
+    @Test
+    fun `局域网文件消息文件名安全过滤`() {
+        val clean = com.lvyoubao.app.data.walkie.WalkieMessageHub.sanitizeFileName("../a:b*c?d<e>f|g.jpg")
+        assertFalse(clean.contains("/"))
+        assertFalse(clean.contains(":"))
+        assertFalse(clean.contains("*"))
+        assertFalse(clean.contains("?"))
+        assertTrue(clean.endsWith(".jpg"))
+    }
 }

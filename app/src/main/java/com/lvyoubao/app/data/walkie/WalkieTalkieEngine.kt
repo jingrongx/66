@@ -84,12 +84,15 @@ class WalkieTalkieEngine(private val context: Context) {
         val error: String? = null,
     )
 
+    val messageHub = WalkieMessageHub(context)
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val seen = SeenCache(512)
     private val seqGen = AtomicInteger(1)
     private val msgIdBase = AtomicLong(System.currentTimeMillis() shl 16)
     private val peersMap = ConcurrentHashMap<String, PeerInfo>()
     private val tcpNeighbors = ConcurrentHashMap<String, Socket>()
+    private val rxAudioQueue = java.util.concurrent.LinkedBlockingQueue<ByteArray>(32)
 
     private val _state = MutableStateFlow(UiState())
     val state: StateFlow<UiState> = _state.asStateFlow()
@@ -99,11 +102,14 @@ class WalkieTalkieEngine(private val context: Context) {
     @Volatile private var audioTrack: AudioTrack? = null
     @Volatile private var audioRecord: AudioRecord? = null
     @Volatile private var lastSpeakerAt = 0L
+    @Volatile private var lastRxPacketAt = 0L
+    @Volatile private var cachedBroadcasts: List<InetAddress> = emptyList()
     @Volatile private var startedKeepAliveByUs = false
 
     private var udpRxJob: Job? = null
     private var tcpAcceptJob: Job? = null
     private var heartbeatJob: Job? = null
+    private var rxPlayJob: Job? = null
     private var txJob: Job? = null
     private var voxJob: Job? = null
     @Volatile private var pttHeld = false
@@ -146,7 +152,8 @@ class WalkieTalkieEngine(private val context: Context) {
             _state.update { it.copy(error = "请先创建群组或扫码加入配对群组") }
             return
         }
-        val (localIp, _) = findLocalNetwork()
+        val (localIp, broadcasts) = findLocalNetwork()
+        cachedBroadcasts = broadcasts
         val nodeId = settings.walkieNodeId.ifBlank { WalkieTalkieProtocol.newNodeId() }
         val displayName = WalkieTalkieProtocol.formatLabel(settings.walkieName, settings.walkieNumber)
         seen.clear()
@@ -177,7 +184,17 @@ class WalkieTalkieEngine(private val context: Context) {
         runCatching { KeepAliveService.start(context) }
 
         startSockets()
+        startRxPlayLoop()
         startHeartbeat()
+        messageHub.start(
+            groupId = settings.walkieGroupId,
+            groupToken = settings.walkieGroupToken,
+            nodeId = nodeId,
+            displayName = displayName,
+            relayEnabled = settings.walkieRelayEnabled,
+            localIpProvider = { _state.value.localIp },
+            peerIpsProvider = { peersMap.values.map { it.ip }.distinct() },
+        )
         if (!extraPeerHost.isNullOrBlank()) {
             connectTcpPeer(extraPeerHost, TCP_PORT)
         }
@@ -207,8 +224,11 @@ class WalkieTalkieEngine(private val context: Context) {
         }
         heartbeatJob?.cancel(); heartbeatJob = null
         voxJob?.cancel(); voxJob = null
+        rxPlayJob?.cancel(); rxPlayJob = null
+        rxAudioQueue.clear()
         udpRxJob?.cancel(); udpRxJob = null
         tcpAcceptJob?.cancel(); tcpAcceptJob = null
+        messageHub.stop()
         runCatching { udpSocket?.close() }; udpSocket = null
         runCatching { tcpServer?.close() }; tcpServer = null
         tcpNeighbors.values.forEach { runCatching { it.close() } }
@@ -244,6 +264,72 @@ class WalkieTalkieEngine(private val context: Context) {
                     if (enabled) "监听与中继中" else "仅监听中"
                 } else it.statusText,
             )
+        }
+        messageHub.updateRelayEnabled(enabled)
+    }
+
+    /**
+     * 应用从后台回到前台时调用：自愈鸿蒙/安卓后台可能被系统静默冻结的 AudioTrack 与 Socket。
+     */
+    fun onAppResumed() {
+        val st = _state.value
+        if (!st.running) return
+        scope.launch {
+            val (ip, broadcasts) = findLocalNetwork()
+            cachedBroadcasts = broadcasts
+            if (ip.isNotBlank() && ip != st.localIp) {
+                _state.update { it.copy(localIp = ip) }
+            }
+            // 1. 强制检测并恢复播放音轨（鸿蒙后台常静默暂停/销毁 AudioTrack）
+            val track = audioTrack
+            if (track == null || track.state != AudioTrack.STATE_INITIALIZED || track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                releaseAudioTrack()
+                ensureAudioTrack()
+            }
+            // 2. 确保播放线程存活
+            if (rxPlayJob?.isActive != true) startRxPlayLoop()
+            // 3. 若 UDP socket 被系统回收或超过 12 秒无收包，自动重绑并补发心跳
+            val now = System.currentTimeMillis()
+            val socketDead = udpSocket == null || udpSocket!!.isClosed || (udpRxJob?.isActive != true)
+            if (socketDead || (lastRxPacketAt > 0L && now - lastRxPacketAt > 12_000L)) {
+                runCatching { udpSocket?.close() }
+                udpRxJob?.cancel()
+                startSockets()
+            }
+            // 4. 补发一条 HELLO 刷新路由表
+            val cur = _state.value
+            if (cur.running && cur.groupId.isNotBlank() && cur.groupToken.isNotBlank()) {
+                val locPayload = if (cur.shareLocation && cur.myLat != null && cur.myLon != null) {
+                    WalkieTalkieProtocol.encodeLocationPayload(cur.myLat, cur.myLon)
+                } else ByteArray(0)
+                val hello = Packet(
+                    type = TYPE_HELLO,
+                    ttl = WalkieTalkieProtocol.DEFAULT_TTL,
+                    hops = 0,
+                    groupId = cur.groupId,
+                    msgId = nextMsgId(),
+                    senderId = cur.nodeId,
+                    senderName = cur.displayName,
+                    senderTcpPort = TCP_PORT,
+                    seq = seqGen.incrementAndGet(),
+                    payload = locPayload,
+                )
+                seen.markIfNew(hello.msgId)
+                broadcastAndForward(WalkieTalkieProtocol.encode(hello, cur.groupToken), null, null)
+            }
+            LogStore.log("walkie", "前台恢复自愈完成 ip=${_state.value.localIp}")
+        }
+    }
+
+    private fun startRxPlayLoop() {
+        rxPlayJob?.cancel()
+        rxPlayJob = scope.launch {
+            while (isActive && _state.value.running) {
+                val frame = runCatching {
+                    rxAudioQueue.poll(500, java.util.concurrent.TimeUnit.MILLISECONDS)
+                }.getOrNull() ?: continue
+                writePcmWithRecovery(frame)
+            }
         }
     }
 
@@ -350,7 +436,8 @@ class WalkieTalkieEngine(private val context: Context) {
         heartbeatJob = scope.launch {
             while (isActive && _state.value.running) {
                 val st = _state.value
-                val (ip, _) = findLocalNetwork()
+                val (ip, broadcasts) = findLocalNetwork()
+                cachedBroadcasts = broadcasts
                 val myLoc = if (st.shareLocation && com.lvyoubao.app.data.LocationContext.hasPermission(context)) {
                     runCatching { com.lvyoubao.app.data.LocationContext.current(context) }.getOrNull()
                 } else null
@@ -426,6 +513,7 @@ class WalkieTalkieEngine(private val context: Context) {
 
         // 更新队友表（保留跳数最小的路径信息）
         val now = System.currentTimeMillis()
+        lastRxPacketAt = now
         when (pkt.type) {
             TYPE_BYE -> {
                 peersMap.remove(pkt.senderId)
@@ -503,9 +591,14 @@ class WalkieTalkieEngine(private val context: Context) {
     private fun broadcastAndForward(bytes: ByteArray, excludeIp: String?, excludeSocket: Socket?) {
         val sock = udpSocket
         if (sock != null && !sock.isClosed) {
-            val (_, broadcasts) = findLocalNetwork()
-            broadcasts.forEach { addr ->
-                runCatching { sock.send(DatagramPacket(bytes, bytes.size, addr, UDP_PORT)) }
+            // 使用缓存的广播地址列表，严禁在 40ms 音频帧热路径遍历网卡导致卡顿断声
+            val bcasts = cachedBroadcasts
+            if (bcasts.isNotEmpty()) {
+                bcasts.forEach { addr ->
+                    runCatching { sock.send(DatagramPacket(bytes, bytes.size, addr, UDP_PORT)) }
+                }
+            } else {
+                runCatching { sock.send(DatagramPacket(bytes, bytes.size, InetAddress.getByName("255.255.255.255"), UDP_PORT)) }
             }
             // 对已知直连邻居额外单播，增强部分路由器/鸿蒙热点广播被抑制时的可达率
             peersMap.values.forEach { p ->
@@ -777,13 +870,20 @@ class WalkieTalkieEngine(private val context: Context) {
     }
 
     private fun ensureAudioTrack(): AudioTrack? {
-        audioTrack?.let { if (it.state == AudioTrack.STATE_INITIALIZED) return it }
+        audioTrack?.let {
+            if (it.state == AudioTrack.STATE_INITIALIZED) {
+                if (it.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                    runCatching { it.play() }
+                }
+                return it
+            }
+        }
         return runCatching {
             val minBuf = AudioTrack.getMinBufferSize(
                 SAMPLE_RATE,
                 AudioFormat.CHANNEL_OUT_MONO,
                 AudioFormat.ENCODING_PCM_16BIT,
-            ).coerceAtLeast(FRAME_BYTES * 4)
+            ).coerceAtLeast(FRAME_BYTES * 8) // 扩大至 320ms 抗 Wi-Fi 省电抖动
             val attrs = AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_MEDIA) // 兼容鸿蒙卓易通外放与原生安卓
                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
@@ -800,9 +900,20 @@ class WalkieTalkieEngine(private val context: Context) {
         }.getOrNull()
     }
 
+    /** 接收线程仅入队，不阻塞网络线程；队列满时丢最老帧保低延迟 */
     private fun playPcmFrame(pcm: ByteArray) {
-        runCatching {
-            ensureAudioTrack()?.write(pcm, 0, pcm.size)
+        if (!rxAudioQueue.offer(pcm)) {
+            rxAudioQueue.poll()
+            rxAudioQueue.offer(pcm)
+        }
+    }
+
+    /** 独立播放线程写入 AudioTrack，遇后台被系统回收/暂停时自动重建恢复 */
+    private fun writePcmWithRecovery(pcm: ByteArray) {
+        val written = runCatching { ensureAudioTrack()?.write(pcm, 0, pcm.size) ?: -1 }.getOrDefault(-1)
+        if (written < 0) {
+            releaseAudioTrack()
+            runCatching { ensureAudioTrack()?.write(pcm, 0, pcm.size) }
         }
     }
 

@@ -87,7 +87,31 @@ import kotlin.math.cos
 import kotlin.math.sin
 import kotlinx.coroutines.launch
 
-private enum class WalkiePage { CALL, RADAR, SETTINGS }
+private enum class WalkiePage { CALL, CHAT, RADAR, SETTINGS }
+
+private fun fmtBytes(bytes: Long): String = when {
+    bytes >= 1L shl 20 -> String.format(java.util.Locale.CHINA, "%.1f MB", bytes / 1048576f)
+    bytes >= 1L shl 10 -> "${bytes / 1024} KB"
+    else -> "$bytes B"
+}
+
+private fun openLocalFile(context: android.content.Context, path: String, mime: String) {
+    val file = java.io.File(path)
+    if (!file.exists()) {
+        Toast.makeText(context, "文件已不存在", Toast.LENGTH_SHORT).show()
+        return
+    }
+    runCatching {
+        val uri = androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, mime.ifBlank { "*/*" })
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(Intent.createChooser(intent, "打开文件"))
+    }.onFailure {
+        Toast.makeText(context, "无法打开此文件：${it.message}", Toast.LENGTH_SHORT).show()
+    }
+}
 
 private fun fmtDistance(meters: Float): String =
     if (meters >= 1000f) String.format(java.util.Locale.CHINA, "%.2f km", meters / 1000f)
@@ -149,6 +173,26 @@ fun WalkieTalkieScreen(
     var manualGroupId by remember { mutableStateOf("") }
     var manualToken by remember { mutableStateOf("") }
     var manualHost by remember { mutableStateOf("") }
+    var chatInput by remember { mutableStateOf("") }
+
+    val chatMessages by engine.messageHub.messages.collectAsState()
+    val chatStatus by engine.messageHub.status.collectAsState()
+
+    val pickImagesLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetMultipleContents(),
+    ) { uris ->
+        if (uris.isNotEmpty()) engine.messageHub.sendUris(uris, "image")
+    }
+    val pickVideoLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetContent(),
+    ) { uri ->
+        if (uri != null) engine.messageHub.sendUris(listOf(uri), "video")
+    }
+    val pickFileLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetContent(),
+    ) { uri ->
+        if (uri != null) engine.messageHub.sendUris(listOf(uri), "file")
+    }
 
     val micPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -237,6 +281,7 @@ fun WalkieTalkieScreen(
                 Text(
                     when (page) {
                         WalkiePage.CALL -> "Wi-Fi 对讲"
+                        WalkiePage.CHAT -> "文字 / 文件消息"
                         WalkiePage.RADAR -> "队友位置雷达"
                         WalkiePage.SETTINGS -> "对讲机设置"
                     },
@@ -256,6 +301,9 @@ fun WalkieTalkieScreen(
                 }
             }
             if (page == WalkiePage.CALL) {
+                TextButton(onClick = { page = WalkiePage.CHAT }) {
+                    Text(if (chatMessages.isEmpty()) "消息" else "消息(${chatMessages.size})", fontWeight = FontWeight.Bold)
+                }
                 IconButton(onClick = { page = WalkiePage.RADAR }) {
                     Icon(Icons.Default.LocationOn, contentDescription = "队友位置")
                 }
@@ -556,6 +604,128 @@ fun WalkieTalkieScreen(
                         }
                         Spacer(Modifier.height(4.dp))
                         Text(if (state.running) "停监听" else "开监听", style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+            }
+
+            // ================= 视图 1.5：局域网文字 / 多图 / 视频 / 文件消息 =================
+            WalkiePage.CHAT -> {
+                Column(
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Spacer(Modifier.height(4.dp))
+                        if (chatMessages.isEmpty()) {
+                            ElevatedCard(Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)) {
+                                Text(
+                                    "可向同组在线安卓/鸿蒙队友发送文字、多张图片、视频与任意文件（纯局域网传输，支持自动多跳中继）。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(14.dp),
+                                )
+                            }
+                        } else {
+                            chatMessages.forEach { msg ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = if (msg.fromMe) Arrangement.End else Arrangement.Start,
+                                ) {
+                                    Surface(
+                                        shape = RoundedCornerShape(14.dp),
+                                        color = if (msg.fromMe) {
+                                            MaterialTheme.colorScheme.primaryContainer
+                                        } else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                                        modifier = Modifier.clickable(enabled = msg.localPath.isNotBlank()) {
+                                            openLocalFile(context, msg.localPath, msg.mimeType)
+                                        },
+                                    ) {
+                                        Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                                            Text(
+                                                (if (msg.fromMe) "我" else msg.senderName) +
+                                                    (if (msg.hops > 0) " · ${msg.hops}跳" else ""),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                            Spacer(Modifier.height(2.dp))
+                                            when (msg.kind) {
+                                                "text" -> Text(msg.text, style = MaterialTheme.typography.bodyMedium)
+                                                "image" -> Text("🖼️ 图片：${msg.fileName}（${fmtBytes(msg.fileSize)} · 点按查看）", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Bold)
+                                                "video" -> Text("🎬 视频：${msg.fileName}（${fmtBytes(msg.fileSize)} · 点按播放）", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Bold)
+                                                else -> Text("📎 文件：${msg.fileName}（${fmtBytes(msg.fileSize)} · 点按打开）", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Bold)
+                                            }
+                                            if (msg.fromMe) {
+                                                Spacer(Modifier.height(2.dp))
+                                                Row(
+                                                    modifier = Modifier.align(Alignment.End),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                ) {
+                                                    val tickText = when (msg.deliveryState) {
+                                                        2 -> "✓✓" + if (msg.deliveredTo.size > 1) " ${msg.deliveredTo.size}" else ""
+                                                        1 -> "✓✓"
+                                                        else -> "✓"
+                                                    }
+                                                    val tickColor = if (msg.deliveryState == 2) {
+                                                        Color(0xFF10B981) // 绿色双勾：对方已确认送达
+                                                    } else {
+                                                        Color(0xFF94A3B8) // 灰色单/双勾：发送中或已发出待确认
+                                                    }
+                                                    Text(
+                                                        tickText,
+                                                        fontSize = 11.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = tickColor,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(6.dp))
+                    }
+
+                    chatStatus?.let { tip ->
+                        Text(tip, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
+                        Spacer(Modifier.height(4.dp))
+                    }
+
+                    // 附件快捷栏：多图 / 视频 / 文件
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        OutlinedButton(onClick = { pickImagesLauncher.launch("image/*") }) { Text("多张图片") }
+                        OutlinedButton(onClick = { pickVideoLauncher.launch("video/*") }) { Text("发视频") }
+                        OutlinedButton(onClick = { pickFileLauncher.launch("*/*") }) { Text("发文件") }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedTextField(
+                            value = chatInput,
+                            onValueChange = { chatInput = it },
+                            modifier = Modifier.weight(1f),
+                            placeholder = { Text("输入文字消息…") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                        )
+                        Button(
+                            onClick = {
+                                engine.messageHub.sendText(chatInput)
+                                chatInput = ""
+                            },
+                            enabled = chatInput.isNotBlank(),
+                        ) { Text("发送") }
                     }
                 }
             }

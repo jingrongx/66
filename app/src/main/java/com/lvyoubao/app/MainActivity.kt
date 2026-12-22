@@ -235,6 +235,8 @@ class MainActivity : ComponentActivity() {
         // 屏幕被点亮（按键/唤醒锁/回到前台）后重新计时：
         // 刚亮就保持亮着，同时从这一刻起算空闲——没人管它，N 秒后照常熄屏
         com.lvyoubao.app.ui.common.ScreenAwake.idle()
+        // 鸿蒙/安卓后台切回前台时，自愈 Wi-Fi 对讲机的 AudioTrack 与 UDP/TCP 连接
+        (applicationContext as? TravelApp)?.walkieEngine?.onAppResumed()
     }
 
     override fun onStop() {
