@@ -66,6 +66,9 @@ class WalkieTalkieEngine(private val context: Context) {
         val voxEnabled: Boolean = false,       // 声控免按（带 320ms 环形预录防吞头字）
         val postRollMs: Int = DEFAULT_POST_ROLL_MS, // 松手延录毫秒数（0/300/500/800）
         val beepCueEnabled: Boolean = true,    // 麦克风就绪/结束短提示音
+        val shareLocation: Boolean = true,     // 心跳共享真实 GPS 位置
+        val myLat: Double? = null,
+        val myLon: Double? = null,
         val nodeId: String = "",
         val displayName: String = "",
         val groupId: String = "",
@@ -76,6 +79,7 @@ class WalkieTalkieEngine(private val context: Context) {
         val activeSpeakerHops: Int = 0,
         val relayedCount: Long = 0,
         val txLevel: Float = 0f,
+        val rxLevel: Float = 0f,
         val statusText: String = "未开启",
         val error: String? = null,
     )
@@ -156,6 +160,7 @@ class WalkieTalkieEngine(private val context: Context) {
                 groupId = settings.walkieGroupId,
                 groupToken = settings.walkieGroupToken,
                 relayEnabled = settings.walkieRelayEnabled,
+                shareLocation = settings.walkieShareLocation,
                 localIp = localIp,
                 peers = emptyList(),
                 activeSpeaker = null,
@@ -250,6 +255,10 @@ class WalkieTalkieEngine(private val context: Context) {
         _state.update { it.copy(beepCueEnabled = enabled) }
     }
 
+    fun setShareLocation(enabled: Boolean) {
+        _state.update { it.copy(shareLocation = enabled) }
+    }
+
     /** 开启/关闭声控免按（VOX）：带 320ms 环形预录缓冲，开口自动带上头音、停顿自动收尾 */
     fun setVoxEnabled(enabled: Boolean) {
         _state.update { it.copy(voxEnabled = enabled) }
@@ -342,9 +351,21 @@ class WalkieTalkieEngine(private val context: Context) {
             while (isActive && _state.value.running) {
                 val st = _state.value
                 val (ip, _) = findLocalNetwork()
-                if (ip != st.localIp && ip.isNotBlank()) {
-                    _state.update { it.copy(localIp = ip) }
+                val myLoc = if (st.shareLocation && com.lvyoubao.app.data.LocationContext.hasPermission(context)) {
+                    runCatching { com.lvyoubao.app.data.LocationContext.current(context) }.getOrNull()
+                } else null
+                if ((ip != st.localIp && ip.isNotBlank()) || myLoc != null) {
+                    _state.update {
+                        it.copy(
+                            localIp = if (ip.isNotBlank()) ip else it.localIp,
+                            myLat = myLoc?.lat ?: it.myLat,
+                            myLon = myLoc?.lon ?: it.myLon,
+                        )
+                    }
                 }
+                val locPayload = if (st.shareLocation) {
+                    WalkieTalkieProtocol.encodeLocationPayload(myLoc?.lat, myLoc?.lon)
+                } else ByteArray(0)
                 val hello = Packet(
                     type = TYPE_HELLO,
                     ttl = WalkieTalkieProtocol.DEFAULT_TTL,
@@ -355,7 +376,7 @@ class WalkieTalkieEngine(private val context: Context) {
                     senderName = st.displayName,
                     senderTcpPort = TCP_PORT,
                     seq = seqGen.incrementAndGet(),
-                    payload = ByteArray(0),
+                    payload = locPayload,
                 )
                 seen.markIfNew(hello.msgId)
                 broadcastAndForward(WalkieTalkieProtocol.encode(hello, st.groupToken), null, null)
@@ -411,6 +432,8 @@ class WalkieTalkieEngine(private val context: Context) {
                 _state.update { it.copy(peers = peersMap.values.sortedBy { p -> p.displayName }) }
             }
             TYPE_HELLO -> {
+                val loc = WalkieTalkieProtocol.decodeLocationPayload(pkt.payload)
+                val old = peersMap[pkt.senderId]
                 peersMap[pkt.senderId] = PeerInfo(
                     nodeId = pkt.senderId,
                     displayName = pkt.senderName,
@@ -419,11 +442,16 @@ class WalkieTalkieEngine(private val context: Context) {
                     hops = pkt.hops,
                     lastSeenAt = now,
                     speaking = false,
+                    lat = loc?.first ?: old?.lat,
+                    lon = loc?.second ?: old?.lon,
+                    locationAt = if (loc != null) now else (old?.locationAt ?: 0L),
                 )
                 _state.update { it.copy(peers = peersMap.values.sortedBy { p -> p.displayName }) }
             }
             TYPE_AUDIO -> {
                 lastSpeakerAt = now
+                val old = peersMap[pkt.senderId]
+                val rxLvl = if (pkt.payload.isNotEmpty()) computeRmsLevel(pkt.payload) else 0f
                 peersMap[pkt.senderId] = PeerInfo(
                     nodeId = pkt.senderId,
                     displayName = pkt.senderName,
@@ -432,11 +460,15 @@ class WalkieTalkieEngine(private val context: Context) {
                     hops = pkt.hops,
                     lastSeenAt = now,
                     speaking = true,
+                    lat = old?.lat,
+                    lon = old?.lon,
+                    locationAt = old?.locationAt ?: 0L,
                 )
                 _state.update {
                     it.copy(
                         activeSpeaker = pkt.senderName,
                         activeSpeakerHops = pkt.hops,
+                        rxLevel = rxLvl,
                         peers = peersMap.values.sortedBy { p -> p.displayName },
                     )
                 }
@@ -452,6 +484,7 @@ class WalkieTalkieEngine(private val context: Context) {
                     it.copy(
                         activeSpeaker = if (it.activeSpeaker == pkt.senderName) null else it.activeSpeaker,
                         activeSpeakerHops = if (it.activeSpeaker == pkt.senderName) 0 else it.activeSpeakerHops,
+                        rxLevel = 0f,
                         peers = peersMap.values.sortedBy { p -> p.displayName },
                     )
                 }

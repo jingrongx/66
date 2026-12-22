@@ -1,11 +1,16 @@
 package com.lvyoubao.app.ui.walkie
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
@@ -32,9 +37,12 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.LocationOn
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -58,21 +66,56 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.lvyoubao.app.TravelApp
-import com.lvyoubao.app.data.AiSettings
+import com.lvyoubao.app.data.Gcj02
+import com.lvyoubao.app.data.observation.FatigueEngine
 import com.lvyoubao.app.data.walkie.WalkieTalkieProtocol
 import com.lvyoubao.app.ui.sync.QrCodeImage
 import com.lvyoubao.app.ui.sync.QrScanScreen
+import kotlin.math.cos
+import kotlin.math.sin
 import kotlinx.coroutines.launch
 
+private enum class WalkiePage { CALL, RADAR, SETTINGS }
+
+private fun fmtDistance(meters: Float): String =
+    if (meters >= 1000f) String.format(java.util.Locale.CHINA, "%.2f km", meters / 1000f)
+    else "${meters.toInt()} m"
+
+private fun openPeerInAmap(context: android.content.Context, name: String, lat: Double, lon: Double) {
+    val g = Gcj02.fromWgs(lat, lon)
+    val enc = { s: String -> runCatching { java.net.URLEncoder.encode(s, "UTF-8") }.getOrDefault(s) }
+    val dname = enc(name)
+    val links = listOf(
+        "amapuri://route/plan?sourceApplication=lvyoubao&dlat=${g.first}&dlon=${g.second}&dname=$dname&dev=0&m=0&t=1",
+        "https://uri.amap.com/navigation?to=${g.second},${g.first},$dname&mode=walk&policy=1&src=lvyoubao&coordinate=gaode&callnative=1",
+    )
+    for (link in links) {
+        if (runCatching {
+                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(link)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }.isSuccess
+        ) return
+    }
+    Toast.makeText(context, "未找到高德地图且无法打开网页版", Toast.LENGTH_SHORT).show()
+}
+
+/**
+ * Wi-Fi 对讲机（无中心 Mesh 自中继）。
+ *
+ * 严格等待 DataStore 首帧真实配置就绪后再渲染与写入，杜绝默认值覆盖 largeTextMode/sparkMode。
+ * 主视图只保留纯净「通话对讲界面」；设置与队友位置雷达分别独立成子页。
+ */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun WalkieTalkieScreen(
@@ -83,8 +126,18 @@ fun WalkieTalkieScreen(
     val scope = rememberCoroutineScope()
     val engine = app.walkieEngine
     val state by engine.state.collectAsState()
-    val settings by app.settingsRepository.settings.collectAsState(initial = AiSettings())
+    val loadedSettings by app.settingsRepository.settings.collectAsState(initial = null)
+    val settings = loadedSettings
 
+    if (settings == null) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator(Modifier.size(28.dp))
+        }
+        return
+    }
+
+    var page by remember { mutableStateOf(WalkiePage.CALL) }
+    var autoStarted by remember { mutableStateOf(false) }
     var showQrDialog by remember { mutableStateOf(false) }
     var showScanner by remember { mutableStateOf(false) }
     var showManualJoin by remember { mutableStateOf(false) }
@@ -103,20 +156,34 @@ fun WalkieTalkieScreen(
         if (!granted) tipMessage = "需要录音权限才能按住说话"
     }
 
-    // 首次进入自动生成唯一的 nodeId 与默认名称+编号
-    LaunchedEffect(settings.walkieNodeId, settings.walkieName) {
-        if (settings.walkieNodeId.isBlank() || settings.walkieName.isBlank()) {
+    // 首次进入且真实配置已就绪：补齐本机标识与默认群组，并自动开启监听（仅触发一次）
+    LaunchedEffect(Unit) {
+        if (autoStarted) return@LaunchedEffect
+        autoStarted = true
+        val needInitId = settings.walkieNodeId.isBlank() || settings.walkieName.isBlank()
+        val needInitGroup = settings.walkieGroupId.isBlank() || settings.walkieGroupToken.isBlank()
+        val effective = if (needInitId || needInitGroup) {
             val (defName, defNum) = WalkieTalkieProtocol.generateDeviceLabel()
             val updated = settings.copy(
                 walkieNodeId = settings.walkieNodeId.ifBlank { WalkieTalkieProtocol.newNodeId() },
                 walkieName = settings.walkieName.ifBlank { defName },
                 walkieNumber = if (settings.walkieName.isBlank()) defNum else settings.walkieNumber,
+                walkieGroupId = settings.walkieGroupId.ifBlank { WalkieTalkieProtocol.newGroupId() },
+                walkieGroupToken = settings.walkieGroupToken.ifBlank { WalkieTalkieProtocol.newToken() },
             )
             app.settingsRepository.save(updated)
+            updated
+        } else {
+            settings
+        }
+        if (!state.running) {
+            engine.start(effective)
         }
     }
 
-    BackHandler { onClose() }
+    BackHandler {
+        if (page != WalkiePage.CALL) page = WalkiePage.CALL else onClose()
+    }
 
     val myLabel = WalkieTalkieProtocol.formatLabel(
         settings.walkieName.ifBlank { "对讲机" },
@@ -141,6 +208,7 @@ fun WalkieTalkieScreen(
                         if (state.running) engine.stop(settings.keepAliveEnabled)
                         engine.start(updated, extraPeerHost = invite.host.ifBlank { null })
                         tipMessage = "已加入对讲群组 ${invite.groupId}"
+                        page = WalkiePage.CALL
                     }
                 }
             },
@@ -155,341 +223,544 @@ fun WalkieTalkieScreen(
             .windowInsetsPadding(WindowInsets.safeDrawing)
             .padding(horizontal = 16.dp),
     ) {
-        // 顶栏
+        // ---------- 统一顶栏 ----------
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = 8.dp),
+                .padding(top = 6.dp, bottom = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            IconButton(onClick = onClose) {
+            IconButton(onClick = { if (page != WalkiePage.CALL) page = WalkiePage.CALL else onClose() }) {
                 Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
             }
-            Text(
-                "Wi-Fi 对讲机",
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.Bold,
-                modifier = Modifier.weight(1f),
-            )
-            Surface(
-                shape = RoundedCornerShape(50),
-                color = if (state.running) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
-            ) {
+            Column(Modifier.weight(1f)) {
                 Text(
-                    state.statusText,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (state.running) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    when (page) {
+                        WalkiePage.CALL -> "Wi-Fi 对讲"
+                        WalkiePage.RADAR -> "队友位置雷达"
+                        WalkiePage.SETTINGS -> "对讲机设置"
+                    },
+                    style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
+                if (page == WalkiePage.CALL) {
+                    Text(
+                        "$myLabel · 群组 ${settings.walkieGroupId.ifBlank { "未配对" }} · ${state.peers.size} 台在线",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            if (page == WalkiePage.CALL) {
+                IconButton(onClick = { page = WalkiePage.RADAR }) {
+                    Icon(Icons.Default.LocationOn, contentDescription = "队友位置")
+                }
+                IconButton(onClick = { page = WalkiePage.SETTINGS }) {
+                    Icon(Icons.Default.Settings, contentDescription = "对讲机设置")
+                }
             }
         }
 
-        Column(
-            modifier = Modifier
-                .weight(1f)
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Spacer(Modifier.height(2.dp))
+        when (page) {
+            // ================= 视图 1：纯净对讲通话主界面 =================
+            WalkiePage.CALL -> {
+                Column(
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Spacer(Modifier.height(10.dp))
 
-            // 本机与中继信息卡
-            ElevatedCard(Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
-                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            Text("我的对讲机：$myLabel", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                            Text(
-                                "群组：${settings.walkieGroupId.ifBlank { "未配对" }} · IP：${state.localIp.ifBlank { "未连接 Wi-Fi/热点" }} · 已中继 ${state.relayedCount} 包",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        IconButton(onClick = {
-                            editName = settings.walkieName
-                            editNumber = settings.walkieNumber.toString()
-                            showEditName = true
-                        }) {
-                            Icon(Icons.Default.Edit, contentDescription = "修改名称与编号")
-                        }
+                    // 通话核心态大圆环（显示说话人 / 正在讲话 / 监听状态 + 动态音频电平）
+                    val activeLevel = when {
+                        state.transmitting -> state.txLevel
+                        state.activeSpeaker != null -> state.rxLevel
+                        else -> 0f
                     }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            "本机作为中继节点（多跳接力）",
-                            style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Switch(
-                            checked = settings.walkieRelayEnabled,
-                            onCheckedChange = { checked ->
-                                engine.setRelayEnabled(checked)
-                                scope.launch {
-                                    app.settingsRepository.save(settings.copy(walkieRelayEnabled = checked))
-                                }
-                            },
-                        )
+                    val ringColor = when {
+                        !state.running -> MaterialTheme.colorScheme.surfaceVariant
+                        state.transmitting -> Color(0xFFEF4444)
+                        state.activeSpeaker != null -> Color(0xFF10B981)
+                        else -> MaterialTheme.colorScheme.primary
                     }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(164.dp)
+                            .clip(CircleShape)
+                            .background(ringColor.copy(alpha = 0.14f + activeLevel * 0.22f)),
                     ) {
-                        Text(
-                            "静音收听（仅在线中继不外放）",
-                            style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Switch(
-                            checked = state.muted,
-                            onCheckedChange = { engine.setMuted(it) },
-                        )
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            "声控免按 VOX（320ms 预录防吞头字）",
-                            style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Switch(
-                            checked = state.voxEnabled,
-                            onCheckedChange = { engine.setVoxEnabled(it) },
-                        )
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Text("松手延录：", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        listOf(0, 300, 500, 800).forEach { ms ->
-                            FilterChip(
-                                selected = state.postRollMs == ms,
-                                onClick = { engine.setPostRollMs(ms) },
-                                label = { Text(if (ms == 0) "关" else "${ms}ms") },
-                            )
-                        }
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            "就绪提示音（听到「嘀」再开口）",
-                            style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Switch(
-                            checked = state.beepCueEnabled,
-                            onCheckedChange = { engine.setBeepCueEnabled(it) },
-                        )
-                    }
-
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Button(
-                            onClick = {
-                                if (state.running) {
-                                    engine.stop(settings.keepAliveEnabled)
-                                } else {
-                                    val gId = settings.walkieGroupId.ifBlank { WalkieTalkieProtocol.newGroupId() }
-                                    val tok = settings.walkieGroupToken.ifBlank { WalkieTalkieProtocol.newToken() }
-                                    scope.launch {
-                                        val updated = settings.copy(
-                                            walkieNodeId = settings.walkieNodeId.ifBlank { WalkieTalkieProtocol.newNodeId() },
-                                            walkieGroupId = gId,
-                                            walkieGroupToken = tok,
-                                        )
-                                        app.settingsRepository.save(updated)
-                                        engine.start(updated)
-                                    }
-                                }
-                            },
-                            colors = if (state.running) {
-                                ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
-                            } else ButtonDefaults.buttonColors(),
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(116.dp)
+                                .clip(CircleShape)
+                                .background(ringColor.copy(alpha = 0.90f)),
                         ) {
-                            Text(if (state.running) "停止监听" else "开启监听")
-                        }
-                        OutlinedButton(onClick = {
-                            scope.launch {
-                                val gId = settings.walkieGroupId.ifBlank { WalkieTalkieProtocol.newGroupId() }
-                                val tok = settings.walkieGroupToken.ifBlank { WalkieTalkieProtocol.newToken() }
-                                if (settings.walkieGroupId.isBlank() || settings.walkieGroupToken.isBlank()) {
-                                    app.settingsRepository.save(
-                                        settings.copy(
-                                            walkieNodeId = settings.walkieNodeId.ifBlank { WalkieTalkieProtocol.newNodeId() },
-                                            walkieGroupId = gId,
-                                            walkieGroupToken = tok,
-                                        ),
-                                    )
-                                }
-                                showQrDialog = true
+                            Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(horizontal = 8.dp)) {
+                                Text(
+                                    when {
+                                        !state.running -> "已暂停"
+                                        state.transmitting && state.tailHolding -> "尾音延录"
+                                        state.transmitting -> "我正在说"
+                                        state.activeSpeaker != null -> state.activeSpeaker!!
+                                        else -> "监听中"
+                                    },
+                                    color = Color.White,
+                                    fontSize = 18.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    when {
+                                        !state.running -> "点击右下开启"
+                                        state.transmitting -> "松手自动延录尾音"
+                                        state.activeSpeaker != null ->
+                                            if (state.activeSpeakerHops > 0) "经 ${state.activeSpeakerHops} 跳中继" else "直连"
+                                        state.relayEnabled -> "已开启中继"
+                                        else -> "仅监听"
+                                    },
+                                    color = Color.White.copy(alpha = 0.88f),
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                )
                             }
-                        }) { Text("出示配对码") }
-                        OutlinedButton(onClick = { showScanner = true }) { Text("扫码加入") }
-                        TextButton(onClick = {
-                            manualGroupId = settings.walkieGroupId
-                            manualToken = settings.walkieGroupToken
-                            manualHost = ""
-                            showManualJoin = true
-                        }) { Text("手动加入") }
+                        }
                     }
-                }
-            }
 
-            // 在线队友列表
-            ElevatedCard(Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
-                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        "在线队友（${state.peers.size} 台）",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    if (state.peers.isEmpty()) {
-                        Text(
-                            "暂无其他同组队友在线。请让其他安卓/鸿蒙设备连同一 Wi-Fi 或热点后扫码加入。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    Spacer(Modifier.height(10.dp))
+                    // 实时音频电平条
+                    if (state.transmitting || state.activeSpeaker != null) {
+                        LinearProgressIndicator(
+                            progress = { activeLevel.coerceIn(0.05f, 1f) },
+                            color = ringColor,
+                            modifier = Modifier
+                                .fillMaxWidth(0.68f)
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(3.dp)),
                         )
                     } else {
-                        state.peers.forEach { peer ->
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = if (peer.speaking) {
-                                    MaterialTheme.colorScheme.primaryContainer
-                                } else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Box(
+                        Text(
+                            if (state.muted) "当前已静音（仍在线帮忙中继）"
+                            else if (state.voxEnabled) "声控免按已开 · 开口自动发射"
+                            else "按住下方大按钮即可对讲 · 息屏也可收听",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+
+                    (tipMessage ?: state.error)?.let { msg ->
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            msg,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.secondary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+
+                    Spacer(Modifier.height(14.dp))
+
+                    // 在线队友精简卡片列表（显示距离/方位/跳数）
+                    ElevatedCard(
+                        Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                        shape = RoundedCornerShape(16.dp),
+                    ) {
+                        Column(
+                            Modifier
+                                .fillMaxSize()
+                                .padding(12.dp)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    "在线队友（${state.peers.size} 台）",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                TextButton(onClick = { page = WalkiePage.RADAR }) { Text("雷达/方位") }
+                            }
+                            if (state.peers.isEmpty()) {
+                                Text(
+                                    "暂无同组队友在线。点右上角 ⚙️ 设置 → 出示配对码或扫码加入。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            } else {
+                                state.peers.forEach { peer ->
+                                    val distAndBearing = if (state.myLat != null && state.myLon != null && peer.lat != null && peer.lon != null) {
+                                        val d = FatigueEngine.haversine(state.myLat!!, state.myLon!!, peer.lat, peer.lon)
+                                        val b = FatigueEngine.bearingDeg(state.myLat!!, state.myLon!!, peer.lat, peer.lon)
+                                        "${WalkieTalkieProtocol.bearingLabel(b)} ${fmtDistance(d)}"
+                                    } else {
+                                        "未共享定位"
+                                    }
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = if (peer.speaking) {
+                                            MaterialTheme.colorScheme.primaryContainer
+                                        } else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
                                         modifier = Modifier
-                                            .size(10.dp)
-                                            .clip(CircleShape)
-                                            .background(if (peer.speaking) Color(0xFF10B981) else Color(0xFF0D9488)),
-                                    )
-                                    Spacer(Modifier.width(8.dp))
-                                    Column(Modifier.weight(1f)) {
-                                        Text(
-                                            peer.displayName + if (peer.speaking) " · 正在说话" else "",
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            fontWeight = FontWeight.Bold,
-                                        )
-                                        Text(
-                                            if (peer.hops <= 0) "直连 · ${peer.ip}" else "经 ${peer.hops} 跳中继 · ${peer.ip}",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
+                                            .fillMaxWidth()
+                                            .clickable(enabled = peer.lat != null && peer.lon != null) {
+                                                if (peer.lat != null && peer.lon != null) {
+                                                    openPeerInAmap(context, peer.displayName, peer.lat, peer.lon)
+                                                }
+                                            },
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(10.dp)
+                                                    .clip(CircleShape)
+                                                    .background(if (peer.speaking) Color(0xFF10B981) else Color(0xFF0D9488)),
+                                            )
+                                            Spacer(Modifier.width(10.dp))
+                                            Column(Modifier.weight(1f)) {
+                                                Text(
+                                                    peer.displayName + if (peer.speaking) " · 说话中" else "",
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    fontWeight = FontWeight.Bold,
+                                                )
+                                                Text(
+                                                    (if (peer.hops <= 0) "直连" else "${peer.hops}跳中继") + " · $distAndBearing",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                            }
+                                            if (peer.lat != null && peer.lon != null) {
+                                                Text(
+                                                    "去高德",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.primary,
+                                                    fontWeight = FontWeight.Bold,
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
-            }
 
-            (tipMessage ?: state.error)?.let { msg ->
-                Text(
-                    msg,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.secondary,
-                    modifier = Modifier.padding(horizontal = 4.dp),
-                )
-            }
-        }
-
-        // 底部大号按住说话 PTT 按钮
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = 14.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            state.activeSpeaker?.let { spk ->
-                val hopText = if (state.activeSpeakerHops > 0) "（经 ${state.activeSpeakerHops} 跳中继）" else "（直连）"
-                Text(
-                    "正在收听：$spk $hopText",
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.primary,
-                )
-                Spacer(Modifier.height(6.dp))
-            }
-            if (state.transmitting) {
-                LinearProgressIndicator(
-                    progress = { state.txLevel },
+                // 底部通话三键控制栏：静音 | 大号按住说话 PTT | 停止/开启监听
+                Row(
                     modifier = Modifier
-                        .fillMaxWidth(0.7f)
-                        .height(6.dp)
-                        .clip(RoundedCornerShape(3.dp)),
-                )
-                Spacer(Modifier.height(8.dp))
-            }
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .size(132.dp)
-                    .clip(CircleShape)
-                    .background(
-                        when {
-                            !state.running -> MaterialTheme.colorScheme.surfaceVariant
-                            state.transmitting -> Color(0xFFEF4444)
-                            else -> MaterialTheme.colorScheme.primary
-                        },
-                    )
-                    .pointerInput(state.running) {
-                        if (!state.running) return@pointerInput
-                        awaitEachGesture {
-                            awaitFirstDown(requireUnconsumed = false)
-                            val granted = ContextCompat.checkSelfPermission(
-                                context,
-                                Manifest.permission.RECORD_AUDIO,
-                            ) == PackageManager.PERMISSION_GRANTED
-                            if (!granted) {
-                                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                                waitForUpOrCancellation()
-                                return@awaitEachGesture
+                        .fillMaxWidth()
+                        .padding(vertical = 16.dp),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    // 左：静音
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Surface(
+                            shape = CircleShape,
+                            color = if (state.muted) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier
+                                .size(58.dp)
+                                .clip(CircleShape)
+                                .clickable { engine.setMuted(!state.muted) },
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(if (state.muted) "🔇" else "🔊", fontSize = 22.sp)
                             }
-                            engine.startTalk()
-                            waitForUpOrCancellation()
-                            engine.stopTalk()
                         }
-                    },
-            ) {
-                Text(
-                    when {
-                        !state.running -> "先开启监听"
-                        state.tailHolding -> "尾音延录中\n防吞字…"
-                        state.transmitting -> "正在讲话\n松手结束"
-                        else -> "按住说话\n(PTT)"
-                    },
-                    color = if (state.running) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.Bold,
-                    textAlign = TextAlign.Center,
-                )
+                        Spacer(Modifier.height(4.dp))
+                        Text(if (state.muted) "已静音" else "静音", style = MaterialTheme.typography.labelSmall)
+                    }
+
+                    // 中：大号按住说话（PTT）
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(116.dp)
+                            .clip(CircleShape)
+                            .background(
+                                when {
+                                    !state.running -> MaterialTheme.colorScheme.surfaceVariant
+                                    state.transmitting -> Color(0xFFEF4444)
+                                    else -> MaterialTheme.colorScheme.primary
+                                },
+                            )
+                            .pointerInput(state.running) {
+                                if (!state.running) return@pointerInput
+                                awaitEachGesture {
+                                    awaitFirstDown(requireUnconsumed = false)
+                                    val granted = ContextCompat.checkSelfPermission(
+                                        context,
+                                        Manifest.permission.RECORD_AUDIO,
+                                    ) == PackageManager.PERMISSION_GRANTED
+                                    if (!granted) {
+                                        micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                        waitForUpOrCancellation()
+                                        return@awaitEachGesture
+                                    }
+                                    engine.startTalk()
+                                    waitForUpOrCancellation()
+                                    engine.stopTalk()
+                                }
+                            },
+                    ) {
+                        Text(
+                            when {
+                                !state.running -> "先开启"
+                                state.tailHolding -> "尾音中…"
+                                state.transmitting -> "松手结束"
+                                else -> "按住说话"
+                            },
+                            color = if (state.running) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.Bold,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
+
+                    // 右：停止/开启监听
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Surface(
+                            shape = CircleShape,
+                            color = if (state.running) Color(0xFFEF4444).copy(alpha = 0.16f) else MaterialTheme.colorScheme.primaryContainer,
+                            modifier = Modifier
+                                .size(58.dp)
+                                .clip(CircleShape)
+                                .clickable {
+                                    if (state.running) {
+                                        engine.stop(settings.keepAliveEnabled)
+                                    } else {
+                                        engine.start(settings)
+                                    }
+                                },
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(
+                                    if (state.running) "停" else "开",
+                                    fontSize = 18.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (state.running) Color(0xFFEF4444) else MaterialTheme.colorScheme.primary,
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        Text(if (state.running) "停监听" else "开监听", style = MaterialTheme.typography.labelSmall)
+                    }
+                }
             }
-            Spacer(Modifier.height(6.dp))
-            Text(
-                "已支持后台与息屏收听；安卓与鸿蒙设备同局域网/热点自动多跳中继",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center,
-            )
+
+            // ================= 视图 2：队友位置雷达（基于真实 GPS） =================
+            WalkiePage.RADAR -> {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Spacer(Modifier.height(6.dp))
+                    val peersWithGps = if (state.myLat != null && state.myLon != null) {
+                        state.peers.mapNotNull { p ->
+                            if (p.lat != null && p.lon != null) {
+                                val dist = FatigueEngine.haversine(state.myLat!!, state.myLon!!, p.lat, p.lon)
+                                val bearing = FatigueEngine.bearingDeg(state.myLat!!, state.myLon!!, p.lat, p.lon)
+                                Triple(p, dist, bearing)
+                            } else null
+                        }
+                    } else emptyList()
+                    val maxRange = (peersWithGps.maxOfOrNull { it.second } ?: 100f).coerceAtLeast(100f)
+
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier.size(260.dp),
+                    ) {
+                        Canvas(Modifier.fillMaxSize()) {
+                            val center = Offset(size.width / 2f, size.height / 2f)
+                            val radius = size.minDimension / 2f - 18f
+                            val ringCol = Color(0xFF0D9488).copy(alpha = 0.28f)
+                            drawCircle(ringCol, radius, center, style = Stroke(width = 2f))
+                            drawCircle(ringCol, radius * 0.66f, center, style = Stroke(width = 1.5f))
+                            drawCircle(ringCol, radius * 0.33f, center, style = Stroke(width = 1.5f))
+                            drawLine(ringCol, Offset(center.x - radius, center.y), Offset(center.x + radius, center.y), strokeWidth = 1.5f)
+                            drawLine(ringCol, Offset(center.x, center.y - radius), Offset(center.x, center.y + radius), strokeWidth = 1.5f)
+                            // 本机蓝点
+                            drawCircle(Color(0xFF2563EB), 10f, center)
+                            // 真实 GPS 队友点（0°=正北，顺时针）
+                            peersWithGps.forEach { (peer, dist, bearing) ->
+                                val ratio = (dist / maxRange).coerceIn(0.12f, 0.92f)
+                                val rad = Math.toRadians(bearing.toDouble() - 90.0)
+                                val px = center.x + (cos(rad) * radius * ratio).toFloat()
+                                val py = center.y + (sin(rad) * radius * ratio).toFloat()
+                                drawCircle(
+                                    color = if (peer.speaking) Color(0xFF10B981) else Color(0xFFEA580C),
+                                    radius = if (peer.speaking) 14f else 11f,
+                                    center = Offset(px, py),
+                                )
+                            }
+                        }
+                        Text("北", fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.align(Alignment.TopCenter))
+                        Text("南", fontSize = 12.sp, modifier = Modifier.align(Alignment.BottomCenter))
+                        Text("西", fontSize = 12.sp, modifier = Modifier.align(Alignment.CenterStart))
+                        Text("东", fontSize = 12.sp, modifier = Modifier.align(Alignment.CenterEnd))
+                    }
+
+                    Text(
+                        if (state.myLat != null && state.myLon != null) {
+                            "雷达量程：${fmtDistance(maxRange)}（基于真实 GPS 方位与距离，单机 Wi-Fi 不支持测方位角）"
+                        } else {
+                            "尚未获取本机 GPS 定位，请在设置中确认已开启定位权限与「共享 GPS 位置」"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                    )
+
+                    state.peers.forEach { peer ->
+                        val hasLoc = state.myLat != null && state.myLon != null && peer.lat != null && peer.lon != null
+                        ElevatedCard(Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)) {
+                            Row(
+                                modifier = Modifier.padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(peer.displayName, fontWeight = FontWeight.Bold)
+                                    val desc = if (hasLoc) {
+                                        val d = FatigueEngine.haversine(state.myLat!!, state.myLon!!, peer.lat!!, peer.lon!!)
+                                        val b = FatigueEngine.bearingDeg(state.myLat!!, state.myLon!!, peer.lat, peer.lon)
+                                        "${WalkieTalkieProtocol.bearingLabel(b)} · ${fmtDistance(d)} · " +
+                                            (if (peer.hops <= 0) "直连" else "${peer.hops}跳中继")
+                                    } else {
+                                        "对方暂未共享 GPS 位置 · " + (if (peer.hops <= 0) "直连" else "${peer.hops}跳中继")
+                                    }
+                                    Text(desc, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                                if (peer.lat != null && peer.lon != null) {
+                                    Button(onClick = { openPeerInAmap(context, peer.displayName, peer.lat, peer.lon) }) {
+                                        Text("高德导航")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                }
+            }
+
+            // ================= 视图 3：独立对讲机设置子页（排版清晰工整） =================
+            WalkiePage.SETTINGS -> {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Spacer(Modifier.height(4.dp))
+
+                    // 1. 我的设备
+                    ElevatedCard(Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
+                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text("我的对讲机：$myLabel", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                                    Text(
+                                        "群组 ${settings.walkieGroupId.ifBlank { "未配对" }} · IP ${state.localIp.ifBlank { "未连接 Wi-Fi/热点" }} · 已中继 ${state.relayedCount} 包",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                IconButton(onClick = {
+                                    editName = settings.walkieName
+                                    editNumber = settings.walkieNumber.toString()
+                                    showEditName = true
+                                }) {
+                                    Icon(Icons.Default.Edit, contentDescription = "修改名称与编号")
+                                }
+                            }
+                        }
+                    }
+
+                    // 2. 组网与配对
+                    ElevatedCard(Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
+                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text("组网与配对", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Button(onClick = { showQrDialog = true }) { Text("出示配对码") }
+                                OutlinedButton(onClick = { showScanner = true }) { Text("扫码加入") }
+                                OutlinedButton(onClick = {
+                                    manualGroupId = settings.walkieGroupId
+                                    manualToken = settings.walkieGroupToken
+                                    manualHost = ""
+                                    showManualJoin = true
+                                }) { Text("手动加入") }
+                            }
+                        }
+                    }
+
+                    // 3. 中继与位置
+                    ElevatedCard(Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
+                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text("中继与位置", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                            WalkieSwitchRow("本机作为中继节点（多跳接力）", settings.walkieRelayEnabled) { checked ->
+                                engine.setRelayEnabled(checked)
+                                scope.launch { app.settingsRepository.save(settings.copy(walkieRelayEnabled = checked)) }
+                            }
+                            WalkieSwitchRow("共享 GPS 位置给同组队友", settings.walkieShareLocation) { checked ->
+                                engine.setShareLocation(checked)
+                                scope.launch { app.settingsRepository.save(settings.copy(walkieShareLocation = checked)) }
+                            }
+                            WalkieSwitchRow("静音收听（仅在线中继不外放）", state.muted) { checked ->
+                                engine.setMuted(checked)
+                            }
+                        }
+                    }
+
+                    // 4. 防吞字与音频（使用 FlowRow，彻底解决 800ms 挤成竖条）
+                    ElevatedCard(Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
+                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text("防吞字与音频", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                            WalkieSwitchRow("声控免按 VOX（320ms 预录防吞头字）", state.voxEnabled) { checked ->
+                                engine.setVoxEnabled(checked)
+                            }
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text("松手尾音延录（防早松手吞尾字）", style = MaterialTheme.typography.bodySmall)
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    listOf(0, 300, 500, 800).forEach { ms ->
+                                        FilterChip(
+                                            selected = state.postRollMs == ms,
+                                            onClick = { engine.setPostRollMs(ms) },
+                                            label = { Text(if (ms == 0) "关" else "${ms}ms") },
+                                        )
+                                    }
+                                }
+                            }
+                            WalkieSwitchRow("就绪提示音（听到「嘀」再开口）", state.beepCueEnabled) { checked ->
+                                engine.setBeepCueEnabled(checked)
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.height(16.dp))
+                }
+            }
         }
     }
 
@@ -511,15 +782,13 @@ fun WalkieTalkieScreen(
                     Text("群组 ID：${settings.walkieGroupId}", fontWeight = FontWeight.Bold)
                     Text("配对口令：${settings.walkieGroupToken}", fontWeight = FontWeight.Bold)
                     Text(
-                        "其他设备（安卓/鸿蒙）在「Wi-Fi 对讲机 → 扫码加入」扫描即可自动组网，无需中心服务器。",
+                        "其他设备（安卓/鸿蒙）在「Wi-Fi 对讲 → 设置 → 扫码加入」扫描即可组网，无需中心服务器。",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             },
-            confirmButton = {
-                Button(onClick = { showQrDialog = false }) { Text("完成") }
-            },
+            confirmButton = { Button(onClick = { showQrDialog = false }) { Text("完成") } },
             dismissButton = {
                 TextButton(onClick = {
                     scope.launch {
@@ -580,13 +849,12 @@ fun WalkieTalkieScreen(
                             if (state.running) engine.stop(settings.keepAliveEnabled)
                             engine.start(updated, extraPeerHost = manualHost.ifBlank { null })
                             tipMessage = "已加入群组 $manualGroupId"
+                            page = WalkiePage.CALL
                         }
                     },
-                ) { Text("加入并开启") }
+                ) { Text("加入并监听") }
             },
-            dismissButton = {
-                TextButton(onClick = { showManualJoin = false }) { Text("取消") }
-            },
+            dismissButton = { TextButton(onClick = { showManualJoin = false }) { Text("取消") } },
         )
     }
 
@@ -612,27 +880,39 @@ fun WalkieTalkieScreen(
                 }
             },
             confirmButton = {
-                Button(
-                    onClick = {
-                        showEditName = false
-                        val num = editNumber.toIntOrNull()?.coerceIn(1, 999) ?: settings.walkieNumber
-                        scope.launch {
-                            val updated = settings.copy(
-                                walkieName = editName.trim().ifBlank { settings.walkieName },
-                                walkieNumber = num,
-                            )
-                            app.settingsRepository.save(updated)
-                            if (state.running) {
-                                engine.stop(settings.keepAliveEnabled)
-                                engine.start(updated)
-                            }
+                Button(onClick = {
+                    showEditName = false
+                    val num = editNumber.toIntOrNull()?.coerceIn(1, 999) ?: settings.walkieNumber
+                    scope.launch {
+                        val updated = settings.copy(
+                            walkieName = editName.trim().ifBlank { settings.walkieName },
+                            walkieNumber = num,
+                        )
+                        app.settingsRepository.save(updated)
+                        if (state.running) {
+                            engine.stop(settings.keepAliveEnabled)
+                            engine.start(updated)
                         }
-                    },
-                ) { Text("保存") }
+                    }
+                }) { Text("保存") }
             },
-            dismissButton = {
-                TextButton(onClick = { showEditName = false }) { Text("取消") }
-            },
+            dismissButton = { TextButton(onClick = { showEditName = false }) { Text("取消") } },
         )
+    }
+}
+
+@Composable
+private fun WalkieSwitchRow(
+    label: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(label, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+        Spacer(Modifier.width(8.dp))
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
     }
 }

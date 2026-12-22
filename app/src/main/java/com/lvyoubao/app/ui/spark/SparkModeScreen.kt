@@ -132,6 +132,7 @@ fun SparkModeScreen(
 
     // 右上角「设置」进设置页（模式互斥，退出灵动模式只能在这里关开关）
     var showSettings by remember { mutableStateOf(false) }
+    var showWalkie by remember { mutableStateOf(false) }
     // 触摸节流：手指划过时每个 move 事件都会重排息屏倒计时，没必要
     var lastTouchAt by remember { mutableStateOf(0L) }
 
@@ -349,6 +350,18 @@ fun SparkModeScreen(
                     scale = scale,
                 ) { vm.toggleShowEyes() }
                 SparkIconButton(R.drawable.ic_spark_tune, "设置", scale) { showSettings = true }
+                Surface(
+                    shape = CircleShape,
+                    color = SparkColors.accent.copy(alpha = 0.16f),
+                    modifier = Modifier
+                        .size((28 * scale).dp)
+                        .clip(CircleShape)
+                        .clickable { showWalkie = true },
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Text("📻", fontSize = (13 * scale).sp)
+                    }
+                }
                 SparkIconButton(
                     iconRes = R.drawable.ic_spark_power,
                     contentDescription = "退出",
@@ -913,7 +926,15 @@ fun SparkModeScreen(
         // ---------- 设置页覆盖层：右上角「设置」进入 ----------
         // 独立全屏宿主：Surface 铺不透明背景抢占整屏，insets 由设置页自管
         // （大字/灵动模式开关互斥，退出灵动模式只认这里的开关；检查更新接统一更新页）
-        if (showSettings) {
+        if (showWalkie) {
+        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
+            com.lvyoubao.app.ui.walkie.WalkieTalkieScreen(
+                onClose = { showWalkie = false },
+                app = app,
+            )
+        }
+    }
+    if (showSettings) {
             Surface(
                 modifier = Modifier.fillMaxSize(),
                 color = MaterialTheme.colorScheme.surface,

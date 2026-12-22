@@ -96,6 +96,7 @@ class SettingsRepository(private val context: Context) {
         val walkieGroupId = stringPreferencesKey("walkie_group_id")
         val walkieGroupToken = stringPreferencesKey("walkie_group_token")
         val walkieRelayEnabled = booleanPreferencesKey("walkie_relay_enabled")
+        val walkieShareLocation = booleanPreferencesKey("walkie_share_location")
     }
 
     val settings: Flow<AiSettings> = context.dataStore.data.map { p ->
@@ -181,6 +182,7 @@ class SettingsRepository(private val context: Context) {
             walkieGroupId = p[Keys.walkieGroupId] ?: "",
             walkieGroupToken = p[Keys.walkieGroupToken] ?: "",
             walkieRelayEnabled = p[Keys.walkieRelayEnabled] ?: defaults.walkieRelayEnabled,
+            walkieShareLocation = p[Keys.walkieShareLocation] ?: defaults.walkieShareLocation,
         )
     }
 
@@ -262,6 +264,7 @@ class SettingsRepository(private val context: Context) {
             p[Keys.walkieGroupId] = settings.walkieGroupId
             p[Keys.walkieGroupToken] = settings.walkieGroupToken
             p[Keys.walkieRelayEnabled] = settings.walkieRelayEnabled
+            p[Keys.walkieShareLocation] = settings.walkieShareLocation
         }
         // 时间与回声策略即时生效：不要让校时/音频等下一轮读取设置
         TimeSync.applySettings(settings)

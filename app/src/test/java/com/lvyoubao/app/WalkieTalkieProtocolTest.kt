@@ -110,4 +110,20 @@ class WalkieTalkieProtocolTest {
         assertEquals(4.toByte(), out[2][0])
         assertTrue(pre.drain().isEmpty())
     }
+
+    @Test
+    fun `心跳GPS坐标编解码与8方位转换正确`() {
+        val encoded = WalkieTalkieProtocol.encodeLocationPayload(31.2304, 121.4737)
+        val decoded = WalkieTalkieProtocol.decodeLocationPayload(encoded)
+        assertNotNull(decoded)
+        assertEquals(31.2304, decoded!!.first, 0.00001)
+        assertEquals(121.4737, decoded.second, 0.00001)
+        assertNull(WalkieTalkieProtocol.decodeLocationPayload(ByteArray(0)))
+        assertNull(WalkieTalkieProtocol.decodeLocationPayload(WalkieTalkieProtocol.encodeLocationPayload(0.0, 0.0)))
+
+        assertEquals("正北", WalkieTalkieProtocol.bearingLabel(0f))
+        assertEquals("东北", WalkieTalkieProtocol.bearingLabel(45f))
+        assertEquals("正东", WalkieTalkieProtocol.bearingLabel(90f))
+        assertEquals("西南", WalkieTalkieProtocol.bearingLabel(225f))
+    }
 }

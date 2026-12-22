@@ -66,7 +66,42 @@ object WalkieTalkieProtocol {
         val hops: Int,
         val lastSeenAt: Long,
         val speaking: Boolean = false,
+        val lat: Double? = null,
+        val lon: Double? = null,
+        val locationAt: Long = 0L,
     )
+
+    /** 心跳 HELLO 携带的真实 GPS 坐标编码（16 字节，向后兼容空 payload） */
+    fun encodeLocationPayload(lat: Double?, lon: Double?): ByteArray {
+        if (lat == null || lon == null || (lat == 0.0 && lon == 0.0)) return ByteArray(0)
+        return ByteBuffer.allocate(16).putDouble(lat).putDouble(lon).array()
+    }
+
+    /** 解析心跳 payload 中的真实 GPS 坐标 */
+    fun decodeLocationPayload(payload: ByteArray): Pair<Double, Double>? {
+        if (payload.size < 16) return null
+        val buf = ByteBuffer.wrap(payload)
+        val lat = buf.double
+        val lon = buf.double
+        if (lat !in -90.0..90.0 || lon !in -180.0..180.0) return null
+        if (lat == 0.0 && lon == 0.0) return null
+        return lat to lon
+    }
+
+    /** 方位角转 8 方位中文（0°=正北，90°=正东） */
+    fun bearingLabel(deg: Float): String {
+        val d = ((deg % 360f) + 360f) % 360f
+        return when {
+            d < 22.5f || d >= 337.5f -> "正北"
+            d < 67.5f -> "东北"
+            d < 112.5f -> "正东"
+            d < 157.5f -> "东南"
+            d < 202.5f -> "正南"
+            d < 247.5f -> "西南"
+            d < 292.5f -> "正西"
+            else -> "西北"
+        }
+    }
 
     fun newNodeId(): String = UUID.randomUUID().toString().replace("-", "").take(10)
 
