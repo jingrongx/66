@@ -179,6 +179,15 @@ fun WalkieTalkieScreen(
 
     val chatMessages by engine.messageHub.messages.collectAsState()
     val chatStatus by engine.messageHub.status.collectAsState()
+    val bleStatus by engine.bleRelay.status.collectAsState()
+    val internetStatus by engine.internetRelay.status.collectAsState()
+    var relayUrlInput by remember(settings.walkieRelayServerUrl) { mutableStateOf(settings.walkieRelayServerUrl) }
+
+    val blePermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) {
+        engine.startBleRelayIfReady()
+    }
 
     val pickImagesLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.GetMultipleContents(),
@@ -779,7 +788,15 @@ fun WalkieTalkieScreen(
                         )
                         Button(
                             onClick = {
-                                engine.messageHub.sendText(chatInput, selectedTargetIds, activeTargetLabel)
+                                val textToSend = chatInput.trim()
+                                engine.messageHub.sendText(textToSend, selectedTargetIds, activeTargetLabel)
+                                if (internetStatus.connected && textToSend.isNotEmpty()) {
+                                    engine.internetRelay.pushEvent(
+                                        kind = "text",
+                                        msgId = java.util.UUID.randomUUID().toString(),
+                                        payloadText = textToSend,
+                                    )
+                                }
                                 chatInput = ""
                             },
                             enabled = chatInput.isNotBlank(),
@@ -952,6 +969,39 @@ fun WalkieTalkieScreen(
                                 engine.setShareLocation(checked)
                                 scope.launch { app.settingsRepository.updateWalkie(shareLocation = checked) }
                             }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text("BLE 蓝牙位置接力（离线低功耗）", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Bold)
+                                    Text(
+                                        "${bleStatus.hint} · 已接力 ${bleStatus.relayedCount} 包",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                OutlinedButton(onClick = {
+                                    if (bleStatus.active) {
+                                        engine.bleRelay.stop()
+                                    } else if (!engine.bleRelay.hasBlePermissions()) {
+                                        val perms = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                                            arrayOf(
+                                                Manifest.permission.BLUETOOTH_SCAN,
+                                                Manifest.permission.BLUETOOTH_ADVERTISE,
+                                                Manifest.permission.BLUETOOTH_CONNECT,
+                                            )
+                                        } else {
+                                            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+                                        }
+                                        blePermissionLauncher.launch(perms)
+                                    } else {
+                                        engine.startBleRelayIfReady()
+                                    }
+                                }) {
+                                    Text(if (bleStatus.active) "停 BLE" else "开启")
+                                }
+                            }
                             WalkieSwitchRow("静音收听（仅在线中继不外放）", state.muted) { checked ->
                                 engine.setMuted(checked)
                             }
@@ -982,6 +1032,43 @@ fun WalkieTalkieScreen(
                             }
                             WalkieSwitchRow("就绪提示音（听到「嘀」再开口）", state.beepCueEnabled) { checked ->
                                 engine.setBeepCueEnabled(checked)
+                            }
+                        }
+                    }
+
+                    // 5. 互联网公网中转（第 3 层：永不断线）
+                    ElevatedCard(Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
+                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("互联网公网中转（远场永不断线）", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                            Text(
+                                "状态：${internetStatus.hint}。超出 Wi-Fi/BLE 范围但有互联网时自动经此中转；留空则仅用局域网与蓝牙。",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            OutlinedTextField(
+                                value = relayUrlInput,
+                                onValueChange = { relayUrlInput = it.trim() },
+                                modifier = Modifier.fillMaxWidth(),
+                                placeholder = { Text("http://你的服务器IP:49830") },
+                                singleLine = true,
+                                shape = RoundedCornerShape(12.dp),
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(onClick = {
+                                    scope.launch {
+                                        app.settingsRepository.updateWalkie(relayServerUrl = relayUrlInput)
+                                        engine.applyInternetRelayUrl(relayUrlInput)
+                                    }
+                                }) { Text("保存并连接") }
+                                if (relayUrlInput.isNotBlank()) {
+                                    OutlinedButton(onClick = {
+                                        relayUrlInput = ""
+                                        scope.launch {
+                                            app.settingsRepository.updateWalkie(relayServerUrl = "")
+                                            engine.applyInternetRelayUrl("")
+                                        }
+                                    }) { Text("断开清除") }
+                                }
                             }
                         }
                     }

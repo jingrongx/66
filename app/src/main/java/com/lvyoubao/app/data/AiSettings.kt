@@ -113,6 +113,7 @@ data class AiSettings(
     val walkieGroupToken: String = "",
     val walkieRelayEnabled: Boolean = true,
     val walkieShareLocation: Boolean = true, // 在心跳包中共享本机真实 GPS 给同组队友（用于雷达测距与方位）
+    val walkieRelayServerUrl: String = "",   // 可选互联网公网中转地址（如 http://ip:49830；空=仅局域网与 BLE）
 ) {
     /** 经典串行通话是否走免按模式（需硅基流动 ASR Key，且通话 ASR 模型未选纯系统离线识别） */
     fun isCallHandsFreeSupported(): Boolean =

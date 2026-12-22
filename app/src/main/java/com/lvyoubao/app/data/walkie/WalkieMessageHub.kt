@@ -580,6 +580,29 @@ class WalkieMessageHub(private val context: Context) {
         _status.value = null
     }
 
+    /** 接收来自公网中转通道的文字消息（统一去重与展示） */
+    fun receiveExternalText(msgId: String, senderId: String, senderName: String, text: String) {
+        if (!seenIds.add(msgId) || senderId == myNodeId || text.isBlank()) return
+        appendMessage(
+            ChatItem(
+                id = msgId,
+                ts = System.currentTimeMillis(),
+                fromMe = false,
+                senderId = senderId,
+                senderName = "$senderName(公网)",
+                kind = "text",
+                text = text,
+                hops = 0,
+                targetLabel = "公网中转",
+            ),
+        )
+    }
+
+    /** 接收来自公网中转通道的送达 ACK 回执 */
+    fun receiveExternalAck(ackedMsgId: String, peerNodeId: String) {
+        markDelivered(ackedMsgId, peerNodeId)
+    }
+
     companion object {
         const val LEGACY_MAGIC = "LYBM1"
         const val MAGIC = "LYBM2"

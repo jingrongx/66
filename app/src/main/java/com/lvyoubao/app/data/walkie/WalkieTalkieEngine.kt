@@ -88,6 +88,12 @@ class WalkieTalkieEngine(private val context: Context) {
     )
 
     val messageHub = WalkieMessageHub(context)
+    val bleRelay = WalkieBleRelay(context) { frame, rssiDbm ->
+        onBleLocationFrame(frame, rssiDbm)
+    }
+    val internetRelay = WalkieInternetRelay { event ->
+        onInternetEvent(event)
+    }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val seen = SeenCache(512)
@@ -199,6 +205,21 @@ class WalkieTalkieEngine(private val context: Context) {
             peerIpsProvider = { peersMap.values.map { it.ip }.distinct() },
             peerMapProvider = { peersMap.values.associate { it.nodeId to it.ip } },
         )
+        bleRelay.start(
+            groupId = settings.walkieGroupId,
+            nodeId = nodeId,
+            relayEnabled = settings.walkieRelayEnabled,
+            myLatProvider = { _state.value.myLat },
+            myLonProvider = { _state.value.myLon },
+            myAccProvider = { _state.value.myAccuracyM },
+        )
+        internetRelay.start(
+            serverUrl = settings.walkieRelayServerUrl,
+            groupId = settings.walkieGroupId,
+            groupToken = settings.walkieGroupToken,
+            nodeId = nodeId,
+            displayName = displayName,
+        )
         if (!extraPeerHost.isNullOrBlank()) {
             connectTcpPeer(extraPeerHost, TCP_PORT)
         }
@@ -233,6 +254,8 @@ class WalkieTalkieEngine(private val context: Context) {
         udpRxJob?.cancel(); udpRxJob = null
         tcpAcceptJob?.cancel(); tcpAcceptJob = null
         messageHub.stop()
+        bleRelay.stop()
+        internetRelay.stop()
         runCatching { udpSocket?.close() }; udpSocket = null
         runCatching { tcpServer?.close() }; tcpServer = null
         tcpNeighbors.values.forEach { runCatching { it.close() } }
@@ -270,6 +293,114 @@ class WalkieTalkieEngine(private val context: Context) {
             )
         }
         messageHub.updateRelayEnabled(enabled)
+        bleRelay.updateRelayEnabled(enabled)
+    }
+
+    /** 收到 BLE 零连接多跳位置接力帧：若已有同 nodeHash 队友则融合更新位置，否则以蓝牙接力队友展示 */
+    private fun onBleLocationFrame(frame: WalkieTalkieProtocol.BleRelayFrame, rssiDbm: Int) {
+        val now = System.currentTimeMillis()
+        val hasGps = frame.lat != 0.0 || frame.lon != 0.0
+        val accM = if (frame.accuracyM < 255) frame.accuracyM.toFloat() else -1f
+        val matchedKey = peersMap.keys.firstOrNull { WalkieTalkieProtocol.shortHash4(it) == frame.nodeHash }
+        val key = matchedKey ?: "ble_${frame.nodeHash.toUInt().toString(16)}"
+        val old = peersMap[key]
+        val acceptLoc = hasGps && (
+            old?.lat == null ||
+                frame.hops <= old.hops ||
+                (accM > 0f && (old.accuracyM <= 0f || accM + 10f < old.accuracyM))
+            )
+        peersMap[key] = PeerInfo(
+            nodeId = old?.nodeId ?: key,
+            displayName = old?.displayName ?: "蓝牙队友-${frame.nodeHash.toUInt().toString(16).takeLast(4).uppercase()}",
+            ip = old?.ip ?: "BLE($rssiDbm dBm)",
+            tcpPort = old?.tcpPort ?: TCP_PORT,
+            hops = if (old != null && now - old.lastSeenAt < 4000L) minOf(old.hops, frame.hops) else frame.hops,
+            lastSeenAt = now,
+            speaking = old?.speaking ?: false,
+            lat = if (acceptLoc) frame.lat else old?.lat,
+            lon = if (acceptLoc) frame.lon else old?.lon,
+            accuracyM = if (acceptLoc) accM else (old?.accuracyM ?: -1f),
+            locSource = if (acceptLoc) "BLE接力" else (old?.locSource ?: "BLE接力"),
+            locationAt = if (acceptLoc) now else (old?.locationAt ?: 0L),
+        )
+        _state.update { it.copy(peers = peersMap.values.sortedBy { p -> p.displayName }) }
+    }
+
+    /** 权限授权后手动重启 BLE 接力 */
+    fun startBleRelayIfReady() {
+        val st = _state.value
+        if (!st.running || st.groupId.isBlank() || st.nodeId.isBlank()) return
+        bleRelay.start(
+            groupId = st.groupId,
+            nodeId = st.nodeId,
+            relayEnabled = st.relayEnabled,
+            myLatProvider = { _state.value.myLat },
+            myLonProvider = { _state.value.myLon },
+            myAccProvider = { _state.value.myAccuracyM },
+        )
+    }
+
+    /** 保存并重连互联网公网中转通道 */
+    fun applyInternetRelayUrl(url: String) {
+        val st = _state.value
+        if (!st.running) return
+        internetRelay.start(url, st.groupId, st.groupToken, st.nodeId, st.displayName)
+    }
+
+    /** 处理公网中转收到的数据（文本/语音帧/位置心跳/ACK） */
+    private fun onInternetEvent(obj: kotlinx.serialization.json.JsonObject) {
+        val st = _state.value
+        if (!st.running) return
+        val kind = obj["kind"]?.toString()?.trim('"').orEmpty()
+        val senderId = obj["senderId"]?.toString()?.trim('"').orEmpty()
+        val senderName = obj["senderName"]?.toString()?.trim('"').orEmpty().ifBlank { "远端队友" }
+        val payload = obj["payload"]?.toString()?.trim('"').orEmpty()
+        if (senderId.isBlank() || senderId == st.nodeId) return
+        val now = System.currentTimeMillis()
+        when (kind) {
+            "hello" -> {
+                val lat = obj["lat"]?.toString()?.trim('"')?.toDoubleOrNull()
+                val lon = obj["lon"]?.toString()?.trim('"')?.toDoubleOrNull()
+                val acc = obj["acc"]?.toString()?.trim('"')?.toFloatOrNull() ?: -1f
+                val old = peersMap[senderId]
+                peersMap[senderId] = PeerInfo(
+                    nodeId = senderId,
+                    displayName = senderName,
+                    ip = old?.ip ?: "公网中转",
+                    tcpPort = old?.tcpPort ?: TCP_PORT,
+                    hops = old?.hops ?: 0,
+                    lastSeenAt = now,
+                    speaking = old?.speaking ?: false,
+                    lat = lat ?: old?.lat,
+                    lon = lon ?: old?.lon,
+                    accuracyM = if (lat != null) acc else (old?.accuracyM ?: -1f),
+                    locSource = if (lat != null) "公网中转" else old?.locSource.orEmpty(),
+                    locationAt = if (lat != null) now else (old?.locationAt ?: 0L),
+                )
+                _state.update { it.copy(peers = peersMap.values.sortedBy { p -> p.displayName }) }
+            }
+            "audio" -> {
+                val pcm = runCatching { android.util.Base64.decode(payload, android.util.Base64.DEFAULT) }.getOrNull() ?: return
+                lastSpeakerAt = now
+                val rxLvl = computeRmsLevel(pcm)
+                _state.update {
+                    it.copy(
+                        activeSpeaker = senderName,
+                        activeSpeakerHops = 0,
+                        rxLevel = rxLvl,
+                    )
+                }
+                if (!st.muted && !st.transmitting) playPcmFrame(pcm)
+            }
+            "text" -> {
+                val msgId = obj["msgId"]?.toString()?.trim('"').orEmpty().ifBlank { java.util.UUID.randomUUID().toString() }
+                messageHub.receiveExternalText(msgId, senderId, senderName, payload)
+                internetRelay.pushEvent("ack", java.util.UUID.randomUUID().toString(), msgId)
+            }
+            "ack" -> {
+                if (payload.isNotBlank()) messageHub.receiveExternalAck(payload, senderId)
+            }
+        }
     }
 
     /**
@@ -861,6 +992,10 @@ class WalkieTalkieEngine(private val context: Context) {
         )
         seen.markIfNew(pkt.msgId)
         broadcastAndForward(WalkieTalkieProtocol.encode(pkt, cur.groupToken), null, null)
+        if (internetRelay.status.value.connected) {
+            val b64 = android.util.Base64.encodeToString(payload, android.util.Base64.NO_WRAP)
+            internetRelay.pushEvent("audio", pkt.msgId.toString(), b64)
+        }
     }
 
     private fun emitAudioEnd() {

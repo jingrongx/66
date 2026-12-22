@@ -97,6 +97,7 @@ class SettingsRepository(private val context: Context) {
         val walkieGroupToken = stringPreferencesKey("walkie_group_token")
         val walkieRelayEnabled = booleanPreferencesKey("walkie_relay_enabled")
         val walkieShareLocation = booleanPreferencesKey("walkie_share_location")
+        val walkieRelayServerUrl = stringPreferencesKey("walkie_relay_server_url")
     }
 
     val settings: Flow<AiSettings> = context.dataStore.data.map { p ->
@@ -183,6 +184,7 @@ class SettingsRepository(private val context: Context) {
             walkieGroupToken = p[Keys.walkieGroupToken] ?: "",
             walkieRelayEnabled = p[Keys.walkieRelayEnabled] ?: defaults.walkieRelayEnabled,
             walkieShareLocation = p[Keys.walkieShareLocation] ?: defaults.walkieShareLocation,
+            walkieRelayServerUrl = p[Keys.walkieRelayServerUrl] ?: "",
         )
     }
 
@@ -265,6 +267,7 @@ class SettingsRepository(private val context: Context) {
             p[Keys.walkieGroupToken] = settings.walkieGroupToken
             p[Keys.walkieRelayEnabled] = settings.walkieRelayEnabled
             p[Keys.walkieShareLocation] = settings.walkieShareLocation
+            p[Keys.walkieRelayServerUrl] = settings.walkieRelayServerUrl
         }
         // 仅在配置含真实有效内容时滚动备份（严禁用空默认配置覆盖本地备份）
         if (hasMeaningfulConfig(settings)) {
@@ -287,6 +290,7 @@ class SettingsRepository(private val context: Context) {
         groupToken: String? = null,
         relayEnabled: Boolean? = null,
         shareLocation: Boolean? = null,
+        relayServerUrl: String? = null,
     ) {
         context.dataStore.edit { p ->
             nodeId?.let { p[Keys.walkieNodeId] = it }
@@ -296,6 +300,7 @@ class SettingsRepository(private val context: Context) {
             groupToken?.let { p[Keys.walkieGroupToken] = it }
             relayEnabled?.let { p[Keys.walkieRelayEnabled] = it }
             shareLocation?.let { p[Keys.walkieShareLocation] = it }
+            relayServerUrl?.let { p[Keys.walkieRelayServerUrl] = it.trim() }
         }
     }
 

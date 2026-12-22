@@ -154,4 +154,39 @@ class WalkieTalkieProtocolTest {
         assertTrue(WalkieTalkieProtocol.rssiRangeLabel(-60).contains("较近"))
         assertTrue(WalkieTalkieProtocol.rssiRangeLabel(-75).contains("较远"))
     }
+
+    @Test
+    fun `BLE 22字节紧凑位置接力帧编解码一致且拒绝错群组`() {
+        val gHash = WalkieTalkieProtocol.shortHash4("668899")
+        val nHash = WalkieTalkieProtocol.shortHash4("node_alpha")
+        val frame = WalkieTalkieProtocol.BleRelayFrame(
+            groupHash = gHash,
+            type = WalkieTalkieProtocol.BLE_TYPE_LOC,
+            ttl = 3,
+            hops = 1,
+            msgId = 987654,
+            nodeHash = nHash,
+            lat = 31.230416,
+            lon = 121.473701,
+            accuracyM = 18,
+        )
+        val encoded = WalkieTalkieProtocol.encodeBleFrame(frame)
+        assertEquals(WalkieTalkieProtocol.BLE_FRAME_SIZE, encoded.size)
+        val decoded = WalkieTalkieProtocol.decodeBleFrame(encoded, gHash)
+        assertNotNull(decoded)
+        assertEquals(3, decoded!!.ttl)
+        assertEquals(1, decoded.hops)
+        assertEquals(987654, decoded.msgId)
+        assertEquals(31.230416, decoded.lat, 0.000002)
+        assertEquals(121.473701, decoded.lon, 0.000002)
+        assertEquals(18, decoded.accuracyM)
+        assertNull(WalkieTalkieProtocol.decodeBleFrame(encoded, WalkieTalkieProtocol.shortHash4("000000")))
+    }
+
+    @Test
+    fun `互联网中转URL规范化正确`() {
+        assertEquals("", com.lvyoubao.app.data.walkie.WalkieInternetRelay.normalizeUrl("   "))
+        assertEquals("http://1.2.3.4:49830", com.lvyoubao.app.data.walkie.WalkieInternetRelay.normalizeUrl("1.2.3.4:49830/"))
+        assertEquals("https://relay.example.com", com.lvyoubao.app.data.walkie.WalkieInternetRelay.normalizeUrl("https://relay.example.com/"))
+    }
 }

@@ -103,6 +103,80 @@ object WalkieTalkieProtocol {
         else -> "Wi-Fi信号弱"
     }
 
+    // ==================== BLE 蓝牙低功耗控制面紧凑帧（22 字节） ====================
+    const val BLE_COMPANY_ID = 0xFFFF
+    const val BLE_FRAME_SIZE = 22
+    const val BLE_TYPE_LOC: Int = 1
+
+    /**
+     * BLE 零连接多跳位置接力帧（严格 22 字节，直接放入 Manufacturer Specific Data，
+     * 低于 Legacy Advertising 31 字节限制，兼容 Android 5.1+ 与鸿蒙）。
+     */
+    data class BleRelayFrame(
+        val groupHash: Int,
+        val type: Int,
+        val ttl: Int,
+        val hops: Int,
+        val msgId: Int,
+        val nodeHash: Int,
+        val lat: Double,
+        val lon: Double,
+        val accuracyM: Int, // 0..254 表示米数，255 表示无定位/未知
+    )
+
+    fun shortHash4(text: String): Int {
+        val d = MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
+        return ByteBuffer.wrap(d, 0, 4).int
+    }
+
+    fun encodeBleFrame(frame: BleRelayFrame): ByteArray {
+        val meta = ((frame.type and 0x03) shl 6) or
+            ((frame.ttl.coerceIn(0, 7) and 0x07) shl 3) or
+            (frame.hops.coerceIn(0, 7) and 0x07)
+        val latE6 = (frame.lat * 1_000_000.0).toInt()
+        val lonE6 = (frame.lon * 1_000_000.0).toInt()
+        val accByte = frame.accuracyM.coerceIn(0, 255).toByte()
+        return ByteBuffer.allocate(BLE_FRAME_SIZE)
+            .putInt(frame.groupHash)
+            .put(meta.toByte())
+            .putInt(frame.msgId)
+            .putInt(frame.nodeHash)
+            .putInt(latE6)
+            .putInt(lonE6)
+            .put(accByte)
+            .array()
+    }
+
+    fun decodeBleFrame(bytes: ByteArray, expectedGroupHash: Int): BleRelayFrame? {
+        if (bytes.size < BLE_FRAME_SIZE) return null
+        return runCatching {
+            val buf = ByteBuffer.wrap(bytes, 0, BLE_FRAME_SIZE)
+            val gHash = buf.int
+            if (gHash != expectedGroupHash) return@runCatching null
+            val meta = buf.get().toInt() and 0xFF
+            val type = (meta ushr 6) and 0x03
+            val ttl = (meta ushr 3) and 0x07
+            val hops = meta and 0x07
+            val msgId = buf.int
+            val nodeHash = buf.int
+            val lat = buf.int / 1_000_000.0
+            val lon = buf.int / 1_000_000.0
+            val acc = buf.get().toInt() and 0xFF
+            if (lat !in -90.0..90.0 || lon !in -180.0..180.0) return@runCatching null
+            BleRelayFrame(
+                groupHash = gHash,
+                type = type,
+                ttl = ttl,
+                hops = hops,
+                msgId = msgId,
+                nodeHash = nodeHash,
+                lat = lat,
+                lon = lon,
+                accuracyM = acc,
+            )
+        }.getOrNull()
+    }
+
     /** 方位角转 8 方位中文（0°=正北，90°=正东） */
     fun bearingLabel(deg: Float): String {
         val d = ((deg % 360f) + 360f) % 360f
