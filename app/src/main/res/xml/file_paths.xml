@@ -3,4 +3,5 @@
     <cache-path name="updates" path="updates/" />
     <cache-path name="images" path="images/" />
     <files-path name="exports" path="exports/" />
+    <files-path name="walkie_files" path="walkie_files/" />
 </paths>

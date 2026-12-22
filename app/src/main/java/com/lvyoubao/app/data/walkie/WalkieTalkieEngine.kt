@@ -69,6 +69,9 @@ class WalkieTalkieEngine(private val context: Context) {
         val shareLocation: Boolean = true,     // 心跳共享真实 GPS 位置
         val myLat: Double? = null,
         val myLon: Double? = null,
+        val myAccuracyM: Float = -1f,
+        val myLocSource: String = "",          // "卫星" / "Wi-Fi辅助" / ""
+        val wifiRssiHint: String = "",         // 无定位时真实 Wi-Fi 信号估距等级
         val nodeId: String = "",
         val displayName: String = "",
         val groupId: String = "",
@@ -194,6 +197,7 @@ class WalkieTalkieEngine(private val context: Context) {
             relayEnabled = settings.walkieRelayEnabled,
             localIpProvider = { _state.value.localIp },
             peerIpsProvider = { peersMap.values.map { it.ip }.distinct() },
+            peerMapProvider = { peersMap.values.associate { it.nodeId to it.ip } },
         )
         if (!extraPeerHost.isNullOrBlank()) {
             connectTcpPeer(extraPeerHost, TCP_PORT)
@@ -432,26 +436,67 @@ class WalkieTalkieEngine(private val context: Context) {
         runCatching { sock.close() }
     }
 
+    /**
+     * 室外卫星 GPS + 室内/城市 Wi-Fi/网络辅助定位融合优选：
+     * 取 2 分钟内最新、精度最高的真实系统定位（严禁编造坐标）。
+     */
+    @SuppressLint("MissingPermission")
+    private fun bestFusedLocation(): Triple<Double, Double, Pair<Float, String>>? {
+        if (!com.lvyoubao.app.data.LocationContext.hasPermission(context)) return null
+        val lm = context.getSystemService(Context.LOCATION_SERVICE) as? android.location.LocationManager
+        val now = System.currentTimeMillis()
+        val gpsLoc = runCatching { lm?.getLastKnownLocation(android.location.LocationManager.GPS_PROVIDER) }.getOrNull()
+        val netLoc = runCatching { lm?.getLastKnownLocation(android.location.LocationManager.NETWORK_PROVIDER) }.getOrNull()
+        val candidates = listOfNotNull(
+            gpsLoc?.let { it to "卫星" },
+            netLoc?.let { it to "Wi-Fi辅助" },
+        ).filter { (loc, _) -> now - loc.time <= 120_000L }
+        val picked = if (candidates.size == 2) {
+            val (gLoc, gSrc) = candidates[0]
+            val (nLoc, nSrc) = candidates[1]
+            // GPS 足够新且精度优于网络时优先卫星；否则按更准/更新者选取
+            if (gLoc.accuracy <= nLoc.accuracy + 15f && now - gLoc.time <= 60_000L) gLoc to gSrc
+            else if (nLoc.time > gLoc.time + 30_000L && nLoc.accuracy < 120f) nLoc to nSrc
+            else gLoc to gSrc
+        } else {
+            candidates.firstOrNull()
+        }
+        if (picked != null) {
+            return Triple(picked.first.latitude, picked.first.longitude, picked.first.accuracy to picked.second)
+        }
+        return runCatching { com.lvyoubao.app.data.LocationContext.current(context) }.getOrNull()?.let {
+            Triple(it.lat, it.lon, -1f to "缓存定位")
+        }
+    }
+
+    /** 读取当前 Wi-Fi 信号强度粗略距离等级（仅用于无 GPS 时的参考，不编造方位） */
+    private fun currentWifiRssiHint(): String = runCatching {
+        val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? android.net.wifi.WifiManager
+        @Suppress("DEPRECATION")
+        val rssi = wm?.connectionInfo?.rssi ?: -127
+        if (rssi in -100..-1) WalkieTalkieProtocol.rssiRangeLabel(rssi) else ""
+    }.getOrDefault("")
+
     private fun startHeartbeat() {
         heartbeatJob = scope.launch {
             while (isActive && _state.value.running) {
                 val st = _state.value
                 val (ip, broadcasts) = findLocalNetwork()
                 cachedBroadcasts = broadcasts
-                val myLoc = if (st.shareLocation && com.lvyoubao.app.data.LocationContext.hasPermission(context)) {
-                    runCatching { com.lvyoubao.app.data.LocationContext.current(context) }.getOrNull()
-                } else null
-                if ((ip != st.localIp && ip.isNotBlank()) || myLoc != null) {
-                    _state.update {
-                        it.copy(
-                            localIp = if (ip.isNotBlank()) ip else it.localIp,
-                            myLat = myLoc?.lat ?: it.myLat,
-                            myLon = myLoc?.lon ?: it.myLon,
-                        )
-                    }
+                val fused = if (st.shareLocation) bestFusedLocation() else null
+                val rssiHint = currentWifiRssiHint()
+                _state.update {
+                    it.copy(
+                        localIp = if (ip.isNotBlank()) ip else it.localIp,
+                        myLat = fused?.first ?: it.myLat,
+                        myLon = fused?.second ?: it.myLon,
+                        myAccuracyM = fused?.third?.first ?: it.myAccuracyM,
+                        myLocSource = fused?.third?.second ?: it.myLocSource,
+                        wifiRssiHint = rssiHint,
+                    )
                 }
                 val locPayload = if (st.shareLocation) {
-                    WalkieTalkieProtocol.encodeLocationPayload(myLoc?.lat, myLoc?.lon)
+                    WalkieTalkieProtocol.encodeLocationPayload(fused?.first, fused?.second, fused?.third?.first ?: -1f)
                 } else ByteArray(0)
                 val hello = Packet(
                     type = TYPE_HELLO,
@@ -520,19 +565,29 @@ class WalkieTalkieEngine(private val context: Context) {
                 _state.update { it.copy(peers = peersMap.values.sortedBy { p -> p.displayName }) }
             }
             TYPE_HELLO -> {
-                val loc = WalkieTalkieProtocol.decodeLocationPayload(pkt.payload)
+                val loc = WalkieTalkieProtocol.decodeLocationPayloadExt(pkt.payload)
                 val old = peersMap[pkt.senderId]
+                // 位置新鲜度与精度优先：避免绕了多跳的旧包回溯覆盖更新/更准的坐标
+                val acceptNewLoc = loc != null && (
+                    old?.lat == null ||
+                        pkt.hops <= (old.hops + 1) ||
+                        (loc.third > 0f && (old.accuracyM <= 0f || loc.third + 10f < old.accuracyM))
+                    )
                 peersMap[pkt.senderId] = PeerInfo(
                     nodeId = pkt.senderId,
                     displayName = pkt.senderName,
                     ip = srcIp,
                     tcpPort = pkt.senderTcpPort,
-                    hops = pkt.hops,
+                    hops = if (old != null && now - old.lastSeenAt < 3000L) minOf(old.hops, pkt.hops) else pkt.hops,
                     lastSeenAt = now,
                     speaking = false,
-                    lat = loc?.first ?: old?.lat,
-                    lon = loc?.second ?: old?.lon,
-                    locationAt = if (loc != null) now else (old?.locationAt ?: 0L),
+                    lat = if (acceptNewLoc) loc!!.first else old?.lat,
+                    lon = if (acceptNewLoc) loc!!.second else old?.lon,
+                    accuracyM = if (acceptNewLoc) loc!!.third else (old?.accuracyM ?: -1f),
+                    locSource = if (acceptNewLoc) {
+                        if (loc!!.third in 0.1f..25f) "卫星" else "Wi-Fi辅助"
+                    } else old?.locSource.orEmpty(),
+                    locationAt = if (acceptNewLoc) now else (old?.locationAt ?: 0L),
                 )
                 _state.update { it.copy(peers = peersMap.values.sortedBy { p -> p.displayName }) }
             }
@@ -579,11 +634,21 @@ class WalkieTalkieEngine(private val context: Context) {
             }
         }
 
-        // Mesh 无中心自动中继转发：只要 ttl > 1 且本机开启中继，就减跳数转发给其他邻居
+        // Mesh 无中心自动中继转发：只要 ttl > 1 且本机开启中继，就减跳数转发给其他邻居；
+        // 控制面/心跳包增加 50~220ms 随机抖动退避，防止多机同时回传造成广播风暴
         if (WalkieTalkieProtocol.shouldRelay(pkt, st.relayEnabled, isDuplicate = false, isFromSelf = false)) {
             val forwarded = WalkieTalkieProtocol.relayCopy(pkt)
             val fwdBytes = WalkieTalkieProtocol.encode(forwarded, st.groupToken)
-            broadcastAndForward(fwdBytes, excludeIp = srcIp, excludeSocket = srcSocket)
+            if (pkt.type == TYPE_AUDIO) {
+                broadcastAndForward(fwdBytes, excludeIp = srcIp, excludeSocket = srcSocket)
+            } else {
+                scope.launch {
+                    delay(kotlin.random.Random.nextLong(50L, 220L))
+                    if (_state.value.running) {
+                        broadcastAndForward(fwdBytes, excludeIp = srcIp, excludeSocket = srcSocket)
+                    }
+                }
+            }
             _state.update { it.copy(relayedCount = it.relayedCount + 1) }
         }
     }

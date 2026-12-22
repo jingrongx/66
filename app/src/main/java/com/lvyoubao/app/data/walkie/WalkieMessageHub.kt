@@ -20,6 +20,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -31,9 +32,9 @@ import kotlinx.coroutines.launch
  * Wi-Fi 对讲机 —— 局域网文字 / 多图 / 视频 / 文件传输与 Mesh 中继中心。
  *
  * - 独立 TCP 端口 [MSG_PORT]，不与实时音频 UDP 抢占带宽；
- * - 纯标准 Java Socket，兼容原生 Android 与鸿蒙系统（卓易通 / HarmonyOS APK）；
- * - 每条消息带 msgId 去重与 ttl 多跳转发，无中心服务器，每台设备都可自动中继；
- * - 接收的附件保存到 app 内部 `filesDir/walkie_files/`，不申请外部存储大权限。
+ * - 支持群发 / 指定单人 / 指定多人发送（非目标节点仅帮忙中继，不在自己聊天列表展示）；
+ * - 支持 WhatsApp 风格双勾 ACK 送达回执 + 未送达自动重发（最多 3 次）与手动一键重发；
+ * - 接收的附件保存到 app 内部 `filesDir/walkie_files/`（已在 `file_paths.xml` 声明）。
  */
 class WalkieMessageHub(private val context: Context) {
 
@@ -50,9 +51,13 @@ class WalkieMessageHub(private val context: Context) {
         val fileSize: Long = 0L,
         val localPath: String = "",
         val hops: Int = 0,
-        /** 送达状态（仅我发出的消息）：0=发送中/仅本机(灰✓) / 1=已发出待确认(灰✓✓) / 2=对方已确认送达(绿✓✓) */
+        /** 定向目标 nodeId 集合（空=群发全员） */
+        val targetIds: Set<String> = emptySet(),
+        val targetLabel: String = "群发",
+        /** 送达状态（仅我发出的消息）：0=发送中/未送达(灰✓) / 1=已发出待确认(灰✓✓) / 2=对方已确认送达(绿✓✓) */
         val deliveryState: Int = 0,
         val deliveredTo: Set<String> = emptySet(),
+        val retryCount: Int = 0,
     )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -67,6 +72,7 @@ class WalkieMessageHub(private val context: Context) {
 
     @Volatile private var serverSocket: ServerSocket? = null
     @Volatile private var acceptJob: Job? = null
+    @Volatile private var retryJob: Job? = null
     @Volatile private var running = false
     @Volatile private var groupId = ""
     @Volatile private var groupToken = ""
@@ -74,6 +80,7 @@ class WalkieMessageHub(private val context: Context) {
     @Volatile private var myDisplayName = ""
     @Volatile private var relayEnabled = true
     @Volatile private var peerIpsProvider: () -> List<String> = { emptyList() }
+    @Volatile private var peerMapProvider: () -> Map<String, String> = { emptyMap() }
     @Volatile private var localIpProvider: () -> String = { "" }
 
     fun start(
@@ -84,6 +91,7 @@ class WalkieMessageHub(private val context: Context) {
         relayEnabled: Boolean,
         localIpProvider: () -> String,
         peerIpsProvider: () -> List<String>,
+        peerMapProvider: () -> Map<String, String> = { emptyMap() },
     ) {
         this.groupId = groupId
         this.groupToken = groupToken
@@ -92,6 +100,7 @@ class WalkieMessageHub(private val context: Context) {
         this.relayEnabled = relayEnabled
         this.localIpProvider = localIpProvider
         this.peerIpsProvider = peerIpsProvider
+        this.peerMapProvider = peerMapProvider
         if (running && serverSocket != null && !serverSocket!!.isClosed) return
         stop()
         running = true
@@ -110,6 +119,30 @@ class WalkieMessageHub(private val context: Context) {
                 if (running) LogStore.log("walkie_msg", "消息端口监听失败：${e.message}")
             }
         }
+        startAutoRetryLoop()
+    }
+
+    /** 未送达消息自动重发循环：每 8 秒检查一次，最多自动重发 3 次 */
+    private fun startAutoRetryLoop() {
+        retryJob?.cancel()
+        retryJob = scope.launch {
+            while (isActive && running) {
+                delay(AUTO_RETRY_INTERVAL_MS)
+                val now = System.currentTimeMillis()
+                val candidates = _messages.value.filter {
+                    it.fromMe &&
+                        it.deliveryState < 2 &&
+                        it.retryCount < MAX_AUTO_RETRIES &&
+                        (now - it.ts) >= AUTO_RETRY_INTERVAL_MS
+                }
+                candidates.forEach { item ->
+                    val ips = resolveTargetIps(item.targetIds)
+                    if (ips.isNotEmpty()) {
+                        dispatchItem(item, ips, isRetry = true)
+                    }
+                }
+            }
+        }
     }
 
     fun updateRelayEnabled(enabled: Boolean) {
@@ -118,13 +151,26 @@ class WalkieMessageHub(private val context: Context) {
 
     fun stop() {
         running = false
+        retryJob?.cancel(); retryJob = null
         acceptJob?.cancel(); acceptJob = null
         runCatching { serverSocket?.close() }
         serverSocket = null
     }
 
-    /** 发送文字消息给所有同组在线队友 */
-    fun sendText(rawText: String) {
+    private fun resolveTargetIps(targetIds: Set<String>): List<String> {
+        val myIp = localIpProvider()
+        val peerMap = peerMapProvider()
+        return if (targetIds.isEmpty()) {
+            peerIpsProvider().filter { it.isNotBlank() && it != myIp }.distinct()
+        } else {
+            val direct = targetIds.mapNotNull { peerMap[it] }.filter { it.isNotBlank() && it != myIp }
+            // 若目标不在直连邻居表中，则广播给在线邻居由 Mesh 中继代转
+            (if (direct.isNotEmpty()) direct else peerIpsProvider().filter { it.isNotBlank() && it != myIp }).distinct()
+        }
+    }
+
+    /** 发送文字消息（targetIds 为空=群发；非空=定向单人/多人） */
+    fun sendText(rawText: String, targetIds: Set<String> = emptySet(), targetLabel: String = "群发") {
         val text = rawText.trim()
         if (text.isEmpty()) return
         val id = UUID.randomUUID().toString()
@@ -138,36 +184,91 @@ class WalkieMessageHub(private val context: Context) {
             kind = "text",
             text = text,
             hops = 0,
+            targetIds = targetIds,
+            targetLabel = targetLabel.ifBlank { if (targetIds.isEmpty()) "群发" else "指定队友" },
             deliveryState = 0,
         )
         appendMessage(item)
         scope.launch {
-            val bytes = text.toByteArray(Charsets.UTF_8)
-            val targets = peerIpsProvider().filter { it.isNotBlank() && it != localIpProvider() }
-            if (targets.isEmpty()) {
-                _status.value = "当前暂无在线队友，消息仅保存在本机"
+            val ips = resolveTargetIps(targetIds)
+            if (ips.isEmpty()) {
+                _status.value = "当前暂无在线队友，消息将在队友上线后自动重试"
                 return@launch
             }
-            var okCount = 0
-            targets.forEach { ip ->
-                if (sendBytesToIp(ip, id, "text", "", "text/plain", DEFAULT_TTL, 0, bytes)) okCount++
-            }
-            if (okCount > 0) markSent(id)
-            _status.value = if (okCount > 0) null else "发送失败：无法连接队友"
+            dispatchItem(item, ips, isRetry = false)
         }
     }
 
-    /** 批量发送图片 / 视频 / 文件（支持一次选择多张图片） */
-    fun sendUris(uris: List<Uri>, fallbackKind: String) {
+    /** 批量发送图片 / 视频 / 文件（支持一次选择多张图片 + 定向发给单人/多人/群组） */
+    fun sendUris(
+        uris: List<Uri>,
+        fallbackKind: String,
+        targetIds: Set<String> = emptySet(),
+        targetLabel: String = "群发",
+    ) {
         if (uris.isEmpty()) return
         scope.launch {
             uris.forEach { uri ->
-                sendSingleUri(uri, fallbackKind)
+                sendSingleUri(uri, fallbackKind, targetIds, targetLabel)
             }
         }
     }
 
-    private fun sendSingleUri(uri: Uri, fallbackKind: String) {
+    /** 手动一键重发未送达消息 */
+    fun resend(msgId: String) {
+        val item = _messages.value.firstOrNull { it.id == msgId && it.fromMe } ?: return
+        scope.launch {
+            val ips = resolveTargetIps(item.targetIds)
+            if (ips.isEmpty()) {
+                _status.value = "暂无在线队友，无法重发"
+                return@launch
+            }
+            _status.value = "正在重发…"
+            dispatchItem(item, ips, isRetry = true)
+        }
+    }
+
+    private fun dispatchItem(item: ChatItem, ips: List<String>, isRetry: Boolean) {
+        val targetCsv = item.targetIds.joinToString(",")
+        var okCount = 0
+        if (item.kind == "text") {
+            val bytes = item.text.toByteArray(Charsets.UTF_8)
+            ips.forEach { ip ->
+                if (sendBytesToIp(ip, item.id, "text", "", "text/plain", DEFAULT_TTL, 0, targetCsv, bytes)) okCount++
+            }
+        } else {
+            val file = File(item.localPath)
+            if (!file.exists()) {
+                _status.value = "本地文件已丢失，无法重发"
+                return
+            }
+            ips.forEach { ip ->
+                if (sendFileToIp(ip, item.id, item.kind, item.fileName, item.mimeType, DEFAULT_TTL, 0, targetCsv, file)) okCount++
+            }
+        }
+        _messages.update { list ->
+            list.map {
+                if (it.id == item.id) {
+                    it.copy(
+                        deliveryState = if (okCount > 0 && it.deliveryState < 1) 1 else it.deliveryState,
+                        retryCount = if (isRetry) it.retryCount + 1 else it.retryCount,
+                    )
+                } else it
+            }
+        }
+        _status.value = when {
+            okCount > 0 -> null
+            isRetry -> "重发未成功，稍后可再试"
+            else -> "发送失败，将在后台自动重试"
+        }
+    }
+
+    private fun sendSingleUri(
+        uri: Uri,
+        fallbackKind: String,
+        targetIds: Set<String>,
+        targetLabel: String,
+    ) {
         runCatching {
             val cr = context.contentResolver
             val mime = cr.getType(uri).orEmpty().ifBlank {
@@ -212,16 +313,17 @@ class WalkieMessageHub(private val context: Context) {
                 fileSize = size,
                 localPath = localFile.absolutePath,
                 hops = 0,
+                targetIds = targetIds,
+                targetLabel = targetLabel.ifBlank { if (targetIds.isEmpty()) "群发" else "指定队友" },
                 deliveryState = 0,
             )
             appendMessage(item)
-            val targets = peerIpsProvider().filter { it.isNotBlank() && it != localIpProvider() }
-            var okCount = 0
-            targets.forEach { ip ->
-                if (sendFileToIp(ip, id, kind, safeName, mime, DEFAULT_TTL, 0, localFile)) okCount++
+            val ips = resolveTargetIps(targetIds)
+            if (ips.isEmpty()) {
+                _status.value = "已保存到本机，暂无在线队友"
+                return@runCatching
             }
-            if (okCount > 0) markSent(id)
-            _status.value = if (targets.isEmpty()) "已保存到本机，暂无在线队友" else if (okCount == 0) "附件「$safeName」发送失败" else null
+            dispatchItem(item, ips, isRetry = false)
         }.onFailure { e ->
             _status.value = "读取或发送文件失败：${e.message}"
         }
@@ -231,10 +333,10 @@ class WalkieMessageHub(private val context: Context) {
         val srcIp = sock.inetAddress?.hostAddress.orEmpty()
         var tempFile: File? = null
         try {
-            sock.soTimeout = 30_000
+            sock.soTimeout = FILE_SOCKET_TIMEOUT_MS
             val dis = DataInputStream(BufferedInputStream(sock.getInputStream()))
             val magic = dis.readUTF()
-            if (magic != MAGIC) return
+            if (magic != MAGIC && magic != LEGACY_MAGIC) return
             val inGroup = dis.readUTF()
             val inToken = dis.readUTF()
             if (inGroup != groupId || inToken != groupToken) return
@@ -246,10 +348,14 @@ class WalkieMessageHub(private val context: Context) {
             val mime = dis.readUTF()
             val ttl = dis.readInt()
             val hops = dis.readInt()
+            val targetCsv = if (magic == MAGIC) dis.readUTF() else ""
             val payloadSize = dis.readLong()
             if (payloadSize < 0 || payloadSize > MAX_FILE_BYTES) return
 
+            val targetIds = parseTargetIds(targetCsv)
+            val isForMe = isTargetForMe(targetIds, myNodeId)
             val isDup = !seenIds.add(msgId) || senderId == myNodeId
+
             if (kind == "ack") {
                 val buf = ByteArray(payloadSize.toInt())
                 dis.readFully(buf)
@@ -261,7 +367,7 @@ class WalkieMessageHub(private val context: Context) {
                 if (relayEnabled && ttl > 1) {
                     val fwdTargets = peerIpsProvider().filter { it != srcIp && it != localIpProvider() }
                     fwdTargets.forEach { ip ->
-                        sendBytesToIp(ip, msgId, "ack", "", "text/plain", ttl - 1, hops + 1, buf, senderId, senderName)
+                        sendBytesToIp(ip, msgId, "ack", "", "text/plain", ttl - 1, hops + 1, "", buf, senderId, senderName)
                     }
                 }
                 return
@@ -270,25 +376,28 @@ class WalkieMessageHub(private val context: Context) {
                 val buf = ByteArray(payloadSize.toInt())
                 dis.readFully(buf)
                 if (isDup) return
-                val text = String(buf, Charsets.UTF_8)
-                appendMessage(
-                    ChatItem(
-                        id = msgId,
-                        ts = System.currentTimeMillis(),
-                        fromMe = false,
-                        senderId = senderId,
-                        senderName = senderName,
-                        kind = "text",
-                        text = text,
-                        hops = hops,
-                    ),
-                )
-                // 回发真实送达回执（ACK）给来源与邻居（支持中继回传）
-                sendAck(msgId, srcIp)
+                if (isForMe) {
+                    val text = String(buf, Charsets.UTF_8)
+                    appendMessage(
+                        ChatItem(
+                            id = msgId,
+                            ts = System.currentTimeMillis(),
+                            fromMe = false,
+                            senderId = senderId,
+                            senderName = senderName,
+                            kind = "text",
+                            text = text,
+                            hops = hops,
+                            targetIds = targetIds,
+                            targetLabel = if (targetIds.isEmpty()) "群发" else "私聊/定向",
+                        ),
+                    )
+                    sendAck(msgId, srcIp)
+                }
                 if (relayEnabled && ttl > 1) {
                     val fwdTargets = peerIpsProvider().filter { it != srcIp && it != localIpProvider() }
                     fwdTargets.forEach { ip ->
-                        sendBytesToIp(ip, msgId, "text", "", mime, ttl - 1, hops + 1, buf, senderId, senderName)
+                        sendBytesToIp(ip, msgId, "text", "", mime, ttl - 1, hops + 1, targetCsv, buf, senderId, senderName)
                     }
                 }
             } else {
@@ -313,29 +422,33 @@ class WalkieMessageHub(private val context: Context) {
                     dest.delete()
                     return
                 }
-                appendMessage(
-                    ChatItem(
-                        id = msgId,
-                        ts = System.currentTimeMillis(),
-                        fromMe = false,
-                        senderId = senderId,
-                        senderName = senderName,
-                        kind = kind,
-                        fileName = safeName,
-                        mimeType = mime,
-                        fileSize = payloadSize,
-                        localPath = dest.absolutePath,
-                        hops = hops,
-                    ),
-                )
-                // 完整落盘后才回发真实送达回执（ACK）
-                sendAck(msgId, srcIp)
+                if (isForMe) {
+                    appendMessage(
+                        ChatItem(
+                            id = msgId,
+                            ts = System.currentTimeMillis(),
+                            fromMe = false,
+                            senderId = senderId,
+                            senderName = senderName,
+                            kind = kind,
+                            fileName = safeName,
+                            mimeType = mime,
+                            fileSize = payloadSize,
+                            localPath = dest.absolutePath,
+                            hops = hops,
+                            targetIds = targetIds,
+                            targetLabel = if (targetIds.isEmpty()) "群发" else "私聊/定向",
+                        ),
+                    )
+                    sendAck(msgId, srcIp)
+                }
                 if (relayEnabled && ttl > 1) {
                     val fwdTargets = peerIpsProvider().filter { it != srcIp && it != localIpProvider() }
                     fwdTargets.forEach { ip ->
-                        sendFileToIp(ip, msgId, kind, safeName, mime, ttl - 1, hops + 1, dest, senderId, senderName)
+                        sendFileToIp(ip, msgId, kind, safeName, mime, ttl - 1, hops + 1, targetCsv, dest, senderId, senderName)
                     }
                 }
+                if (!isForMe) dest.delete()
             }
         } catch (e: Exception) {
             tempFile?.takeIf { !it.exists() || it.length() == 0L }?.delete()
@@ -352,13 +465,14 @@ class WalkieMessageHub(private val context: Context) {
         mime: String,
         ttl: Int,
         hops: Int,
+        targetCsv: String,
         bytes: ByteArray,
         senderId: String = myNodeId,
         senderName: String = myDisplayName,
     ): Boolean = runCatching {
         Socket().use { sock ->
             sock.connect(InetSocketAddress(ip, MSG_PORT), 4000)
-            sock.soTimeout = 15_000
+            sock.soTimeout = 20_000
             val dos = DataOutputStream(BufferedOutputStream(sock.getOutputStream()))
             dos.writeUTF(MAGIC)
             dos.writeUTF(groupId)
@@ -371,6 +485,7 @@ class WalkieMessageHub(private val context: Context) {
             dos.writeUTF(mime)
             dos.writeInt(ttl)
             dos.writeInt(hops)
+            dos.writeUTF(targetCsv)
             dos.writeLong(bytes.size.toLong())
             dos.write(bytes)
             dos.flush()
@@ -386,13 +501,14 @@ class WalkieMessageHub(private val context: Context) {
         mime: String,
         ttl: Int,
         hops: Int,
+        targetCsv: String,
         file: File,
         senderId: String = myNodeId,
         senderName: String = myDisplayName,
     ): Boolean = runCatching {
         Socket().use { sock ->
-            sock.connect(InetSocketAddress(ip, MSG_PORT), 4000)
-            sock.soTimeout = 60_000
+            sock.connect(InetSocketAddress(ip, MSG_PORT), 5000)
+            sock.soTimeout = FILE_SOCKET_TIMEOUT_MS
             val dos = DataOutputStream(BufferedOutputStream(sock.getOutputStream()))
             dos.writeUTF(MAGIC)
             dos.writeUTF(groupId)
@@ -405,6 +521,7 @@ class WalkieMessageHub(private val context: Context) {
             dos.writeUTF(mime)
             dos.writeInt(ttl)
             dos.writeInt(hops)
+            dos.writeUTF(targetCsv)
             dos.writeLong(file.length())
             BufferedInputStream(FileInputStream(file)).use { input ->
                 val buf = ByteArray(16 * 1024)
@@ -428,7 +545,7 @@ class WalkieMessageHub(private val context: Context) {
             .distinct()
         scope.launch {
             targets.forEach { ip ->
-                sendBytesToIp(ip, ackId, "ack", "", "text/plain", DEFAULT_TTL, 0, payload)
+                sendBytesToIp(ip, ackId, "ack", "", "text/plain", DEFAULT_TTL, 0, "", payload)
             }
         }
     }
@@ -464,10 +581,20 @@ class WalkieMessageHub(private val context: Context) {
     }
 
     companion object {
-        const val MAGIC = "LYBM1"
+        const val LEGACY_MAGIC = "LYBM1"
+        const val MAGIC = "LYBM2"
         const val MSG_PORT = 49823
         const val DEFAULT_TTL = 3
         const val MAX_FILE_BYTES = 100L * 1024L * 1024L // 单文件上限 100MB
+        const val FILE_SOCKET_TIMEOUT_MS = 180_000      // 大文件 3 分钟超时
+        const val AUTO_RETRY_INTERVAL_MS = 8_000L
+        const val MAX_AUTO_RETRIES = 3
+
+        fun parseTargetIds(csv: String): Set<String> =
+            csv.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+
+        fun isTargetForMe(targetIds: Set<String>, myNodeId: String): Boolean =
+            targetIds.isEmpty() || myNodeId in targetIds
 
         fun sanitizeFileName(raw: String): String = raw
             .replace(Regex("[\\\\/:*?\"<>|]"), "_")

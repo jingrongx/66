@@ -174,6 +174,8 @@ fun WalkieTalkieScreen(
     var manualToken by remember { mutableStateOf("") }
     var manualHost by remember { mutableStateOf("") }
     var chatInput by remember { mutableStateOf("") }
+    // 定向发送目标 nodeId 集合（空=群发全员）
+    var selectedTargetIds by remember { mutableStateOf<Set<String>>(emptySet()) }
 
     val chatMessages by engine.messageHub.messages.collectAsState()
     val chatStatus by engine.messageHub.status.collectAsState()
@@ -181,17 +183,26 @@ fun WalkieTalkieScreen(
     val pickImagesLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.GetMultipleContents(),
     ) { uris ->
-        if (uris.isNotEmpty()) engine.messageHub.sendUris(uris, "image")
+        if (uris.isNotEmpty()) {
+            val lbl = if (selectedTargetIds.isEmpty()) "群发" else state.peers.filter { it.nodeId in selectedTargetIds }.joinToString("、") { it.displayName }.ifBlank { "指定队友" }
+            engine.messageHub.sendUris(uris, "image", selectedTargetIds, lbl)
+        }
     }
     val pickVideoLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.GetContent(),
     ) { uri ->
-        if (uri != null) engine.messageHub.sendUris(listOf(uri), "video")
+        if (uri != null) {
+            val lbl = if (selectedTargetIds.isEmpty()) "群发" else state.peers.filter { it.nodeId in selectedTargetIds }.joinToString("、") { it.displayName }.ifBlank { "指定队友" }
+            engine.messageHub.sendUris(listOf(uri), "video", selectedTargetIds, lbl)
+        }
     }
     val pickFileLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.GetContent(),
     ) { uri ->
-        if (uri != null) engine.messageHub.sendUris(listOf(uri), "file")
+        if (uri != null) {
+            val lbl = if (selectedTargetIds.isEmpty()) "群发" else state.peers.filter { it.nodeId in selectedTargetIds }.joinToString("、") { it.displayName }.ifBlank { "指定队友" }
+            engine.messageHub.sendUris(listOf(uri), "file", selectedTargetIds, lbl)
+        }
     }
 
     val micPermissionLauncher = rememberLauncherForActivityResult(
@@ -338,68 +349,53 @@ fun WalkieTalkieScreen(
                 ) {
                     Spacer(Modifier.height(10.dp))
 
-                    // 通话核心态大圆环（显示说话人 / 正在讲话 / 监听状态 + 动态音频电平）
-                    val activeLevel = when {
-                        state.transmitting -> state.txLevel
-                        state.activeSpeaker != null -> state.rxLevel
-                        else -> 0f
-                    }
-                    val ringColor = when {
-                        !state.running -> MaterialTheme.colorScheme.surfaceVariant
-                        state.transmitting -> Color(0xFFEF4444)
-                        state.activeSpeaker != null -> Color(0xFF10B981)
-                        else -> MaterialTheme.colorScheme.primary
-                    }
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .size(164.dp)
-                            .clip(CircleShape)
-                            .background(ringColor.copy(alpha = 0.14f + activeLevel * 0.22f)),
-                    ) {
+                    // 仅在有人说话或我正在说话时显示大号动态圆环与电平条；平时空闲收起，让在线队友列表更宽敞
+                    val isActiveVoice = state.transmitting || state.activeSpeaker != null
+                    if (isActiveVoice) {
+                        val activeLevel = if (state.transmitting) state.txLevel else state.rxLevel
+                        val ringColor = if (state.transmitting) Color(0xFFEF4444) else Color(0xFF10B981)
                         Box(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
-                                .size(116.dp)
+                                .size(136.dp)
                                 .clip(CircleShape)
-                                .background(ringColor.copy(alpha = 0.90f)),
+                                .background(ringColor.copy(alpha = 0.14f + activeLevel * 0.24f)),
                         ) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(horizontal = 8.dp)) {
-                                Text(
-                                    when {
-                                        !state.running -> "已暂停"
-                                        state.transmitting && state.tailHolding -> "尾音延录"
-                                        state.transmitting -> "我正在说"
-                                        state.activeSpeaker != null -> state.activeSpeaker!!
-                                        else -> "监听中"
-                                    },
-                                    color = Color.White,
-                                    fontSize = 18.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Spacer(Modifier.height(4.dp))
-                                Text(
-                                    when {
-                                        !state.running -> "点击右下开启"
-                                        state.transmitting -> "松手自动延录尾音"
-                                        state.activeSpeaker != null ->
-                                            if (state.activeSpeakerHops > 0) "经 ${state.activeSpeakerHops} 跳中继" else "直连"
-                                        state.relayEnabled -> "已开启中继"
-                                        else -> "仅监听"
-                                    },
-                                    color = Color.White.copy(alpha = 0.88f),
-                                    fontSize = 11.sp,
-                                    maxLines = 1,
-                                )
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(100.dp)
+                                    .clip(CircleShape)
+                                    .background(ringColor.copy(alpha = 0.92f)),
+                            ) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(horizontal = 6.dp)) {
+                                    Text(
+                                        when {
+                                            state.transmitting && state.tailHolding -> "尾音延录"
+                                            state.transmitting -> "我正在说"
+                                            else -> state.activeSpeaker!!
+                                        },
+                                        color = Color.White,
+                                        fontSize = 16.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Spacer(Modifier.height(2.dp))
+                                    Text(
+                                        when {
+                                            state.transmitting -> "松手延录尾音"
+                                            state.activeSpeakerHops > 0 -> "经 ${state.activeSpeakerHops} 跳中继"
+                                            else -> "直连"
+                                        },
+                                        color = Color.White.copy(alpha = 0.9f),
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                    )
+                                }
                             }
                         }
-                    }
-
-                    Spacer(Modifier.height(10.dp))
-                    // 实时音频电平条
-                    if (state.transmitting || state.activeSpeaker != null) {
+                        Spacer(Modifier.height(8.dp))
                         LinearProgressIndicator(
                             progress = { activeLevel.coerceIn(0.05f, 1f) },
                             color = ringColor,
@@ -408,11 +404,13 @@ fun WalkieTalkieScreen(
                                 .height(6.dp)
                                 .clip(RoundedCornerShape(3.dp)),
                         )
-                    } else {
+                    } else if (state.muted || state.voxEnabled || !state.running) {
                         Text(
-                            if (state.muted) "当前已静音（仍在线帮忙中继）"
-                            else if (state.voxEnabled) "声控免按已开 · 开口自动发射"
-                            else "按住下方大按钮即可对讲 · 息屏也可收听",
+                            when {
+                                !state.running -> "对讲已暂停，点右下角开启"
+                                state.muted -> "当前已静音（仍在线帮忙中继）"
+                                else -> "声控免按已开 · 开口自动发射"
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -465,7 +463,11 @@ fun WalkieTalkieScreen(
                                     val distAndBearing = if (state.myLat != null && state.myLon != null && peer.lat != null && peer.lon != null) {
                                         val d = FatigueEngine.haversine(state.myLat!!, state.myLon!!, peer.lat, peer.lon)
                                         val b = FatigueEngine.bearingDeg(state.myLat!!, state.myLon!!, peer.lat, peer.lon)
-                                        "${WalkieTalkieProtocol.bearingLabel(b)} ${fmtDistance(d)}"
+                                        val accText = if (peer.accuracyM > 0f) " ±${peer.accuracyM.toInt()}m" else ""
+                                        val srcText = if (peer.locSource.isNotBlank()) "(${peer.locSource})" else ""
+                                        "${WalkieTalkieProtocol.bearingLabel(b)} ${fmtDistance(d)}$accText$srcText"
+                                    } else if (state.wifiRssiHint.isNotBlank()) {
+                                        "无GPS · ${state.wifiRssiHint}"
                                     } else {
                                         "未共享定位"
                                     }
@@ -626,9 +628,39 @@ fun WalkieTalkieScreen(
 
             // ================= 视图 1.5：局域网文字 / 多图 / 视频 / 文件消息 =================
             WalkiePage.CHAT -> {
+                val activeTargetLabel = if (selectedTargetIds.isEmpty()) {
+                    "群发"
+                } else {
+                    state.peers.filter { it.nodeId in selectedTargetIds }
+                        .joinToString("、") { it.displayName }
+                        .ifBlank { "指定队友" }
+                }
                 Column(
                     modifier = Modifier.weight(1f).fillMaxWidth(),
                 ) {
+                    // 发送对象选择栏：群发 / 单选 / 多选队友
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                    ) {
+                        FilterChip(
+                            selected = selectedTargetIds.isEmpty(),
+                            onClick = { selectedTargetIds = emptySet() },
+                            label = { Text("群发全员") },
+                        )
+                        state.peers.forEach { peer ->
+                            val sel = peer.nodeId in selectedTargetIds
+                            FilterChip(
+                                selected = sel,
+                                onClick = {
+                                    selectedTargetIds = if (sel) selectedTargetIds - peer.nodeId else selectedTargetIds + peer.nodeId
+                                },
+                                label = { Text(peer.displayName) },
+                            )
+                        }
+                    }
+
                     Column(
                         modifier = Modifier
                             .weight(1f)
@@ -640,7 +672,7 @@ fun WalkieTalkieScreen(
                         if (chatMessages.isEmpty()) {
                             ElevatedCard(Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)) {
                                 Text(
-                                    "可向同组在线安卓/鸿蒙队友发送文字、多张图片、视频与任意文件（纯局域网传输，支持自动多跳中继）。",
+                                    "可向群组或指定队友发送文字、多张图片、视频与任意文件（纯局域网多跳中继，未送达自动重发）。",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.padding(14.dp),
@@ -663,7 +695,7 @@ fun WalkieTalkieScreen(
                                     ) {
                                         Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
                                             Text(
-                                                (if (msg.fromMe) "我" else msg.senderName) +
+                                                (if (msg.fromMe) "我 → ${msg.targetLabel}" else msg.senderName) +
                                                     (if (msg.hops > 0) " · ${msg.hops}跳" else ""),
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -680,7 +712,17 @@ fun WalkieTalkieScreen(
                                                 Row(
                                                     modifier = Modifier.align(Alignment.End),
                                                     verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                                                 ) {
+                                                    if (msg.deliveryState < 2) {
+                                                        Text(
+                                                            "重发",
+                                                            fontSize = 11.sp,
+                                                            color = MaterialTheme.colorScheme.primary,
+                                                            fontWeight = FontWeight.Bold,
+                                                            modifier = Modifier.clickable { engine.messageHub.resend(msg.id) },
+                                                        )
+                                                    }
                                                     val tickText = when (msg.deliveryState) {
                                                         2 -> "✓✓" + if (msg.deliveredTo.size > 1) " ${msg.deliveredTo.size}" else ""
                                                         1 -> "✓✓"
@@ -731,13 +773,13 @@ fun WalkieTalkieScreen(
                             value = chatInput,
                             onValueChange = { chatInput = it },
                             modifier = Modifier.weight(1f),
-                            placeholder = { Text("输入文字消息…") },
+                            placeholder = { Text("发送给「$activeTargetLabel」…") },
                             singleLine = true,
                             shape = RoundedCornerShape(14.dp),
                         )
                         Button(
                             onClick = {
-                                engine.messageHub.sendText(chatInput)
+                                engine.messageHub.sendText(chatInput, selectedTargetIds, activeTargetLabel)
                                 chatInput = ""
                             },
                             enabled = chatInput.isNotBlank(),

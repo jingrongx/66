@@ -136,4 +136,22 @@ class WalkieTalkieProtocolTest {
         assertFalse(clean.contains("?"))
         assertTrue(clean.endsWith(".jpg"))
     }
+
+    @Test
+    fun `定向目标过滤与定位载荷精度及RSSI粗估距正确`() {
+        val t1 = com.lvyoubao.app.data.walkie.WalkieMessageHub.parseTargetIds("n1, n2 ,")
+        assertEquals(setOf("n1", "n2"), t1)
+        assertTrue(com.lvyoubao.app.data.walkie.WalkieMessageHub.isTargetForMe(t1, "n1"))
+        assertFalse(com.lvyoubao.app.data.walkie.WalkieMessageHub.isTargetForMe(t1, "n3"))
+        assertTrue(com.lvyoubao.app.data.walkie.WalkieMessageHub.isTargetForMe(emptySet(), "anyone"))
+
+        val ext = WalkieTalkieProtocol.encodeLocationPayload(31.2304, 121.4737, 12.5f)
+        val parsed = WalkieTalkieProtocol.decodeLocationPayloadExt(ext)
+        assertNotNull(parsed)
+        assertEquals(12.5f, parsed!!.third, 0.01f)
+
+        assertTrue(WalkieTalkieProtocol.rssiRangeLabel(-45).contains("极近"))
+        assertTrue(WalkieTalkieProtocol.rssiRangeLabel(-60).contains("较近"))
+        assertTrue(WalkieTalkieProtocol.rssiRangeLabel(-75).contains("较远"))
+    }
 }

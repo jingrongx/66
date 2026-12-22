@@ -68,24 +68,39 @@ object WalkieTalkieProtocol {
         val speaking: Boolean = false,
         val lat: Double? = null,
         val lon: Double? = null,
+        val accuracyM: Float = -1f,
+        val locSource: String = "", // "卫星" / "Wi-Fi辅助" / ""
         val locationAt: Long = 0L,
     )
 
-    /** 心跳 HELLO 携带的真实 GPS 坐标编码（16 字节，向后兼容空 payload） */
-    fun encodeLocationPayload(lat: Double?, lon: Double?): ByteArray {
+    /** 定位载荷：20 字节（lat:8 + lon:8 + accuracyM:4），向后兼容旧版 16 字节与空 payload */
+    fun encodeLocationPayload(lat: Double?, lon: Double?, accuracyM: Float = -1f): ByteArray {
         if (lat == null || lon == null || (lat == 0.0 && lon == 0.0)) return ByteArray(0)
-        return ByteBuffer.allocate(16).putDouble(lat).putDouble(lon).array()
+        return ByteBuffer.allocate(20).putDouble(lat).putDouble(lon).putFloat(accuracyM).array()
     }
 
-    /** 解析心跳 payload 中的真实 GPS 坐标 */
-    fun decodeLocationPayload(payload: ByteArray): Pair<Double, Double>? {
+    /** 解析定位载荷，返回 Triple(lat, lon, accuracyM) */
+    fun decodeLocationPayloadExt(payload: ByteArray): Triple<Double, Double, Float>? {
         if (payload.size < 16) return null
         val buf = ByteBuffer.wrap(payload)
         val lat = buf.double
         val lon = buf.double
+        val acc = if (payload.size >= 20) buf.float else -1f
         if (lat !in -90.0..90.0 || lon !in -180.0..180.0) return null
         if (lat == 0.0 && lon == 0.0) return null
-        return lat to lon
+        return Triple(lat, lon, acc)
+    }
+
+    /** 解析心跳 payload 中的真实 GPS 坐标（兼容旧调用） */
+    fun decodeLocationPayload(payload: ByteArray): Pair<Double, Double>? =
+        decodeLocationPayloadExt(payload)?.let { it.first to it.second }
+
+    /** 根据真实 Wi-Fi RSSI（dBm）估算同热点粗略距离等级（不编造精确米数） */
+    fun rssiRangeLabel(rssiDbm: Int): String = when {
+        rssiDbm >= -50 -> "Wi-Fi极近(<3m)"
+        rssiDbm >= -65 -> "Wi-Fi较近(约3~10m)"
+        rssiDbm >= -80 -> "Wi-Fi较远(>10m)"
+        else -> "Wi-Fi信号弱"
     }
 
     /** 方位角转 8 方位中文（0°=正北，90°=正东） */
