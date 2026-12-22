@@ -208,15 +208,26 @@ fun WalkieTalkieScreen(
         val needInitGroup = settings.walkieGroupId.isBlank() || settings.walkieGroupToken.isBlank()
         val effective = if (needInitId || needInitGroup) {
             val (defName, defNum) = WalkieTalkieProtocol.generateDeviceLabel()
-            val updated = settings.copy(
-                walkieNodeId = settings.walkieNodeId.ifBlank { WalkieTalkieProtocol.newNodeId() },
-                walkieName = settings.walkieName.ifBlank { defName },
-                walkieNumber = if (settings.walkieName.isBlank()) defNum else settings.walkieNumber,
-                walkieGroupId = settings.walkieGroupId.ifBlank { WalkieTalkieProtocol.newGroupId() },
-                walkieGroupToken = settings.walkieGroupToken.ifBlank { WalkieTalkieProtocol.newToken() },
+            val newNodeId = settings.walkieNodeId.ifBlank { WalkieTalkieProtocol.newNodeId() }
+            val newName = settings.walkieName.ifBlank { defName }
+            val newNum = if (settings.walkieName.isBlank()) defNum else settings.walkieNumber
+            val newGroupId = settings.walkieGroupId.ifBlank { WalkieTalkieProtocol.newGroupId() }
+            val newToken = settings.walkieGroupToken.ifBlank { WalkieTalkieProtocol.newToken() }
+            // 只局部写入 walkie_* 独立字段，绝不触碰任何主配置（API Key / 模式开关等）
+            app.settingsRepository.updateWalkie(
+                nodeId = newNodeId,
+                name = newName,
+                number = newNum,
+                groupId = newGroupId,
+                groupToken = newToken,
             )
-            app.settingsRepository.save(updated)
-            updated
+            settings.copy(
+                walkieNodeId = newNodeId,
+                walkieName = newName,
+                walkieNumber = newNum,
+                walkieGroupId = newGroupId,
+                walkieGroupToken = newToken,
+            )
         } else {
             settings
         }
@@ -243,12 +254,17 @@ fun WalkieTalkieScreen(
                     tipMessage = "不是有效的 Wi-Fi 对讲机配对码"
                 } else {
                     scope.launch {
+                        val newNodeId = settings.walkieNodeId.ifBlank { WalkieTalkieProtocol.newNodeId() }
+                        app.settingsRepository.updateWalkie(
+                            nodeId = newNodeId,
+                            groupId = invite.groupId,
+                            groupToken = invite.token,
+                        )
                         val updated = settings.copy(
-                            walkieNodeId = settings.walkieNodeId.ifBlank { WalkieTalkieProtocol.newNodeId() },
+                            walkieNodeId = newNodeId,
                             walkieGroupId = invite.groupId,
                             walkieGroupToken = invite.token,
                         )
-                        app.settingsRepository.save(updated)
                         if (state.running) engine.stop(settings.keepAliveEnabled)
                         engine.start(updated, extraPeerHost = invite.host.ifBlank { null })
                         tipMessage = "已加入对讲群组 ${invite.groupId}"
@@ -888,11 +904,11 @@ fun WalkieTalkieScreen(
                             Text("中继与位置", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                             WalkieSwitchRow("本机作为中继节点（多跳接力）", settings.walkieRelayEnabled) { checked ->
                                 engine.setRelayEnabled(checked)
-                                scope.launch { app.settingsRepository.save(settings.copy(walkieRelayEnabled = checked)) }
+                                scope.launch { app.settingsRepository.updateWalkie(relayEnabled = checked) }
                             }
                             WalkieSwitchRow("共享 GPS 位置给同组队友", settings.walkieShareLocation) { checked ->
                                 engine.setShareLocation(checked)
-                                scope.launch { app.settingsRepository.save(settings.copy(walkieShareLocation = checked)) }
+                                scope.launch { app.settingsRepository.updateWalkie(shareLocation = checked) }
                             }
                             WalkieSwitchRow("静音收听（仅在线中继不外放）", state.muted) { checked ->
                                 engine.setMuted(checked)
@@ -962,11 +978,13 @@ fun WalkieTalkieScreen(
             dismissButton = {
                 TextButton(onClick = {
                     scope.launch {
+                        val newGroupId = WalkieTalkieProtocol.newGroupId()
+                        val newToken = WalkieTalkieProtocol.newToken()
+                        app.settingsRepository.updateWalkie(groupId = newGroupId, groupToken = newToken)
                         val updated = settings.copy(
-                            walkieGroupId = WalkieTalkieProtocol.newGroupId(),
-                            walkieGroupToken = WalkieTalkieProtocol.newToken(),
+                            walkieGroupId = newGroupId,
+                            walkieGroupToken = newToken,
                         )
-                        app.settingsRepository.save(updated)
                         if (state.running) {
                             engine.stop(settings.keepAliveEnabled)
                             engine.start(updated)
@@ -1010,12 +1028,17 @@ fun WalkieTalkieScreen(
                     onClick = {
                         showManualJoin = false
                         scope.launch {
+                            val newNodeId = settings.walkieNodeId.ifBlank { WalkieTalkieProtocol.newNodeId() }
+                            app.settingsRepository.updateWalkie(
+                                nodeId = newNodeId,
+                                groupId = manualGroupId,
+                                groupToken = manualToken,
+                            )
                             val updated = settings.copy(
-                                walkieNodeId = settings.walkieNodeId.ifBlank { WalkieTalkieProtocol.newNodeId() },
+                                walkieNodeId = newNodeId,
                                 walkieGroupId = manualGroupId,
                                 walkieGroupToken = manualToken,
                             )
-                            app.settingsRepository.save(updated)
                             if (state.running) engine.stop(settings.keepAliveEnabled)
                             engine.start(updated, extraPeerHost = manualHost.ifBlank { null })
                             tipMessage = "已加入群组 $manualGroupId"
@@ -1054,11 +1077,12 @@ fun WalkieTalkieScreen(
                     showEditName = false
                     val num = editNumber.toIntOrNull()?.coerceIn(1, 999) ?: settings.walkieNumber
                     scope.launch {
+                        val newName = editName.trim().ifBlank { settings.walkieName }
+                        app.settingsRepository.updateWalkie(name = newName, number = num)
                         val updated = settings.copy(
-                            walkieName = editName.trim().ifBlank { settings.walkieName },
+                            walkieName = newName,
                             walkieNumber = num,
                         )
-                        app.settingsRepository.save(updated)
                         if (state.running) {
                             engine.stop(settings.keepAliveEnabled)
                             engine.start(updated)

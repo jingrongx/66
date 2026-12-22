@@ -113,4 +113,32 @@ class NewFeaturesTest {
         assertEquals(31.23, cLat, 0.0001)
         assertEquals(121.48, cLon, 0.0001)
     }
+
+    @Test
+    fun `本地自动备份判定严禁空默认配置覆盖并支持无损往返`() {
+        val empty = AiSettings()
+        assertFalse(com.lvyoubao.app.data.SettingsRepository.hasMeaningfulConfig(empty))
+        assertEquals(0, com.lvyoubao.app.data.SettingsRepository.countConfiguredKeys(empty))
+
+        val filled = AiSettings(
+            apiKey = "sk-test-key-123",
+            amapKey = "amap-key-456",
+            largeTextMode = true,
+            walkieName = "青松",
+            walkieNumber = 8,
+            companionMode = "family_kids",
+        )
+        assertTrue(com.lvyoubao.app.data.SettingsRepository.hasMeaningfulConfig(filled))
+        assertEquals(2, com.lvyoubao.app.data.SettingsRepository.countConfiguredKeys(filled))
+
+        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+        val encoded = json.encodeToString(AiSettings.serializer(), filled)
+        val decoded = json.decodeFromString(AiSettings.serializer(), encoded)
+        assertEquals("sk-test-key-123", decoded.apiKey)
+        assertEquals("amap-key-456", decoded.amapKey)
+        assertTrue(decoded.largeTextMode)
+        assertEquals("青松", decoded.walkieName)
+        assertEquals(8, decoded.walkieNumber)
+        assertEquals("family_kids", decoded.companionMode)
+    }
 }

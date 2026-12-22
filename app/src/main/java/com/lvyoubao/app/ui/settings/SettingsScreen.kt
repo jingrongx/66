@@ -957,6 +957,24 @@ fun SettingsScreen(
                     SettingsSectionTitle("数据管理与飞轮", SectionAccent.Rose)
                     SettingsCard {
                         NavRow(
+                            title = "从本地自动备份恢复配置",
+                            subtitle = remember(state.draft.apiKey, state.draft.amapKey) {
+                                app.settingsRepository.backupSummary() ?: "保存有效配置后将自动滚动保留双份本地备份"
+                            },
+                            value = "恢复",
+                            valueColor = p.accent,
+                            onClick = {
+                                scope.launch {
+                                    val res = app.settingsRepository.restoreFromBackup()
+                                    dataManageMsg = res.fold(
+                                        onSuccess = { "已从本地自动备份恢复配置（含 ${com.lvyoubao.app.data.SettingsRepository.countConfiguredKeys(it)} 项密钥/地址）" },
+                                        onFailure = { it.message ?: "恢复失败" },
+                                    )
+                                }
+                            },
+                        )
+                        CardDivider()
+                        NavRow(
                             title = "纠正记录",
                             subtitle = "用户手动修改的语音识别稿飞轮",
                             value = "查看记录",

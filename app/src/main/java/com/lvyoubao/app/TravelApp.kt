@@ -46,6 +46,7 @@ class TravelApp : Application() {
         runCatching {
             kotlinx.coroutines.runBlocking {
                 val initSettings = settingsRepository.settings.first()
+                settingsRepository.ensureBackupExists(initSettings)
                 com.lvyoubao.app.data.TimeSync.applySettings(initSettings)
                 com.lvyoubao.app.data.duplex.AecManager.init(this@TravelApp, initSettings.aecMode)
                 if (initSettings.speakerIdEnabled) {

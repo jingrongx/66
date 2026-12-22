@@ -266,9 +266,123 @@ class SettingsRepository(private val context: Context) {
             p[Keys.walkieRelayEnabled] = settings.walkieRelayEnabled
             p[Keys.walkieShareLocation] = settings.walkieShareLocation
         }
+        // 仅在配置含真实有效内容时滚动备份（严禁用空默认配置覆盖本地备份）
+        if (hasMeaningfulConfig(settings)) {
+            writeBackupAtomic(settings)
+        }
         // 时间与回声策略即时生效：不要让校时/音频等下一轮读取设置
         TimeSync.applySettings(settings)
         com.lvyoubao.app.data.duplex.AecManager.setMode(settings.aecMode)
+    }
+
+    /**
+     * 原子局部更新 Wi-Fi 对讲机独立字段：
+     * 直接在 DataStore.edit 中只写入 walkie_* 键，绝不触碰任何 API Key、地址或模式开关。
+     */
+    suspend fun updateWalkie(
+        nodeId: String? = null,
+        name: String? = null,
+        number: Int? = null,
+        groupId: String? = null,
+        groupToken: String? = null,
+        relayEnabled: Boolean? = null,
+        shareLocation: Boolean? = null,
+    ) {
+        context.dataStore.edit { p ->
+            nodeId?.let { p[Keys.walkieNodeId] = it }
+            name?.let { p[Keys.walkieName] = it }
+            number?.let { p[Keys.walkieNumber] = it.coerceIn(1, 999) }
+            groupId?.let { p[Keys.walkieGroupId] = it }
+            groupToken?.let { p[Keys.walkieGroupToken] = it }
+            relayEnabled?.let { p[Keys.walkieRelayEnabled] = it }
+            shareLocation?.let { p[Keys.walkieShareLocation] = it }
+        }
+    }
+
+    // ==================== 本地自动备份与一键恢复（双份滚动备份） ====================
+
+    private val backupDir: java.io.File
+        get() = java.io.File(context.filesDir, "backups").apply { mkdirs() }
+    private val backupFile: java.io.File
+        get() = java.io.File(backupDir, "settings_backup.json")
+    private val backupPrevFile: java.io.File
+        get() = java.io.File(backupDir, "settings_backup_prev.json")
+
+    private fun writeBackupAtomic(settings: AiSettings) {
+        runCatching {
+            val encoded = providerJson.encodeToString(settings)
+            val tmp = java.io.File(backupDir, "settings_backup.json.tmp")
+            tmp.writeText(encoded, Charsets.UTF_8)
+            if (backupFile.exists()) {
+                runCatching {
+                    backupFile.copyTo(backupPrevFile, overwrite = true)
+                }
+            }
+            if (!tmp.renameTo(backupFile)) {
+                backupFile.writeText(encoded, Charsets.UTF_8)
+                tmp.delete()
+            }
+        }
+    }
+
+    /** 若已有有效配置但尚无备份，启动时静默补建一份本地自动备份 */
+    suspend fun ensureBackupExists(current: AiSettings) {
+        if (!backupFile.exists() && hasMeaningfulConfig(current)) {
+            writeBackupAtomic(current)
+        }
+    }
+
+    /** 读取最近一份可用的本地自动备份摘要（无备份返回 null） */
+    fun backupSummary(): String? {
+        val target = listOf(backupFile, backupPrevFile).firstOrNull { it.exists() && it.length() > 2 }
+            ?: return null
+        val decoded = runCatching {
+            providerJson.decodeFromString<AiSettings>(target.readText(Charsets.UTF_8))
+        }.getOrNull() ?: return null
+        val timeStr = java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.CHINA)
+            .format(java.util.Date(target.lastModified()))
+        val keyCount = countConfiguredKeys(decoded)
+        return "最近备份：$timeStr（含 $keyCount 项密钥/地址）"
+    }
+
+    /** 从本地自动备份恢复配置（主备份损坏则自动回退上一份备份） */
+    suspend fun restoreFromBackup(): Result<AiSettings> {
+        val candidates = listOf(backupFile, backupPrevFile).filter { it.exists() && it.length() > 2 }
+        if (candidates.isEmpty()) {
+            return Result.failure(IllegalStateException("本机暂无可用的配置自动备份"))
+        }
+        for (file in candidates) {
+            val parsed = runCatching {
+                providerJson.decodeFromString<AiSettings>(file.readText(Charsets.UTF_8))
+            }.getOrNull()
+            if (parsed != null && hasMeaningfulConfig(parsed)) {
+                save(parsed)
+                return Result.success(parsed)
+            }
+        }
+        return Result.failure(IllegalStateException("本地自动备份已损坏或为空，无法恢复"))
+    }
+
+    companion object {
+        /** 判断配置是否含用户真实的密钥、服务商存档、常用地址或非默认模式（避免空默认覆盖备份） */
+        fun hasMeaningfulConfig(s: AiSettings): Boolean =
+            s.apiKey.isNotBlank() ||
+                s.amapKey.isNotBlank() ||
+                s.asrKey.isNotBlank() ||
+                s.duplexApiKey.isNotBlank() ||
+                s.savedProviders.any { it.value.apiKey.isNotBlank() } ||
+                s.savedAddresses.isNotEmpty() ||
+                s.homeAddress.isNotBlank()
+
+        fun countConfiguredKeys(s: AiSettings): Int {
+            var n = 0
+            if (s.apiKey.isNotBlank()) n++
+            if (s.amapKey.isNotBlank()) n++
+            if (s.asrKey.isNotBlank()) n++
+            if (s.duplexApiKey.isNotBlank()) n++
+            if (s.savedAddresses.isNotEmpty() || s.homeAddress.isNotBlank()) n++
+            return n
+        }
     }
 
     // 会话相关偏好挂在同一个仓库门面下，避免多个 DataStore 实例

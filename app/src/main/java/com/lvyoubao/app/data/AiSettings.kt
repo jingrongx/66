@@ -2,6 +2,7 @@ package com.lvyoubao.app.data
 
 import kotlinx.serialization.Serializable
 
+@Serializable
 data class AiSettings(
     val presetId: String = ProviderPresets.first().id,
     val baseUrl: String = ProviderPresets.first().baseUrl,
