@@ -138,12 +138,14 @@ fun RouteMapCard(
     val scope = rememberCoroutineScope()
     val settings by app.settingsRepository.settings.collectAsState(initial = AiSettings())
 
-    // 底图选图（带缺口报告）：key 进 mapVersion——就地补下载完一个省后 version+1，
-    // 选图重算、地图视图整体重建，刚下载的省份立刻出现在底图里。
-    // 探瓦片数据要读文件，挂到 IO 线程异步做，结果回来前底图区先显示「检查中」
+    // 仅在用户主动展开离线预览后才触发选图检查；不再进入对话就静默自动下载离线底图，
+    // 避免对话流里卡片频繁空白或打扰流量
     var mapVersion by remember(card) { mutableStateOf(0) }
     var selection by remember(card) { mutableStateOf<MapSelection?>(null) }
-    LaunchedEffect(card, mapVersion) {
+    var showOfflinePreview by rememberSaveable { mutableStateOf(false) }
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(card, mapVersion, showOfflinePreview, expanded) {
+        if (!showOfflinePreview && !expanded) return@LaunchedEffect
         selection = withContext(Dispatchers.IO) {
             pickMapSelection(
                 context,
@@ -182,17 +184,8 @@ fun RouteMapCard(
         }
     }
 
-    // 缺口自动补下载（零决策）：检测到关键点没有底图就直接开下，不再等用户发现空白再找按钮；
-    // 失败后停手，提示条保留「下载」按钮人工重试；同一省自动强重只做一次——
-    // 万一下载源本身就是坏数据，重下完仍探不到会导致「下→查→缺→再下」死循环，第二趟起只提示不自动
+    // 缺底图时不自动后台下载，由用户在展开离线预览后主动点「下载」补图
     var autoRedownloaded by remember(card) { mutableStateOf<Set<String>>(emptySet()) }
-    LaunchedEffect(selection) {
-        val miss = selection?.missingProvinces?.firstOrNull()
-        if (miss != null && miss !in autoRedownloaded && quickDlProvince == null && quickDlError == null) {
-            autoRedownloaded = autoRedownloaded + miss
-            startQuickDownload(miss)
-        }
-    }
 
     // ---- 目的地（地点卡可换选）与路线方案 ----
     var dest by remember(card) { mutableStateOf(card.toLon to card.toLat) }   // (经度, 纬度)
@@ -205,7 +198,6 @@ fun RouteMapCard(
     var loading by remember(card) { mutableStateOf(false) }
     var error by remember(card) { mutableStateOf<String?>(null) }
 
-    var expanded by rememberSaveable { mutableStateOf(false) }
     var navigating by rememberSaveable { mutableStateOf(false) }
     var voiceOn by rememberSaveable { mutableStateOf(true) }
     var poisExpanded by remember { mutableStateOf(false) }       // 地点卡候选列表展开（默认只露 3 条）
@@ -811,8 +803,12 @@ fun RouteMapCard(
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary,
                         )
-                        TextButton(onClick = { selectPoi(poi) }) {
-                            Text("去这里", fontSize = if (big) 18.sp else 14.sp)
+                        TextButton(onClick = {
+                            selectedPoi = poi
+                            dest = poi.lon to poi.lat
+                            openInAmapApp(context, card, mode, poi.lon to poi.lat, poi.name)
+                        }) {
+                            Text("高德导航", fontSize = if (big) 17.sp else 13.sp, fontWeight = FontWeight.Bold)
                         }
                     }
                 }
@@ -935,22 +931,52 @@ fun RouteMapCard(
                 Text(it, color = MaterialTheme.colorScheme.secondary, style = MaterialTheme.typography.bodySmall)
             }
 
-            // 操作区：开始导航占满剩余宽度（像高德的大蓝按钮），跳高德作为次选
-            Spacer(Modifier.height(8.dp))
+            // 操作区：默认将「高德地图导航」作为最醒目的主按钮，一键直达专业导航；
+            // 自研离线预览与简图导航退居次选，按需展开
+            Spacer(Modifier.height(10.dp))
             if (!navigating) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
-                        onClick = { startNavigation() },
-                        enabled = currentPlan != null || card.kind == "place",
-                        // 同排按钮统一 48dp（大字模式 56dp）、同一字号，主按钮加粗
+                        onClick = {
+                            if (card.kind == "place" && selectedPoi == null) {
+                                openAroundInAmap(context, card.title, card.fromLon to card.fromLat)
+                            } else {
+                                openInAmapApp(context, card, mode, dest, selectedPoi?.name)
+                            }
+                        },
+                        // 主按钮统一 48dp（大字模式 56dp），方便行进中单手按到
                         modifier = Modifier.weight(1f).height(if (big) 56.dp else 48.dp),
                         shape = RoundedCornerShape(14.dp),
-                    ) { Text("开始导航", fontSize = if (big) 20.sp else 15.sp, fontWeight = FontWeight.Bold) }
-                    OutlinedButton(
-                        onClick = { openInAmapApp(context, card, mode, dest, selectedPoi?.name) },
-                        modifier = Modifier.height(if (big) 56.dp else 48.dp),
-                        shape = RoundedCornerShape(14.dp),
-                    ) { Text("高德地图", fontSize = if (big) 20.sp else 15.sp) }
+                    ) {
+                        Text(
+                            if (card.kind == "place" && selectedPoi == null) "打开高德看周边" else "高德地图导航",
+                            fontSize = if (big) 20.sp else 16.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                        )
+                    }
+                    if (!expanded) {
+                        OutlinedButton(
+                            onClick = { showOfflinePreview = !showOfflinePreview },
+                            modifier = Modifier.height(if (big) 56.dp else 48.dp),
+                            shape = RoundedCornerShape(14.dp),
+                        ) {
+                            Text(
+                                if (showOfflinePreview) "收起地图" else "离线预览",
+                                fontSize = if (big) 18.sp else 14.sp,
+                                maxLines = 1,
+                            )
+                        }
+                    } else {
+                        OutlinedButton(
+                            onClick = { startNavigation() },
+                            enabled = currentPlan != null || card.kind == "place",
+                            modifier = Modifier.height(if (big) 56.dp else 48.dp),
+                            shape = RoundedCornerShape(14.dp),
+                        ) {
+                            Text("本机简图", fontSize = if (big) 18.sp else 14.sp, maxLines = 1)
+                        }
+                    }
                 }
             } else {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -986,69 +1012,72 @@ fun RouteMapCard(
         }
     }
 
-    // ---- 内嵌卡片（全屏时隐藏，避免同时创建两个地图实例） ----
+    // ---- 内嵌卡片（默认展示专业简洁的高德导航卡；仅用户点「离线预览」才渲染 mapsforge 地图） ----
     if (!expanded) Surface(
         shape = RoundedCornerShape(18.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-        modifier = Modifier.padding(top = 12.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
+        modifier = Modifier.padding(top = 10.dp),
     ) {
-        Column(Modifier.padding(10.dp)) {
-            Box {
-                CardMap(
-                    Modifier
-                        .fillMaxWidth()
-                        .height(if (big) 250.dp else 210.dp),
-                )
-                if (mapFiles.isNotEmpty()) {
-                    // 右下角：全屏 + 我的位置，纵向排开互不遮挡
-                    Column(
-                        horizontalAlignment = Alignment.End,
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(8.dp),
-                    ) {
-                        Surface(
-                            shape = RoundedCornerShape(20.dp),
-                            color = MaterialTheme.colorScheme.primary,
-                            shadowElevation = 2.dp,
+        Column(Modifier.padding(12.dp)) {
+            if (showOfflinePreview) {
+                Box {
+                    CardMap(
+                        Modifier
+                            .fillMaxWidth()
+                            .height(if (big) 240.dp else 200.dp),
+                    )
+                    if (mapFiles.isNotEmpty()) {
+                        // 右下角：全屏 + 我的位置，纵向排开互不遮挡
+                        Column(
+                            horizontalAlignment = Alignment.End,
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(8.dp),
                         ) {
-                            Text(
-                                "⛶ 全屏",
-                                color = MaterialTheme.colorScheme.onPrimary,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier
-                                    .clickable { expanded = true }
-                                    .padding(horizontal = 14.dp, vertical = 9.dp),
-                            )
-                        }
-                        Surface(
-                            shape = RoundedCornerShape(20.dp),
-                            color = MaterialTheme.colorScheme.surface,
-                            shadowElevation = 2.dp,
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier
-                                    .clickable { locateMe() }
-                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                            Surface(
+                                shape = RoundedCornerShape(20.dp),
+                                color = MaterialTheme.colorScheme.primary,
+                                shadowElevation = 2.dp,
                             ) {
-                                Icon(
-                                    Icons.Default.LocationOn,
-                                    contentDescription = "回到我的位置",
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(16.dp),
+                                Text(
+                                    "⛶ 全屏",
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier
+                                        .clickable { expanded = true }
+                                        .padding(horizontal = 14.dp, vertical = 9.dp),
                                 )
-                                Spacer(Modifier.width(2.dp))
-                                Text("我的位置", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurface)
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(20.dp),
+                                color = MaterialTheme.colorScheme.surface,
+                                shadowElevation = 2.dp,
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier
+                                        .clickable { locateMe() }
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                ) {
+                                    Icon(
+                                        Icons.Default.LocationOn,
+                                        contentDescription = "回到我的位置",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Spacer(Modifier.width(2.dp))
+                                    Text("我的位置", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurface)
+                                }
                             }
                         }
                     }
                 }
+                Spacer(Modifier.height(10.dp))
             }
-            Spacer(Modifier.height(8.dp))
-            // 「看+去」：点信息区直达高德——route 卡路线规划 / place 卡周边搜索（行动全交高德）
+            // 默认主操作就是高德地图导航，方便单手直接按到
             InfoPanel(
                 Modifier.fillMaxWidth(),
                 onOpenInAmap = {

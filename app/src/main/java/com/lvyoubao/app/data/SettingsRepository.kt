@@ -86,6 +86,10 @@ class SettingsRepository(private val context: Context) {
         val speakerIdEnabled = booleanPreferencesKey("speaker_id_enabled")
         val aecMode = stringPreferencesKey("aec_mode")
         val webConfigPassword = stringPreferencesKey("web_config_password")
+        val companionMode = stringPreferencesKey("companion_mode")
+        val fitnessLevel = stringPreferencesKey("fitness_level")
+        val explorationLevel = stringPreferencesKey("exploration_level")
+        val flywheelEnabled = booleanPreferencesKey("flywheel_enabled")
     }
 
     val settings: Flow<AiSettings> = context.dataStore.data.map { p ->
@@ -161,6 +165,10 @@ class SettingsRepository(private val context: Context) {
             speakerIdEnabled = p[Keys.speakerIdEnabled] ?: defaults.speakerIdEnabled,
             aecMode = p[Keys.aecMode] ?: defaults.aecMode,
             webConfigPassword = p[Keys.webConfigPassword] ?: "",
+            companionMode = p[Keys.companionMode] ?: defaults.companionMode,
+            fitnessLevel = p[Keys.fitnessLevel] ?: defaults.fitnessLevel,
+            explorationLevel = p[Keys.explorationLevel] ?: defaults.explorationLevel,
+            flywheelEnabled = p[Keys.flywheelEnabled] ?: defaults.flywheelEnabled,
         )
     }
 
@@ -232,6 +240,10 @@ class SettingsRepository(private val context: Context) {
             p[Keys.speakerIdEnabled] = settings.speakerIdEnabled
             p[Keys.aecMode] = settings.aecMode
             p[Keys.webConfigPassword] = settings.webConfigPassword
+            p[Keys.companionMode] = settings.companionMode
+            p[Keys.fitnessLevel] = settings.fitnessLevel
+            p[Keys.explorationLevel] = settings.explorationLevel
+            p[Keys.flywheelEnabled] = settings.flywheelEnabled
         }
         // 时间与回声策略即时生效：不要让校时/音频等下一轮读取设置
         TimeSync.applySettings(settings)

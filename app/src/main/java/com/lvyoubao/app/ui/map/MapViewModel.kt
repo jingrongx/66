@@ -53,7 +53,11 @@ class MapViewModel(
         val syncLog: String? = null,
         val routing: Boolean = false,
         val routePoints: List<Pair<Double, Double>> = emptyList(),
-        val trackPoints: List<Pair<Double, Double>> = emptyList(),  // 感知轨迹（足迹叠加）
+        val trackPoints: List<Pair<Double, Double>> = emptyList(),  // 当前筛选后的感知轨迹（足迹叠加）
+        val trackDays: List<TrackStore.TrackDaySummary> = emptyList(), // 多日轨迹汇总
+        val selectedTrackDay: String? = null,                        // null=全部日期，否则 yyyy-MM-dd
+        val trackDisplayMode: String = "line",                       // line=轨迹线 / heatmap=热力图 / hidden=隐藏
+        val heatCells: List<TrackStore.HeatCell> = emptyList(),      // 当前筛选轨迹的热力网格
         val importedTrack: com.lvyoubao.app.data.GpxUtils.GpxTrack? = null, // 导入的 GPX 路书轨迹
     )
 
@@ -336,12 +340,43 @@ class MapViewModel(
         }
     }
 
-    /** 感知轨迹（足迹）加载，叠加到离线地图 */
-    fun refreshTrack() {
+    /** 感知轨迹（足迹）加载与按日汇总，叠加到离线地图 */
+    fun refreshTrack(dayKey: String? = _ui.value.selectedTrackDay) {
         viewModelScope.launch(Dispatchers.IO) {
-            val points = trackStore.points.value
-                .map { Pair(it.lon, it.lat) }
-            _ui.update { it.copy(trackPoints = points) }
+            val all = trackStore.points.value
+            val days = TrackStore.summarizeByDay(all)
+            val validDay = if (dayKey != null && days.any { it.dayKey == dayKey }) dayKey else null
+            val filtered = if (validDay == null) all else all.filter { TrackStore.dayKeyOf(it.ts) == validDay }
+            val pairs = filtered.map { Pair(it.lon, it.lat) }
+            val cells = TrackStore.computeHeatCells(filtered)
+            _ui.update {
+                it.copy(
+                    trackDays = days,
+                    selectedTrackDay = validDay,
+                    trackPoints = pairs,
+                    heatCells = cells,
+                )
+            }
+        }
+    }
+
+    /** 切换要查看的轨迹日期（null 表示全部） */
+    fun selectTrackDay(dayKey: String?) {
+        refreshTrack(dayKey)
+    }
+
+    /** 切换足迹展示模式：line=轨迹线 / heatmap=热力图 / hidden=隐藏 */
+    fun setTrackDisplayMode(mode: String) {
+        _ui.update { it.copy(trackDisplayMode = mode) }
+    }
+
+    /** 删除某一天的轨迹记录 */
+    fun deleteTrackDay(dayKey: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val removed = trackStore.deleteDay(dayKey)
+            val nextDay = if (_ui.value.selectedTrackDay == dayKey) null else _ui.value.selectedTrackDay
+            refreshTrack(nextDay)
+            _ui.update { it.copy(message = if (removed > 0) "已删除 $dayKey 的轨迹（$removed 个点）" else "未找到该日轨迹") }
         }
     }
 
@@ -585,18 +620,19 @@ class MapViewModel(
         }
     }
 
-    /** 导出当前足迹为标准 GPX 1.1 文件 */
-    fun exportTrackGpx(context: Context): File? {
-        val tracks = trackStore.points.value
+    /** 导出指定日期（或全部）足迹为标准 GPX 1.1 文件 */
+    fun exportTrackGpx(context: Context, dayKey: String? = _ui.value.selectedTrackDay): File? {
+        val tracks = trackStore.pointsForDay(dayKey)
         if (tracks.isEmpty()) {
             _ui.update { it.copy(message = "暂无足迹记录可导出") }
             return null
         }
         return runCatching {
             val dir = File(context.filesDir, "exports").apply { mkdirs() }
+            val tag = dayKey ?: "all"
             val nowStr = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.CHINA).format(java.util.Date())
-            val file = File(dir, "track_$nowStr.gpx")
-            val gpxContent = com.lvyoubao.app.data.GpxUtils.buildGpx("旅游宝足迹_$nowStr", emptyList(), tracks)
+            val file = File(dir, "track_${tag}_$nowStr.gpx")
+            val gpxContent = com.lvyoubao.app.data.GpxUtils.buildGpx("旅游宝足迹_${tag}_$nowStr", emptyList(), tracks)
             file.writeText(gpxContent)
             _ui.update { it.copy(message = "足迹已导出：${file.name}") }
             file

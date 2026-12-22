@@ -1,6 +1,7 @@
 package com.lvyoubao.app.ui.map
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.geometry.Offset
@@ -87,6 +88,50 @@ private fun fmtSize(bytes: Long): String = when {
     else -> "$bytes B"
 }
 
+/** 里程可读化 */
+private fun fmtDist(meters: Float): String = when {
+    meters >= 1000f -> String.format(java.util.Locale.CHINA, "%.2f 公里", meters / 1000f)
+    else -> "${meters.toInt()} 米"
+}
+
+/** 快捷打开高德地图搜索/导航 */
+private fun openAmapSearchOrNav(context: android.content.Context, keyword: String) {
+    val enc = { s: String -> runCatching { java.net.URLEncoder.encode(s, "UTF-8") }.getOrDefault(s) }
+    val kw = enc(keyword.trim().ifBlank { "景点" })
+    val links = listOf(
+        "amapuri://route/plan?sourceApplication=lvyoubao&dname=$kw&dev=0&m=0&t=1",
+        "androidamap://poi?sourceApplication=lvyoubao&keywords=$kw&dev=0",
+        "https://uri.amap.com/search?keyword=$kw&src=lvyoubao&callnative=1",
+    )
+    for (link in links) {
+        if (runCatching {
+                context.startActivity(
+                    android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(link))
+                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
+                )
+            }.isSuccess
+        ) {
+            return
+        }
+    }
+    android.widget.Toast.makeText(context, "未找到高德地图且无法打开网页版", android.widget.Toast.LENGTH_SHORT).show()
+}
+
+/** 分享 GPX 文件 */
+private fun shareGpxFile(context: android.content.Context, file: File) {
+    runCatching {
+        val uri = androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        val intent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+            type = "application/gpx+xml"
+            putExtra(android.content.Intent.EXTRA_STREAM, uri)
+            addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(android.content.Intent.createChooser(intent, "分享 GPX 轨迹"))
+    }.onFailure {
+        android.widget.Toast.makeText(context, "分享失败：${it.message}", android.widget.Toast.LENGTH_SHORT).show()
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun MapScreen(onClose: () -> Unit, app: TravelApp) {
@@ -164,58 +209,38 @@ fun MapScreen(onClose: () -> Unit, app: TravelApp) {
         }
         Spacer(Modifier.height(8.dp))
 
-        // 页内切换：查看已下载 / 下载更多省份 / 设备同步
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            FilterChip(selected = tab == "view", onClick = { tab = "view" }, label = { Text("查看地图") })
-            FilterChip(selected = tab == "download", onClick = { tab = "download" }, label = { Text("下载更多省份") })
+        // 页内切换：地图 / 足迹 / 下载 / 同步（单行清爽排布，不再挤占地图高度）
+        Row(
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            FilterChip(selected = tab == "view", onClick = { tab = "view" }, label = { Text("地图") })
+            FilterChip(
+                selected = tab == "tracks",
+                onClick = { tab = "tracks"; vm.refreshTrack() },
+                label = { Text(if (state.trackDays.isEmpty()) "足迹" else "足迹 (${state.trackDays.size}天)") },
+            )
+            FilterChip(selected = tab == "download", onClick = { tab = "download" }, label = { Text("下载底图") })
             FilterChip(selected = tab == "sync", onClick = { tab = "sync" }, label = { Text("设备同步") })
         }
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(6.dp))
 
-        // 已下载地图（两个页签都显示，便于对照）
-        if (state.maps.isNotEmpty()) {
-            FlowRow(
+        // 已下载省份：只在「地图」页签用单行横向滚动展示，避免多省时把地图压没
+        if (tab == "view" && state.maps.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
                 state.maps.forEach { map ->
                     val hasUpdate = state.updatesAvailable.contains(map.name.removeSuffix(".map"))
                     FilterChip(
                         selected = selectedMap?.path == map.path,
-                        onClick = { selectedMap = map; tab = "view" },
-                        label = { Text(MapRegions.displayName(map.name) + if (hasUpdate) " ·有新版" else "") },
+                        onClick = { selectedMap = map },
+                        label = { Text(MapRegions.displayName(map.name) + if (hasUpdate) " ·新版" else "") },
                     )
-                }
-            }
-            Spacer(Modifier.height(4.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    if (state.trackPoints.size >= 2) "橙色细线是感知足迹（${state.trackPoints.size} 个记录点）" else "开启感知记录后，足迹会以橙色细线叠加在这里",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.weight(1f),
-                )
-                TextButton(onClick = { gpxLauncher.launch(arrayOf("*/*")) }) {
-                    Text("📥 导入路书", style = MaterialTheme.typography.labelSmall)
-                }
-                if (state.trackPoints.isNotEmpty()) {
-                    TextButton(onClick = {
-                        val file = vm.exportTrackGpx(context)
-                        if (file != null) {
-                            val uri = androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-                            val intent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
-                                type = "application/gpx+xml"
-                                putExtra(android.content.Intent.EXTRA_STREAM, uri)
-                                addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                            }
-                            context.startActivity(android.content.Intent.createChooser(intent, "分享 GPX 轨迹"))
-                        }
-                    }) {
-                        Text("📤 导出足迹", style = MaterialTheme.typography.labelSmall)
-                    }
-                }
-                if (tab == "view") {
-                    TextButton(onClick = { selectedMap?.let { vm.deleteMap(it) } }) { Text("删除底图", style = MaterialTheme.typography.labelSmall) }
                 }
             }
             Spacer(Modifier.height(4.dp))
@@ -256,7 +281,120 @@ fun MapScreen(onClose: () -> Unit, app: TravelApp) {
             Spacer(Modifier.height(8.dp))
         }
 
-        if (tab == "sync") {
+        if (tab == "tracks") {
+            // ---------- 多日轨迹与足迹热力图管理 ----------
+            val timeFmt = remember { java.text.SimpleDateFormat("HH:mm", java.util.Locale.CHINA) }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Button(onClick = { gpxLauncher.launch(arrayOf("*/*")) }) { Text("导入 GPX 路书") }
+                TextButton(
+                    onClick = { vm.exportTrackGpx(context, null)?.let { shareGpxFile(context, it) } },
+                    enabled = state.trackDays.isNotEmpty(),
+                ) { Text("导出全部") }
+                Spacer(Modifier.weight(1f))
+                if (state.selectedTrackDay != null) {
+                    TextButton(onClick = { vm.selectTrackDay(null); tab = "view" }) { Text("显示全部") }
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("地图叠加：", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                FilterChip(
+                    selected = state.trackDisplayMode == "line",
+                    onClick = { vm.setTrackDisplayMode("line") },
+                    label = { Text("轨迹线") },
+                )
+                FilterChip(
+                    selected = state.trackDisplayMode == "heatmap",
+                    onClick = { vm.setTrackDisplayMode("heatmap") },
+                    label = { Text("热力图") },
+                )
+                FilterChip(
+                    selected = state.trackDisplayMode == "hidden",
+                    onClick = { vm.setTrackDisplayMode("hidden") },
+                    label = { Text("隐藏") },
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            if (state.trackDays.isEmpty()) {
+                ElevatedCard(Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
+                    Column(Modifier.padding(16.dp)) {
+                        Text("暂无轨迹记录", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "开启被动感知定位记录后，每天真实的移动轨迹会自动按日期归档在这里，支持切换轨迹线 / 热力图、单日导出 GPX 与删除。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                Spacer(Modifier.weight(1f))
+            } else {
+                LazyColumn(
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    items(state.trackDays, key = { it.dayKey }) { day ->
+                        val isSelected = state.selectedTrackDay == day.dayKey
+                        ElevatedCard(
+                            Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(14.dp),
+                        ) {
+                            Column(Modifier.padding(12.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        day.label,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Text(
+                                        fmtDist(day.distanceMeters),
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                }
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    "${day.pointCount} 个记录点 · ${timeFmt.format(java.util.Date(day.startTs))} ~ ${timeFmt.format(java.util.Date(day.endTs))}" +
+                                        if (isSelected) " · 当前查看中" else "",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    TextButton(onClick = {
+                                        vm.selectTrackDay(day.dayKey)
+                                        vm.setTrackDisplayMode("line")
+                                        tab = "view"
+                                    }) { Text("看轨迹") }
+                                    TextButton(onClick = {
+                                        vm.selectTrackDay(day.dayKey)
+                                        vm.setTrackDisplayMode("heatmap")
+                                        tab = "view"
+                                    }) { Text("热力图") }
+                                    TextButton(onClick = {
+                                        vm.exportTrackGpx(context, day.dayKey)?.let { shareGpxFile(context, it) }
+                                    }) { Text("导出") }
+                                    Spacer(Modifier.weight(1f))
+                                    TextButton(onClick = { vm.deleteTrackDay(day.dayKey) }) {
+                                        Text("删除", color = MaterialTheme.colorScheme.error)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (tab == "sync") {
             // ---------- 设备间同步：局域网/热点直连，扫码或手动配对，互相同步离线地图 ----------
             var showSyncScanner by remember { mutableStateOf(false) }
             var manualDialog by remember { mutableStateOf(false) }
@@ -596,6 +734,8 @@ fun MapScreen(onClose: () -> Unit, app: TravelApp) {
                     var drawnPoints by remember(mapsHash) { mutableStateOf<List<Pair<Double, Double>>>(emptyList()) }
                     var trackOverlay by remember(mapsHash) { mutableStateOf<org.mapsforge.map.layer.overlay.Polyline?>(null) }
                     var drawnTrack by remember(mapsHash) { mutableStateOf<List<Pair<Double, Double>>>(emptyList()) }
+                    var heatLayers by remember(mapsHash) { mutableStateOf<List<org.mapsforge.map.layer.Layer>>(emptyList()) }
+                    var drawnTrackModeKey by remember(mapsHash) { mutableStateOf("") }
                     var importedTrackOverlay by remember(mapsHash) { mutableStateOf<org.mapsforge.map.layer.overlay.Polyline?>(null) }
                     var drawnImportedTrack by remember(mapsHash) { mutableStateOf<com.lvyoubao.app.data.GpxUtils.GpxTrack?>(null) }
                     var mapViewRef by remember(mapsHash) { mutableStateOf<org.mapsforge.map.android.view.MapView?>(null) }
@@ -670,15 +810,29 @@ fun MapScreen(onClose: () -> Unit, app: TravelApp) {
                                         meMarker = dotMarker(context, f.lat, f.lon, ME_ARGB, 15)
                                             ?.also { layers.add(it) }
                                     }
-                                    if (state.trackPoints != drawnTrack) {
+                                    val modeKey = "${state.trackDisplayMode}|${state.selectedTrackDay.orEmpty()}|${state.trackPoints.size}|${state.heatCells.size}"
+                                    if (modeKey != drawnTrackModeKey || state.trackPoints != drawnTrack) {
                                         trackOverlay?.let { overlay ->
                                             runCatching { mapView.layerManager.layers.remove(overlay) }
                                         }
-                                        trackOverlay = addPolyline(
-                                            mapView.layerManager.layers, state.trackPoints,
-                                            android.graphics.Color.argb(200, 255, 138, 101), 8f,
-                                        )
+                                        trackOverlay = null
+                                        heatLayers.forEach { layer ->
+                                            runCatching { mapView.layerManager.layers.remove(layer) }
+                                        }
+                                        heatLayers = emptyList()
+                                        when (state.trackDisplayMode) {
+                                            "line" -> {
+                                                trackOverlay = addPolyline(
+                                                    mapView.layerManager.layers, state.trackPoints,
+                                                    android.graphics.Color.argb(215, 255, 112, 67), 9f,
+                                                )
+                                            }
+                                            "heatmap" -> {
+                                                heatLayers = addHeatmapLayers(mapView.layerManager.layers, state.heatCells)
+                                            }
+                                        }
                                         drawnTrack = state.trackPoints
+                                        drawnTrackModeKey = modeKey
                                     }
                                     if (state.routePoints != drawnPoints) {
                                         routeOverlay?.let { overlay ->
@@ -742,6 +896,52 @@ fun MapScreen(onClose: () -> Unit, app: TravelApp) {
                                     }
                                 },
                             )
+                            // 右上角：足迹/热力图切换胶囊（仅在有轨迹时显示，干净不挡图）
+                            if (state.trackDays.isNotEmpty()) {
+                                Surface(
+                                    shape = RoundedCornerShape(20.dp),
+                                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
+                                    shadowElevation = 2.dp,
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(10.dp),
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                    ) {
+                                        val cycleMode = {
+                                            when (state.trackDisplayMode) {
+                                                "line" -> vm.setTrackDisplayMode("heatmap")
+                                                "heatmap" -> vm.setTrackDisplayMode("hidden")
+                                                else -> vm.setTrackDisplayMode("line")
+                                            }
+                                        }
+                                        val label = when (state.trackDisplayMode) {
+                                            "heatmap" -> "热力图"
+                                            "hidden" -> "足迹已隐"
+                                            else -> "轨迹线"
+                                        }
+                                        Text(
+                                            label + (state.selectedTrackDay?.let { " · ${it.substring(5)}" } ?: ""),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (state.trackDisplayMode == "heatmap") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier
+                                                .clickable { cycleMode() }
+                                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                                        )
+                                        Text(
+                                            "管理",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier
+                                                .clickable { tab = "tracks" }
+                                                .padding(horizontal = 6.dp, vertical = 6.dp),
+                                        )
+                                    }
+                                }
+                            }
                             // 导入路书提示标签
                             state.importedTrack?.let { trk ->
                                 Surface(
@@ -847,23 +1047,28 @@ fun MapScreen(onClose: () -> Unit, app: TravelApp) {
                 }
             }
             Spacer(Modifier.height(8.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
                     value = destination,
                     onValueChange = { destination = it },
                     modifier = Modifier.weight(1f),
                     singleLine = true,
-                    placeholder = { Text("步行去哪儿？（名称/地址）") },
+                    placeholder = { Text("输入目的地（优先高德导航）") },
                     shape = RoundedCornerShape(16.dp),
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 )
-                Spacer(Modifier.width(8.dp))
                 Button(
-                    onClick = { vm.routeTo(context, destination.trim()) },
-                    enabled = !state.routing && destination.isNotBlank(),
+                    onClick = { openAmapSearchOrNav(context, destination) },
+                    enabled = destination.isNotBlank(),
                     shape = RoundedCornerShape(14.dp),
                 ) {
-                    if (state.routing) CircularProgressIndicator(Modifier.size(18.dp)) else Text("路线")
+                    Text("去高德")
+                }
+                TextButton(
+                    onClick = { vm.routeTo(context, destination.trim()) },
+                    enabled = !state.routing && destination.isNotBlank(),
+                ) {
+                    if (state.routing) CircularProgressIndicator(Modifier.size(16.dp)) else Text("离线")
                 }
             }
             state.routeSummary?.let {

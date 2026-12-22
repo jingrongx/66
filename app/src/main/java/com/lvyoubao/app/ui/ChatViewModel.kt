@@ -83,6 +83,7 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
     private val noteStore = app.noteStore
     private val speakerRecognizer = app.speakerRecognizer
     private val voiceprintStore = app.voiceprintStore
+    private val observationStore = app.observationStore
     /** 端侧声纹识别出的当前活跃说话人（用于顶部与气泡实时显示） */
     val liveSpeaker = voiceprintStore.liveSpeaker
     /** 当前对话对象（机主 / 某位声纹成员）：历史、记忆、提示词归属都以它为准 */
@@ -1460,10 +1461,19 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                 OutMessage("latest_reminder", "$dateStr,$weekStr,$locSafe,App,中文")
             } else null
 
+            val latestFatigue = observationStore.samples.value.lastOrNull()
+            val travelCtxPrompt = com.lvyoubao.app.data.TravelContextProfile.buildContextPrompt(
+                settings = settingsValue,
+                fatigueScore = latestFatigue?.score ?: -1,
+                fatigueBandLabel = latestFatigue?.band,
+            )
+
             val payload = listOfNotNull(
                 OutMessage("system", AiClient.SYSTEM_PROMPT),
                 // 回答详略档（设置页：简洁/中等/详尽），优先级高于基础提示词里的长度要求
                 OutMessage("system", AiClient.answerStyleRule(settingsValue.answerStyle)),
+                // 群体情境层 + 推荐多样性（结合真实疲劳积分加权建议）
+                OutMessage("system", travelCtxPrompt),
                 // 经典串行通话期间注入简短口语规范，对齐豆包实时对话手感
                 if (isCallTurn) OutMessage("system", AiClient.voiceCallRule()) else null,
                 // 联网能力声明（DeepSeek 官方+联网开）：不声明的话模型不知道自己有服务端检索工具，会自称"无法联网"

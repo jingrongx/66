@@ -61,6 +61,43 @@ internal fun removeLayer(layers: Layers, layer: Layer?) {
 }
 
 /**
+ * 足迹热力图图层：基于真实轨迹点聚合网格绘制半透明热度圆（绿→黄→橙→红），
+ * 低密度先画、高密度压在上层。返回已添加的图层列表，便于切换时一键清除。
+ */
+internal fun addHeatmapLayers(
+    layers: Layers,
+    cells: List<com.lvyoubao.app.data.TrackStore.HeatCell>,
+): List<Layer> {
+    if (cells.isEmpty()) return emptyList()
+    val created = ArrayList<Layer>(cells.size)
+    cells.forEach { cell ->
+        val t = cell.intensity.coerceIn(0f, 1f)
+        val color = when {
+            t >= 0.75f -> android.graphics.Color.argb(145, 229, 57, 53)   // 高热：红
+            t >= 0.45f -> android.graphics.Color.argb(120, 251, 140, 0)   // 中高：橙
+            t >= 0.20f -> android.graphics.Color.argb(95, 253, 216, 53)   // 中低：黄
+            else -> android.graphics.Color.argb(72, 67, 160, 71)          // 低热：绿
+        }
+        val radiusM = 28f + t * 44f
+        runCatching {
+            val fill = AndroidGraphicFactory.INSTANCE.createPaint().apply {
+                setColor(color)
+                setStyle(Style.FILL)
+            }
+            val circle = org.mapsforge.map.layer.overlay.Circle(
+                LatLong(cell.lat, cell.lon),
+                radiusM,
+                fill,
+                null,
+            )
+            layers.add(circle)
+            created.add(circle)
+        }
+    }
+    return created
+}
+
+/**
  * 圆点标记：当前位置/起终点统一用它，居中锚点。
  * 之前的实现拿 App 启动图标当位置标记，图大又看不出确切点位。
  */

@@ -53,7 +53,7 @@ data class AiSettings(
     val voiceLlmModel: String = "",
     val voiceTtsModel: String = "",
     val asrAutoSendEnabled: Boolean = false, // 松手自动发送独立开关（关时 asrAutoSendSeconds 无效）
-    // 实时通话（全屏）：引擎 doubao 全双工 / classic 经典串行（预留 realtime 音视频暂不开放）
+    // 实时通话（全屏）：引擎 doubao 全双工 / classic 经典串行
     val callEngine: String = "doubao",
     // 实时通话默认声音输出：true 免提外放（默认） / false 听筒（通话界面中也可随时切换）
     val callSpeakerphone: Boolean = true,
@@ -91,6 +91,18 @@ data class AiSettings(
     // ===== HTTP 网页配置访问口令 =====
     // 空字符串=每次开启网页服务随机生成 8 位口令；4~32 位非空=固定口令（网页上可直接修改，重启仍有效）
     val webConfigPassword: String = "",
+
+    // ===== 群体情境层 + 推荐多样性 =====
+    // 同行结构：solo 独自 / couple 两人伴侣 / family_kids 亲子带娃 / family_elder 陪长辈 / friends 朋友结伴
+    val companionMode: String = "solo",
+    // 体力档位：relaxed 轻松慢逛 / normal 常规步行 / active 暴走拉练
+    val fitnessLevel: String = "normal",
+    // 探索意愿（推荐多样性）：classic 稳妥经典 / balanced 均衡 / discover 小众探新
+    val explorationLevel: String = "balanced",
+
+    // ===== 公共信息飞轮（默认关闭，需用户明示授权） =====
+    // 开启后仅在用户主动提交时做本地脱敏入池，不会自动外传
+    val flywheelEnabled: Boolean = false,
 ) {
     /** 经典串行通话是否走免按模式（需硅基流动 ASR Key，且通话 ASR 模型未选纯系统离线识别） */
     fun isCallHandsFreeSupported(): Boolean =

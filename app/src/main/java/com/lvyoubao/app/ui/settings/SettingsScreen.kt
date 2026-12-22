@@ -578,6 +578,9 @@ fun SettingsScreen(
                         }
                     }
 
+                    // ==================== 4.2 同行情境与公共信息飞轮 ====================
+                    ContextAndFlywheelCard(state, vm, app)
+
                     // ==================== 4.5 边聊边学（全年龄段）====================
                     SettingsSectionTitle("边聊边学", SectionAccent.Orange)
                     SettingsCard {

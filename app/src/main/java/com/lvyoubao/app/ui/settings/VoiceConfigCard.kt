@@ -58,11 +58,6 @@ internal fun VoiceConfigCard(state: SettingsViewModel.UiState, vm: SettingsViewM
     val engines = listOf(
         EngineOption("doubao", "豆包全双工 ｜端到端直出语音·免按键插话·可打断（推荐）"),
         EngineOption("classic", "经典串行 ｜ASR → LLM → TTS 三段各自独立选模型"),
-        EngineOption(
-            "realtime",
-            "音视频通话 ｜Doubao-Seed-Realtime-1.0（暂未开放 · 视频token成本高）",
-            enabled = false,
-        ),
     )
     val voices = listOf(
         VoiceOption("zh_female_vv_jupiter_bigtts", "Vivi 2.0 (女声 · 方言/歌唱)"),

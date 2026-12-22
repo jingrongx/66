@@ -5,6 +5,7 @@ import android.app.Application
 import android.os.Bundle
 import com.lvyoubao.app.data.AutoUpdater
 import com.lvyoubao.app.data.CallTimer
+import com.lvyoubao.app.data.FlywheelStore
 import com.lvyoubao.app.data.LogStore
 import com.lvyoubao.app.data.MemoryStore
 import com.lvyoubao.app.data.NoteStore
@@ -25,6 +26,7 @@ class TravelApp : Application() {
     val memoryStore: MemoryStore by lazy { MemoryStore(this) }
     val observationStore: ObservationStore by lazy { ObservationStore(this) }
     val trackStore: TrackStore by lazy { TrackStore(this) }
+    val flywheelStore: FlywheelStore by lazy { FlywheelStore(this) }
     val noteStore: NoteStore by lazy { NoteStore(this) }
     val voiceprintStore: VoiceprintStore by lazy { VoiceprintStore(this) }
     val speakerRecognizer: SpeakerRecognizer by lazy { SpeakerRecognizer(this, voiceprintStore) }
