@@ -15,6 +15,7 @@ import com.lvyoubao.app.data.TrackStore
 import com.lvyoubao.app.data.observation.ObservationStore
 import com.lvyoubao.app.data.speaker.SpeakerRecognizer
 import com.lvyoubao.app.data.speaker.VoiceprintStore
+import com.lvyoubao.app.data.walkie.WalkieTalkieEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
@@ -27,6 +28,7 @@ class TravelApp : Application() {
     val observationStore: ObservationStore by lazy { ObservationStore(this) }
     val trackStore: TrackStore by lazy { TrackStore(this) }
     val flywheelStore: FlywheelStore by lazy { FlywheelStore(this) }
+    val walkieEngine: WalkieTalkieEngine by lazy { WalkieTalkieEngine(this) }
     val noteStore: NoteStore by lazy { NoteStore(this) }
     val voiceprintStore: VoiceprintStore by lazy { VoiceprintStore(this) }
     val speakerRecognizer: SpeakerRecognizer by lazy { SpeakerRecognizer(this, voiceprintStore) }

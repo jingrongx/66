@@ -146,6 +146,7 @@ fun AskScreen(
     onOpenObservation: () -> Unit = {},
     onOpenMap: () -> Unit = {},
     onOpenNotes: () -> Unit = {},
+    onOpenWalkie: () -> Unit = {},
 ) {
     val vm: ChatViewModel = viewModel(
         factory = remember { viewModelFactory { initializer { ChatViewModel(app) } } },
@@ -428,6 +429,7 @@ fun AskScreen(
                     Spacer(Modifier.height(16.dp))
                     HorizontalDivider()
                     DrawerEntry("离线地图与路线") { onOpenMap() }
+                    DrawerEntry("Wi-Fi 对讲机（无网组网）") { onOpenWalkie() }
                     DrawerEntry("随手记与游记") { onOpenNotes() }
                     DrawerEntry("我的记忆（收藏的证据）") { onOpenMemory() }
                     DrawerEntry("感知日志（疲劳观测）") { onOpenObservation() }

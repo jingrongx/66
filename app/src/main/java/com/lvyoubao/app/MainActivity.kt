@@ -40,6 +40,7 @@ import com.lvyoubao.app.ui.ask.AskScreen
 import com.lvyoubao.app.ui.common.WakeHub
 import com.lvyoubao.app.ui.largetext.LargeTextScreen
 import com.lvyoubao.app.ui.map.MapScreen
+import com.lvyoubao.app.ui.walkie.WalkieTalkieScreen
 import com.lvyoubao.app.ui.memory.MemoryScreen
 import com.lvyoubao.app.ui.notes.NotesScreen
 import com.lvyoubao.app.ui.observation.ObservationScreen
@@ -328,6 +329,7 @@ private fun AppRoot(app: TravelApp) {
     var showMemory by remember { mutableStateOf(false) }
     var showMap by remember { mutableStateOf(false) }
     var showNotes by remember { mutableStateOf(false) }
+    var showWalkie by remember { mutableStateOf(false) }
 
     val updateVm: UpdateViewModel = viewModel(
         factory = remember { viewModelFactory { initializer { UpdateViewModel(app) } } },
@@ -338,20 +340,22 @@ private fun AppRoot(app: TravelApp) {
     LaunchedEffect(Unit) { updateVm.autoCheck() }
 
     AnimatedContent(
-        targetState = showSettings to (showUpdate to (showObservation to (showMemory to (showMap to showNotes)))),
+        targetState = showSettings to (showUpdate to (showObservation to (showMemory to (showMap to (showNotes to showWalkie))))),
         transitionSpec = { fadeIn().togetherWith(fadeOut()) },
         label = "root",
     ) { (settings, updateStack) ->
         val (update, obsStack) = updateStack
         val (observation, memStack) = obsStack
         val (memory, mapStack) = memStack
-        val (map, notes) = mapStack
+        val (map, notesWalkie) = mapStack
+        val (notes, walkie) = notesWalkie
         when {
             update -> UpdateScreen(onClose = { showUpdate = false }, vm = updateVm)
             observation -> ObservationScreen(onClose = { showObservation = false }, app = app)
             memory -> MemoryScreen(onClose = { showMemory = false }, app = app)
             map -> MapScreen(onClose = { showMap = false }, app = app)
             notes -> NotesScreen(onClose = { showNotes = false }, app = app)
+            walkie -> WalkieTalkieScreen(onClose = { showWalkie = false }, app = app)
             settings -> SettingsScreen(
                 onClose = { showSettings = false },
                 onOpenUpdate = { showUpdate = true },
@@ -366,6 +370,7 @@ private fun AppRoot(app: TravelApp) {
                 onOpenObservation = { showObservation = true },
                 onOpenMap = { showMap = true },
                 onOpenNotes = { showNotes = true },
+                onOpenWalkie = { showWalkie = true },
             )
         }
     }

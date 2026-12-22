@@ -90,6 +90,12 @@ class SettingsRepository(private val context: Context) {
         val fitnessLevel = stringPreferencesKey("fitness_level")
         val explorationLevel = stringPreferencesKey("exploration_level")
         val flywheelEnabled = booleanPreferencesKey("flywheel_enabled")
+        val walkieNodeId = stringPreferencesKey("walkie_node_id")
+        val walkieName = stringPreferencesKey("walkie_name")
+        val walkieNumber = intPreferencesKey("walkie_number")
+        val walkieGroupId = stringPreferencesKey("walkie_group_id")
+        val walkieGroupToken = stringPreferencesKey("walkie_group_token")
+        val walkieRelayEnabled = booleanPreferencesKey("walkie_relay_enabled")
     }
 
     val settings: Flow<AiSettings> = context.dataStore.data.map { p ->
@@ -169,6 +175,12 @@ class SettingsRepository(private val context: Context) {
             fitnessLevel = p[Keys.fitnessLevel] ?: defaults.fitnessLevel,
             explorationLevel = p[Keys.explorationLevel] ?: defaults.explorationLevel,
             flywheelEnabled = p[Keys.flywheelEnabled] ?: defaults.flywheelEnabled,
+            walkieNodeId = p[Keys.walkieNodeId] ?: "",
+            walkieName = p[Keys.walkieName] ?: "",
+            walkieNumber = p[Keys.walkieNumber] ?: defaults.walkieNumber,
+            walkieGroupId = p[Keys.walkieGroupId] ?: "",
+            walkieGroupToken = p[Keys.walkieGroupToken] ?: "",
+            walkieRelayEnabled = p[Keys.walkieRelayEnabled] ?: defaults.walkieRelayEnabled,
         )
     }
 
@@ -244,6 +256,12 @@ class SettingsRepository(private val context: Context) {
             p[Keys.fitnessLevel] = settings.fitnessLevel
             p[Keys.explorationLevel] = settings.explorationLevel
             p[Keys.flywheelEnabled] = settings.flywheelEnabled
+            p[Keys.walkieNodeId] = settings.walkieNodeId
+            p[Keys.walkieName] = settings.walkieName
+            p[Keys.walkieNumber] = settings.walkieNumber
+            p[Keys.walkieGroupId] = settings.walkieGroupId
+            p[Keys.walkieGroupToken] = settings.walkieGroupToken
+            p[Keys.walkieRelayEnabled] = settings.walkieRelayEnabled
         }
         // 时间与回声策略即时生效：不要让校时/音频等下一轮读取设置
         TimeSync.applySettings(settings)

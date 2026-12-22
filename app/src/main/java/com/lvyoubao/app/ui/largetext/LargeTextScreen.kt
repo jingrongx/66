@@ -338,6 +338,7 @@ fun LargeTextScreen(
     var showClassicCall by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
     var showUpdate by remember { mutableStateOf(false) }
+    var showWalkie by remember { mutableStateOf(false) }
 
     val updateVm: UpdateViewModel = viewModel(
         factory = remember { viewModelFactory { initializer { UpdateViewModel(app) } } },
@@ -346,6 +347,7 @@ fun LargeTextScreen(
     BackHandler {
         when {
             showUpdate -> showUpdate = false
+            showWalkie -> showWalkie = false
             showSettings -> showSettings = false
             showHistory -> showHistory = false
             showClassicCall -> {
@@ -554,7 +556,7 @@ fun LargeTextScreen(
                 onStopAlarm = { CallTimer.stopAlarm() },
                 onCancelTimer = { CallTimer.cancel() },
             )
-            // 当前对话对象：大字可见、可点选切换；历史与记忆随角色走
+            // 当前对话对象：大字可见、可点选切换；历史与记忆随角色走；右侧提供醒目「对讲」入口
             Row(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -564,6 +566,22 @@ fun LargeTextScreen(
                     profiles = voiceProfiles,
                     onSelect = { vm.selectRole(it) },
                 )
+                Spacer(Modifier.weight(1f))
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable { keyboard?.hide(); showWalkie = true },
+                ) {
+                    Text(
+                        "📻 对讲",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    )
+                }
             }
 
             // ---------- 中间核心阅读区：欢迎引导首页 或 完整对话卡片流 ----------
@@ -785,6 +803,13 @@ fun LargeTextScreen(
     if (showUpdate) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
             UpdateScreen(onClose = { showUpdate = false }, vm = updateVm)
+        }
+    } else if (showWalkie) {
+        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
+            com.lvyoubao.app.ui.walkie.WalkieTalkieScreen(
+                onClose = { showWalkie = false },
+                app = app,
+            )
         }
     } else if (showSettings) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {

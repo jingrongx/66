@@ -1,0 +1,781 @@
+package com.lvyoubao.app.data.walkie
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.AudioTrack
+import android.media.MediaRecorder
+import com.lvyoubao.app.KeepAliveService
+import com.lvyoubao.app.data.AiSettings
+import com.lvyoubao.app.data.LogStore
+import com.lvyoubao.app.data.walkie.WalkieTalkieProtocol.FRAME_BYTES
+import com.lvyoubao.app.data.walkie.WalkieTalkieProtocol.Packet
+import com.lvyoubao.app.data.walkie.WalkieTalkieProtocol.PeerInfo
+import com.lvyoubao.app.data.walkie.WalkieTalkieProtocol.SAMPLE_RATE
+import com.lvyoubao.app.data.walkie.WalkieTalkieProtocol.SeenCache
+import com.lvyoubao.app.data.walkie.WalkieTalkieProtocol.TCP_PORT
+import com.lvyoubao.app.data.walkie.WalkieTalkieProtocol.TYPE_AUDIO
+import com.lvyoubao.app.data.walkie.WalkieTalkieProtocol.TYPE_AUDIO_END
+import com.lvyoubao.app.data.walkie.WalkieTalkieProtocol.TYPE_BYE
+import com.lvyoubao.app.data.walkie.WalkieTalkieProtocol.TYPE_HELLO
+import com.lvyoubao.app.data.walkie.WalkieTalkieProtocol.UDP_PORT
+import com.lvyoubao.app.ui.common.WakeHub
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.NetworkInterface
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.sqrt
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+
+/**
+ * Wi-Fi 对讲机引擎（无中心 Mesh 自中继）。
+ *
+ * - 纯标准 Java UDP/TCP Socket，兼容原生 Android（API 21+）与鸿蒙系统（卓易通/HarmonyOS APK）。
+ * - 每台设备既是发送端、接收端，也是多跳中继转发节点（TTL + msgId 去重防风暴）。
+ * - 开启监听时联动 [KeepAliveService] 后台保活，息屏也能持续收听队友喊话。
+ */
+class WalkieTalkieEngine(private val context: Context) {
+
+    data class UiState(
+        val running: Boolean = false,
+        val transmitting: Boolean = false,
+        val tailHolding: Boolean = false,      // 松手尾音延录保持中（防早松手吞尾字）
+        val muted: Boolean = false,
+        val relayEnabled: Boolean = true,
+        val voxEnabled: Boolean = false,       // 声控免按（带 320ms 环形预录防吞头字）
+        val postRollMs: Int = DEFAULT_POST_ROLL_MS, // 松手延录毫秒数（0/300/500/800）
+        val beepCueEnabled: Boolean = true,    // 麦克风就绪/结束短提示音
+        val nodeId: String = "",
+        val displayName: String = "",
+        val groupId: String = "",
+        val groupToken: String = "",
+        val localIp: String = "",
+        val peers: List<PeerInfo> = emptyList(),
+        val activeSpeaker: String? = null,
+        val activeSpeakerHops: Int = 0,
+        val relayedCount: Long = 0,
+        val txLevel: Float = 0f,
+        val statusText: String = "未开启",
+        val error: String? = null,
+    )
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val seen = SeenCache(512)
+    private val seqGen = AtomicInteger(1)
+    private val msgIdBase = AtomicLong(System.currentTimeMillis() shl 16)
+    private val peersMap = ConcurrentHashMap<String, PeerInfo>()
+    private val tcpNeighbors = ConcurrentHashMap<String, Socket>()
+
+    private val _state = MutableStateFlow(UiState())
+    val state: StateFlow<UiState> = _state.asStateFlow()
+
+    @Volatile private var udpSocket: DatagramSocket? = null
+    @Volatile private var tcpServer: ServerSocket? = null
+    @Volatile private var audioTrack: AudioTrack? = null
+    @Volatile private var audioRecord: AudioRecord? = null
+    @Volatile private var lastSpeakerAt = 0L
+    @Volatile private var startedKeepAliveByUs = false
+
+    private var udpRxJob: Job? = null
+    private var tcpAcceptJob: Job? = null
+    private var heartbeatJob: Job? = null
+    private var txJob: Job? = null
+    private var voxJob: Job? = null
+    @Volatile private var pttHeld = false
+    @Volatile private var tailUntilMs = 0L
+
+    private fun nextMsgId(): Long = msgIdBase.incrementAndGet()
+
+    /** 获取本机可用局域网/热点 IPv4 地址及子网广播地址 */
+    fun findLocalNetwork(): Pair<String, List<InetAddress>> {
+        var chosenIp = ""
+        val broadcasts = LinkedHashSet<InetAddress>()
+        runCatching { broadcasts.add(InetAddress.getByName("255.255.255.255")) }
+        runCatching {
+            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching
+            while (ifaces.hasMoreElements()) {
+                val nif = ifaces.nextElement()
+                if (!nif.isUp || nif.isLoopback) continue
+                for (ia in nif.interfaceAddresses) {
+                    val addr = ia.address
+                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                        val ip = addr.hostAddress.orEmpty()
+                        if (chosenIp.isBlank() || nif.name.contains("wlan", true) || nif.name.contains("ap", true)) {
+                            chosenIp = ip
+                        }
+                        ia.broadcast?.let { broadcasts.add(it) }
+                    }
+                }
+            }
+        }
+        return chosenIp to broadcasts.toList()
+    }
+
+    /** 启动对讲机监听与中继 */
+    fun start(settings: AiSettings, extraPeerHost: String? = null) {
+        if (_state.value.running) {
+            if (!extraPeerHost.isNullOrBlank()) connectTcpPeer(extraPeerHost, TCP_PORT)
+            return
+        }
+        if (settings.walkieGroupId.isBlank() || settings.walkieGroupToken.isBlank()) {
+            _state.update { it.copy(error = "请先创建群组或扫码加入配对群组") }
+            return
+        }
+        val (localIp, _) = findLocalNetwork()
+        val nodeId = settings.walkieNodeId.ifBlank { WalkieTalkieProtocol.newNodeId() }
+        val displayName = WalkieTalkieProtocol.formatLabel(settings.walkieName, settings.walkieNumber)
+        seen.clear()
+        peersMap.clear()
+
+        _state.update {
+            it.copy(
+                running = true,
+                nodeId = nodeId,
+                displayName = displayName,
+                groupId = settings.walkieGroupId,
+                groupToken = settings.walkieGroupToken,
+                relayEnabled = settings.walkieRelayEnabled,
+                localIp = localIp,
+                peers = emptyList(),
+                activeSpeaker = null,
+                relayedCount = 0,
+                statusText = if (settings.walkieRelayEnabled) "监听与中继中" else "仅监听中",
+                error = null,
+            )
+        }
+
+        // 启动前台保活服务，保障息屏/后台仍可接收队友喊话
+        if (!settings.keepAliveEnabled) {
+            startedKeepAliveByUs = true
+        }
+        runCatching { KeepAliveService.start(context) }
+
+        startSockets()
+        startHeartbeat()
+        if (!extraPeerHost.isNullOrBlank()) {
+            connectTcpPeer(extraPeerHost, TCP_PORT)
+        }
+        LogStore.log("walkie", "对讲机已启动：$displayName 群组=${settings.walkieGroupId} ip=$localIp")
+    }
+
+    /** 停止对讲机监听与中继 */
+    fun stop(keepAliveSetting: Boolean) {
+        if (!_state.value.running) return
+        stopTalk()
+        val st = _state.value
+        if (st.groupId.isNotBlank() && st.groupToken.isNotBlank()) {
+            val bye = Packet(
+                type = TYPE_BYE,
+                ttl = WalkieTalkieProtocol.DEFAULT_TTL,
+                hops = 0,
+                groupId = st.groupId,
+                msgId = nextMsgId(),
+                senderId = st.nodeId,
+                senderName = st.displayName,
+                senderTcpPort = TCP_PORT,
+                seq = seqGen.incrementAndGet(),
+                payload = ByteArray(0),
+            )
+            val bytes = WalkieTalkieProtocol.encode(bye, st.groupToken)
+            scope.launch { broadcastAndForward(bytes, excludeIp = null, excludeSocket = null) }
+        }
+        heartbeatJob?.cancel(); heartbeatJob = null
+        voxJob?.cancel(); voxJob = null
+        udpRxJob?.cancel(); udpRxJob = null
+        tcpAcceptJob?.cancel(); tcpAcceptJob = null
+        runCatching { udpSocket?.close() }; udpSocket = null
+        runCatching { tcpServer?.close() }; tcpServer = null
+        tcpNeighbors.values.forEach { runCatching { it.close() } }
+        tcpNeighbors.clear()
+        releaseAudioTrack()
+        peersMap.clear()
+        _state.update {
+            it.copy(
+                running = false,
+                transmitting = false,
+                peers = emptyList(),
+                activeSpeaker = null,
+                txLevel = 0f,
+                statusText = "未开启",
+            )
+        }
+        if (startedKeepAliveByUs && !keepAliveSetting) {
+            startedKeepAliveByUs = false
+            runCatching { KeepAliveService.stop(context) }
+        }
+        LogStore.log("walkie", "对讲机已停止")
+    }
+
+    fun setMuted(muted: Boolean) {
+        _state.update { it.copy(muted = muted) }
+    }
+
+    fun setRelayEnabled(enabled: Boolean) {
+        _state.update {
+            it.copy(
+                relayEnabled = enabled,
+                statusText = if (it.running) {
+                    if (enabled) "监听与中继中" else "仅监听中"
+                } else it.statusText,
+            )
+        }
+    }
+
+    fun setPostRollMs(ms: Int) {
+        _state.update { it.copy(postRollMs = ms.coerceIn(0, 1200)) }
+    }
+
+    fun setBeepCueEnabled(enabled: Boolean) {
+        _state.update { it.copy(beepCueEnabled = enabled) }
+    }
+
+    /** 开启/关闭声控免按（VOX）：带 320ms 环形预录缓冲，开口自动带上头音、停顿自动收尾 */
+    fun setVoxEnabled(enabled: Boolean) {
+        _state.update { it.copy(voxEnabled = enabled) }
+        if (enabled && _state.value.running) {
+            startVoxLoop()
+        } else {
+            voxJob?.cancel()
+            voxJob = null
+            if (!_state.value.transmitting) runCatching { WakeHub.setStandbyAllowed(true) }
+        }
+    }
+
+    /** 手动补充连接一个直连 TCP 邻居（用于路由器隔离 UDP 广播时的跨跳中继） */
+    fun connectTcpPeer(host: String, port: Int = TCP_PORT) {
+        val h = host.trim()
+        if (h.isBlank() || h == _state.value.localIp) return
+        if (tcpNeighbors.containsKey(h)) return
+        scope.launch {
+            runCatching {
+                val sock = Socket()
+                sock.connect(InetSocketAddress(h, port), 3000)
+                sock.tcpNoDelay = true
+                tcpNeighbors[h] = sock
+                sendHelloOnce(sock)
+                readTcpLoop(h, sock)
+            }.onFailure {
+                tcpNeighbors.remove(h)
+            }
+        }
+    }
+
+    private fun startSockets() {
+        udpRxJob = scope.launch {
+            runCatching {
+                val sock = DatagramSocket(null).apply {
+                    reuseAddress = true
+                    broadcast = true
+                    bind(InetSocketAddress(UDP_PORT))
+                }
+                udpSocket = sock
+                val buf = ByteArray(4096)
+                while (isActive && !sock.isClosed) {
+                    val dp = DatagramPacket(buf, buf.size)
+                    sock.receive(dp)
+                    val srcIp = dp.address?.hostAddress.orEmpty()
+                    handleIncomingBytes(dp.data, dp.length, srcIp, null)
+                }
+            }.onFailure { e ->
+                if (_state.value.running) {
+                    _state.update { it.copy(error = "UDP 监听异常：${e.message}") }
+                }
+            }
+        }
+
+        tcpAcceptJob = scope.launch {
+            runCatching {
+                val srv = ServerSocket().apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(TCP_PORT))
+                }
+                tcpServer = srv
+                while (isActive && !srv.isClosed) {
+                    val client = srv.accept()
+                    val ip = client.inetAddress?.hostAddress.orEmpty()
+                    client.tcpNoDelay = true
+                    tcpNeighbors[ip] = client
+                    scope.launch { readTcpLoop(ip, client) }
+                }
+            }
+        }
+    }
+
+    private fun readTcpLoop(ip: String, sock: Socket) {
+        runCatching {
+            val dis = DataInputStream(sock.getInputStream())
+            while (_state.value.running && !sock.isClosed) {
+                val len = dis.readInt()
+                if (len !in 40..4096) break
+                val data = ByteArray(len)
+                dis.readFully(data)
+                handleIncomingBytes(data, len, ip, sock)
+            }
+        }
+        tcpNeighbors.remove(ip, sock)
+        runCatching { sock.close() }
+    }
+
+    private fun startHeartbeat() {
+        heartbeatJob = scope.launch {
+            while (isActive && _state.value.running) {
+                val st = _state.value
+                val (ip, _) = findLocalNetwork()
+                if (ip != st.localIp && ip.isNotBlank()) {
+                    _state.update { it.copy(localIp = ip) }
+                }
+                val hello = Packet(
+                    type = TYPE_HELLO,
+                    ttl = WalkieTalkieProtocol.DEFAULT_TTL,
+                    hops = 0,
+                    groupId = st.groupId,
+                    msgId = nextMsgId(),
+                    senderId = st.nodeId,
+                    senderName = st.displayName,
+                    senderTcpPort = TCP_PORT,
+                    seq = seqGen.incrementAndGet(),
+                    payload = ByteArray(0),
+                )
+                seen.markIfNew(hello.msgId)
+                broadcastAndForward(WalkieTalkieProtocol.encode(hello, st.groupToken), null, null)
+
+                // 清理超过 15 秒未见心跳的离线队友
+                val now = System.currentTimeMillis()
+                peersMap.entries.removeIf { now - it.value.lastSeenAt > 15_000L }
+                val speakerExpired = st.activeSpeaker != null && now - lastSpeakerAt > 1500L
+                _state.update {
+                    it.copy(
+                        peers = peersMap.values.sortedBy { p -> p.displayName },
+                        activeSpeaker = if (speakerExpired) null else it.activeSpeaker,
+                        activeSpeakerHops = if (speakerExpired) 0 else it.activeSpeakerHops,
+                    )
+                }
+                delay(4000)
+            }
+        }
+    }
+
+    private fun sendHelloOnce(sock: Socket) {
+        val st = _state.value
+        if (!st.running) return
+        val hello = Packet(
+            type = TYPE_HELLO,
+            ttl = WalkieTalkieProtocol.DEFAULT_TTL,
+            hops = 0,
+            groupId = st.groupId,
+            msgId = nextMsgId(),
+            senderId = st.nodeId,
+            senderName = st.displayName,
+            senderTcpPort = TCP_PORT,
+            seq = seqGen.incrementAndGet(),
+            payload = ByteArray(0),
+        )
+        seen.markIfNew(hello.msgId)
+        sendTcpBytes(sock, WalkieTalkieProtocol.encode(hello, st.groupToken))
+    }
+
+    private fun handleIncomingBytes(data: ByteArray, length: Int, srcIp: String, srcSocket: Socket?) {
+        val st = _state.value
+        if (!st.running) return
+        val pkt = WalkieTalkieProtocol.decode(data, length, st.groupId, st.groupToken) ?: return
+        val isFromSelf = pkt.senderId == st.nodeId
+        val isNew = seen.markIfNew(pkt.msgId)
+        if (!isNew || isFromSelf) return
+
+        // 更新队友表（保留跳数最小的路径信息）
+        val now = System.currentTimeMillis()
+        when (pkt.type) {
+            TYPE_BYE -> {
+                peersMap.remove(pkt.senderId)
+                _state.update { it.copy(peers = peersMap.values.sortedBy { p -> p.displayName }) }
+            }
+            TYPE_HELLO -> {
+                peersMap[pkt.senderId] = PeerInfo(
+                    nodeId = pkt.senderId,
+                    displayName = pkt.senderName,
+                    ip = srcIp,
+                    tcpPort = pkt.senderTcpPort,
+                    hops = pkt.hops,
+                    lastSeenAt = now,
+                    speaking = false,
+                )
+                _state.update { it.copy(peers = peersMap.values.sortedBy { p -> p.displayName }) }
+            }
+            TYPE_AUDIO -> {
+                lastSpeakerAt = now
+                peersMap[pkt.senderId] = PeerInfo(
+                    nodeId = pkt.senderId,
+                    displayName = pkt.senderName,
+                    ip = srcIp,
+                    tcpPort = pkt.senderTcpPort,
+                    hops = pkt.hops,
+                    lastSeenAt = now,
+                    speaking = true,
+                )
+                _state.update {
+                    it.copy(
+                        activeSpeaker = pkt.senderName,
+                        activeSpeakerHops = pkt.hops,
+                        peers = peersMap.values.sortedBy { p -> p.displayName },
+                    )
+                }
+                if (!st.muted && !st.transmitting && pkt.payload.isNotEmpty()) {
+                    playPcmFrame(pkt.payload)
+                }
+            }
+            TYPE_AUDIO_END -> {
+                peersMap[pkt.senderId]?.let { old ->
+                    peersMap[pkt.senderId] = old.copy(speaking = false, lastSeenAt = now)
+                }
+                _state.update {
+                    it.copy(
+                        activeSpeaker = if (it.activeSpeaker == pkt.senderName) null else it.activeSpeaker,
+                        activeSpeakerHops = if (it.activeSpeaker == pkt.senderName) 0 else it.activeSpeakerHops,
+                        peers = peersMap.values.sortedBy { p -> p.displayName },
+                    )
+                }
+            }
+        }
+
+        // Mesh 无中心自动中继转发：只要 ttl > 1 且本机开启中继，就减跳数转发给其他邻居
+        if (WalkieTalkieProtocol.shouldRelay(pkt, st.relayEnabled, isDuplicate = false, isFromSelf = false)) {
+            val forwarded = WalkieTalkieProtocol.relayCopy(pkt)
+            val fwdBytes = WalkieTalkieProtocol.encode(forwarded, st.groupToken)
+            broadcastAndForward(fwdBytes, excludeIp = srcIp, excludeSocket = srcSocket)
+            _state.update { it.copy(relayedCount = it.relayedCount + 1) }
+        }
+    }
+
+    private fun broadcastAndForward(bytes: ByteArray, excludeIp: String?, excludeSocket: Socket?) {
+        val sock = udpSocket
+        if (sock != null && !sock.isClosed) {
+            val (_, broadcasts) = findLocalNetwork()
+            broadcasts.forEach { addr ->
+                runCatching { sock.send(DatagramPacket(bytes, bytes.size, addr, UDP_PORT)) }
+            }
+            // 对已知直连邻居额外单播，增强部分路由器/鸿蒙热点广播被抑制时的可达率
+            peersMap.values.forEach { p ->
+                if (p.hops == 0 && p.ip.isNotBlank() && p.ip != excludeIp && p.ip != _state.value.localIp) {
+                    runCatching { sock.send(DatagramPacket(bytes, bytes.size, InetAddress.getByName(p.ip), UDP_PORT)) }
+                }
+            }
+        }
+        // TCP 备用邻居转发
+        tcpNeighbors.forEach { (ip, s) ->
+            if (s !== excludeSocket && ip != excludeIp && !s.isClosed) {
+                sendTcpBytes(s, bytes)
+            }
+        }
+    }
+
+    private fun sendTcpBytes(sock: Socket, bytes: ByteArray) {
+        runCatching {
+            synchronized(sock) {
+                val dos = DataOutputStream(sock.getOutputStream())
+                dos.writeInt(bytes.size)
+                dos.write(bytes)
+                dos.flush()
+            }
+        }.onFailure {
+            runCatching { sock.close() }
+        }
+    }
+
+    /** 按住说话开始（支持就绪提示音 + 松手尾音延录，解决按键与开口不同步） */
+    @SuppressLint("MissingPermission")
+    fun startTalk() {
+        val st = _state.value
+        if (!st.running) return
+        pttHeld = true
+        tailUntilMs = 0L
+        if (st.transmitting) {
+            _state.update { it.copy(tailHolding = false) }
+            return
+        }
+        // 让出待机唤醒麦克风，避免 Android 8.1/部分机型 AudioRecord 冲突
+        runCatching { WakeHub.setStandbyAllowed(false) }
+        _state.update { it.copy(transmitting = true, tailHolding = false, txLevel = 0f, error = null) }
+
+        txJob = scope.launch {
+            val minBuf = AudioRecord.getMinBufferSize(
+                SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+            ).coerceAtLeast(FRAME_BYTES * 2)
+            val rec = runCatching {
+                AudioRecord(
+                    MediaRecorder.AudioSource.MIC,
+                    SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minBuf,
+                )
+            }.getOrNull()
+            if (rec == null || rec.state != AudioRecord.STATE_INITIALIZED) {
+                pttHeld = false
+                _state.update { it.copy(transmitting = false, tailHolding = false, error = "麦克风启动失败，请检查录音权限") }
+                if (!_state.value.voxEnabled) runCatching { WakeHub.setStandbyAllowed(true) }
+                return@launch
+            }
+            audioRecord = rec
+            runCatching {
+                rec.startRecording()
+                // 麦克风真正开始采集后发出短「嘀」，提示用户现在开口不会切头字
+                if (_state.value.beepCueEnabled) playCueTone(freqHz = 960.0, durationMs = 75)
+                val buf = ByteArray(FRAME_BYTES)
+                while (isActive && _state.value.running) {
+                    val now = System.currentTimeMillis()
+                    if (!pttHeld && now >= tailUntilMs) break
+                    val read = rec.read(buf, 0, buf.size)
+                    if (read > 0) {
+                        val payload = if (read == buf.size) buf.copyOf() else buf.copyOf(read)
+                        val level = computeRmsLevel(payload)
+                        _state.update { it.copy(txLevel = level) }
+                        emitAudioFrame(payload)
+                    }
+                }
+            }
+            runCatching { rec.stop() }
+            runCatching { rec.release() }
+            audioRecord = null
+            emitAudioEnd()
+            if (_state.value.beepCueEnabled) playCueTone(freqHz = 620.0, durationMs = 55)
+            _state.update { it.copy(transmitting = false, tailHolding = false, txLevel = 0f) }
+            if (!_state.value.voxEnabled) runCatching { WakeHub.setStandbyAllowed(true) }
+        }
+    }
+
+    /** 松手停止说话（按 postRollMs 延录尾音，防早松手吞尾字） */
+    fun stopTalk() {
+        pttHeld = false
+        if (!_state.value.transmitting) return
+        val hold = _state.value.postRollMs
+        if (hold <= 0) {
+            tailUntilMs = 0L
+            _state.update { it.copy(transmitting = false, tailHolding = false, txLevel = 0f) }
+        } else {
+            tailUntilMs = System.currentTimeMillis() + hold
+            _state.update { it.copy(tailHolding = true) }
+        }
+    }
+
+    /** 声控免按（VOX）监听循环：自带 320ms 真实环形预录缓冲，开口自动带上头音 */
+    @SuppressLint("MissingPermission")
+    private fun startVoxLoop() {
+        voxJob?.cancel()
+        voxJob = scope.launch {
+            runCatching { WakeHub.setStandbyAllowed(false) }
+            val minBuf = AudioRecord.getMinBufferSize(
+                SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+            ).coerceAtLeast(FRAME_BYTES * 2)
+            val rec = runCatching {
+                AudioRecord(
+                    MediaRecorder.AudioSource.MIC,
+                    SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minBuf,
+                )
+            }.getOrNull()
+            if (rec == null || rec.state != AudioRecord.STATE_INITIALIZED) {
+                _state.update { it.copy(voxEnabled = false, error = "声控启动失败，请检查录音权限") }
+                runCatching { WakeHub.setStandbyAllowed(true) }
+                return@launch
+            }
+            val preRoll = PreRollBuffer(maxFrames = 8) // 8 × 40ms = 320ms 预录缓冲
+            val buf = ByteArray(FRAME_BYTES)
+            var speaking = false
+            var lastVoiceAt = 0L
+            runCatching {
+                rec.startRecording()
+                while (isActive && _state.value.running && _state.value.voxEnabled) {
+                    if (pttHeld) {
+                        delay(40)
+                        continue
+                    }
+                    val read = rec.read(buf, 0, buf.size)
+                    if (read <= 0) continue
+                    val frame = if (read == buf.size) buf.copyOf() else buf.copyOf(read)
+                    val level = computeRmsLevel(frame)
+                    val now = System.currentTimeMillis()
+                    val activeSpeech = level >= VOX_THRESHOLD
+                    if (!speaking) {
+                        preRoll.push(frame)
+                        if (activeSpeech) {
+                            speaking = true
+                            lastVoiceAt = now
+                            _state.update { it.copy(transmitting = true, tailHolding = false, txLevel = level) }
+                            // 把开口前 320ms 的真实预录帧一并补发，杜绝吞头字
+                            preRoll.drain().forEach { emitAudioFrame(it) }
+                        }
+                    } else {
+                        _state.update { it.copy(txLevel = level) }
+                        emitAudioFrame(frame)
+                        if (activeSpeech) {
+                            lastVoiceAt = now
+                            _state.update { it.copy(tailHolding = false) }
+                        } else if (now - lastVoiceAt > VOX_HANGOVER_MS) {
+                            speaking = false
+                            emitAudioEnd()
+                            _state.update { it.copy(transmitting = false, tailHolding = false, txLevel = 0f) }
+                        } else {
+                            _state.update { it.copy(tailHolding = true) }
+                        }
+                    }
+                }
+            }
+            if (speaking) emitAudioEnd()
+            runCatching { rec.stop() }
+            runCatching { rec.release() }
+            _state.update { it.copy(transmitting = false, tailHolding = false, txLevel = 0f) }
+        }
+    }
+
+    private fun emitAudioFrame(payload: ByteArray) {
+        val cur = _state.value
+        val pkt = Packet(
+            type = TYPE_AUDIO,
+            ttl = WalkieTalkieProtocol.DEFAULT_TTL,
+            hops = 0,
+            groupId = cur.groupId,
+            msgId = nextMsgId(),
+            senderId = cur.nodeId,
+            senderName = cur.displayName,
+            senderTcpPort = TCP_PORT,
+            seq = seqGen.incrementAndGet(),
+            payload = payload,
+        )
+        seen.markIfNew(pkt.msgId)
+        broadcastAndForward(WalkieTalkieProtocol.encode(pkt, cur.groupToken), null, null)
+    }
+
+    private fun emitAudioEnd() {
+        val cur = _state.value
+        if (!cur.running) return
+        val endPkt = Packet(
+            type = TYPE_AUDIO_END,
+            ttl = WalkieTalkieProtocol.DEFAULT_TTL,
+            hops = 0,
+            groupId = cur.groupId,
+            msgId = nextMsgId(),
+            senderId = cur.nodeId,
+            senderName = cur.displayName,
+            senderTcpPort = TCP_PORT,
+            seq = seqGen.incrementAndGet(),
+            payload = ByteArray(0),
+        )
+        seen.markIfNew(endPkt.msgId)
+        broadcastAndForward(WalkieTalkieProtocol.encode(endPkt, cur.groupToken), null, null)
+    }
+
+    /** 合成极短轻柔正弦波提示音（就绪「嘀」/ 收尾「哒」） */
+    private fun playCueTone(freqHz: Double, durationMs: Int) {
+        val samples = (SAMPLE_RATE * durationMs / 1000).coerceAtLeast(160)
+        val pcm = ByteArray(samples * 2)
+        val fade = (samples / 6).coerceAtLeast(1)
+        for (i in 0 until samples) {
+            val env = minOf(1.0, i.toDouble() / fade, (samples - i).toDouble() / fade)
+            val s = (kotlin.math.sin(2.0 * kotlin.math.PI * freqHz * i / SAMPLE_RATE) * 0.22 * env * 32767.0).toInt()
+                .coerceIn(-32768, 32767)
+            pcm[i * 2] = (s and 0xFF).toByte()
+            pcm[i * 2 + 1] = ((s shr 8) and 0xFF).toByte()
+        }
+        playPcmFrame(pcm)
+    }
+
+    /** 真实音频环形预录缓冲区（纯队列，保存最近 maxFrames 帧真实 PCM 数据） */
+    class PreRollBuffer(private val maxFrames: Int = 8) {
+        private val deque = ArrayDeque<ByteArray>(maxFrames)
+
+        @Synchronized
+        fun push(frame: ByteArray) {
+            if (deque.size >= maxFrames) deque.removeFirst()
+            deque.addLast(frame)
+        }
+
+        @Synchronized
+        fun drain(): List<ByteArray> {
+            val out = deque.toList()
+            deque.clear()
+            return out
+        }
+    }
+
+    companion object {
+        const val DEFAULT_POST_ROLL_MS = 500
+        const val VOX_THRESHOLD = 0.18f
+        const val VOX_HANGOVER_MS = 720L
+    }
+
+    private fun computeRmsLevel(pcm: ByteArray): Float {
+        val count = pcm.size / 2
+        if (count <= 0) return 0f
+        var sum = 0.0
+        var i = 0
+        while (i + 1 < pcm.size) {
+            val s = ((pcm[i + 1].toInt() shl 8) or (pcm[i].toInt() and 0xFF)).toShort().toDouble() / 32768.0
+            sum += s * s
+            i += 2
+        }
+        return (sqrt(sum / count).toFloat() * 4f).coerceIn(0f, 1f)
+    }
+
+    private fun ensureAudioTrack(): AudioTrack? {
+        audioTrack?.let { if (it.state == AudioTrack.STATE_INITIALIZED) return it }
+        return runCatching {
+            val minBuf = AudioTrack.getMinBufferSize(
+                SAMPLE_RATE,
+                AudioFormat.CHANNEL_OUT_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+            ).coerceAtLeast(FRAME_BYTES * 4)
+            val attrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA) // 兼容鸿蒙卓易通外放与原生安卓
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+            val fmt = AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(SAMPLE_RATE)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                .build()
+            AudioTrack(attrs, fmt, minBuf, AudioTrack.MODE_STREAM, android.media.AudioManager.AUDIO_SESSION_ID_GENERATE).also {
+                it.play()
+                audioTrack = it
+            }
+        }.getOrNull()
+    }
+
+    private fun playPcmFrame(pcm: ByteArray) {
+        runCatching {
+            ensureAudioTrack()?.write(pcm, 0, pcm.size)
+        }
+    }
+
+    private fun releaseAudioTrack() {
+        runCatching { audioTrack?.stop() }
+        runCatching { audioTrack?.release() }
+        audioTrack = null
+    }
+}

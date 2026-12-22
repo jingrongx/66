@@ -103,6 +103,14 @@ data class AiSettings(
     // ===== 公共信息飞轮（默认关闭，需用户明示授权） =====
     // 开启后仅在用户主动提交时做本地脱敏入池，不会自动外传
     val flywheelEnabled: Boolean = false,
+
+    // ===== Wi-Fi 对讲机（无中心 Mesh 自中继） =====
+    val walkieNodeId: String = "",
+    val walkieName: String = "",
+    val walkieNumber: Int = 1,
+    val walkieGroupId: String = "",
+    val walkieGroupToken: String = "",
+    val walkieRelayEnabled: Boolean = true,
 ) {
     /** 经典串行通话是否走免按模式（需硅基流动 ASR Key，且通话 ASR 模型未选纯系统离线识别） */
     fun isCallHandsFreeSupported(): Boolean =
