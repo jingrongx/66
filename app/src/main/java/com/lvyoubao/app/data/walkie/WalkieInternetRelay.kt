@@ -62,12 +62,12 @@ class WalkieInternetRelay(
         .retryOnConnectionFailure(true)
         .build()
 
-    /** 实时发送专用客户端（短超时快速失败，绝不拖死后续帧） */
+    /** 实时发送专用客户端（弱网适度容忍，避免上传稍慢就中断） */
     private val pushClient = OkHttpClient.Builder()
         .connectionPool(ConnectionPool(4, 30, TimeUnit.SECONDS))
-        .connectTimeout(3, TimeUnit.SECONDS)
-        .readTimeout(4, TimeUnit.SECONDS)
-        .writeTimeout(5, TimeUnit.SECONDS)
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .readTimeout(6, TimeUnit.SECONDS)
+        .writeTimeout(8, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
 

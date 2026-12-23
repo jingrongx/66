@@ -664,9 +664,12 @@ class WalkieVideoEngine(
         val (myBat, myCharging) = readLocalBattery()
         peerPresences.entries.removeIf { now - it.value.lastSeenAt > 12_000L }
         roomsMap.entries.removeIf { now - it.value.updatedAt > 15_000L }
-        // 清理超过 5 秒未更新画面的远端视频流，并同步最新真实电量
+        // 清理超时未更新画面的远端视频流：Wi-Fi 直连 6s，互联网公网中转放宽至 15s（防弱网抖动误判掉线）
         val curStreams = _state.value.remoteStreams
-        val aliveStreams = curStreams.filterValues { now - it.updatedAt <= 5_000L }.mapValues { (sid, s) ->
+        val aliveStreams = curStreams.filterValues { s ->
+            val maxAge = if (s.channel == "公网中转") 15_000L else 6_000L
+            now - s.updatedAt <= maxAge
+        }.mapValues { (sid, s) ->
             val bat = peerBatteryMap[sid]
             if (bat != null) s.copy(batteryPct = bat.first, charging = bat.second) else s
         }
@@ -751,7 +754,7 @@ class WalkieVideoEngine(
                 sendVideoFrame(jpeg)
                 val peerCount = _state.value.remoteStreams.size
                 val minIntervalMs = when {
-                    internetRelay.status.value.connected && peerIpsProvider().none { it.isNotBlank() && !it.startsWith("BLE") && it != "公网中转" } -> 200L // 纯公网 5fps
+                    internetRelay.status.value.connected && peerIpsProvider().none { it.isNotBlank() && !it.startsWith("BLE") && it != "公网中转" } -> 220L // 纯公网 ~4.5fps 稳定抗抖
                     peerCount >= 3 -> 165L // 4+ 路宫格 6fps
                     peerCount >= 1 -> 125L // 2~3 路 8fps
                     else -> 100L           // 单路 10fps
@@ -782,9 +785,10 @@ class WalkieVideoEngine(
                 }
             }
         }
-        // 2. 公网中转：当有公网中转连接且存在远端或无局域网直连时推送最新帧
+        // 2. 公网中转：当有公网中转连接时，若帧体积 > 22KB 自动生成轻量清晰副本，防止弱网上行打爆导致卡顿掉线
         if (internetRelay.status.value.connected) {
-            val b64 = Base64.encodeToString(jpeg, Base64.NO_WRAP)
+            val relayJpeg = compressForRelayIfLarge(jpeg)
+            val b64 = Base64.encodeToString(relayJpeg, Base64.NO_WRAP)
             internetRelay.pushEvent(
                 kind = "video_frame",
                 msgId = frameId.toString(),
@@ -792,6 +796,26 @@ class WalkieVideoEngine(
                 extra = mapOf("roomId" to cur.roomId),
             )
         }
+    }
+
+    /** 公网中转自适应轻量压缩：局域网继续保留满分高清帧，公网帧过大时自动压至 ~16~24KB 保障不卡顿不断线 */
+    private fun compressForRelayIfLarge(jpeg: ByteArray): ByteArray {
+        if (jpeg.size <= 22_000) return jpeg
+        return runCatching {
+            val src = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) ?: return@runCatching jpeg
+            val maxW = 420
+            val scaled = if (src.width > maxW) {
+                val h = (src.height * maxW / src.width.toFloat()).toInt().coerceAtLeast(180)
+                Bitmap.createScaledBitmap(src, maxW, h, true).also {
+                    if (it !== src) src.recycle()
+                }
+            } else src
+            val out = ByteArrayOutputStream()
+            scaled.compress(Bitmap.CompressFormat.JPEG, 48, out)
+            scaled.recycle()
+            val bytes = out.toByteArray()
+            if (bytes.size < jpeg.size) bytes else jpeg
+        }.getOrDefault(jpeg)
     }
 
     private fun onRemoteJpegFrame(senderId: String, senderName: String, jpeg: ByteArray, channel: String) {
@@ -815,6 +839,19 @@ class WalkieVideoEngine(
         streamFpsCounters[senderId] = winStart to cnt
         val oldFps = _state.value.remoteStreams[senderId]?.fps ?: cnt
         val displayFps = if (now - winStart >= 900L || oldFps == 0) cnt else oldFps
+
+        // 收到公网视频帧也同步刷新该成员的活跃时间，避免心跳偶发抖动导致房间/画面被误判掉线
+        if (channel == "公网中转") {
+            peerPresences[senderId]?.let { old ->
+                peerPresences[senderId] = old.copy(lastSeenAt = now)
+            }
+            val curRoomId = _state.value.roomId
+            if (curRoomId.isNotBlank()) {
+                roomsMap[curRoomId]?.let { room ->
+                    roomsMap[curRoomId] = room.copy(updatedAt = now)
+                }
+            }
+        }
 
         _state.update { st ->
             val updated = st.remoteStreams.toMutableMap()

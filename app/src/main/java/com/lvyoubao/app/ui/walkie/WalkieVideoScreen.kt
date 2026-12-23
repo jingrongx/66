@@ -57,6 +57,8 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.PlatformTextStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -482,8 +484,8 @@ private fun BatteryBadge(
         ) {
             Box(
                 modifier = Modifier
-                    .width(28.dp)
-                    .height(14.dp)
+                    .width(34.dp)
+                    .height(16.dp)
                     .clip(RoundedCornerShape(3.dp))
                     .border(1.dp, Color(0xCCFFFFFF), RoundedCornerShape(3.dp))
                     .background(Color(0x44000000)),
@@ -493,14 +495,19 @@ private fun BatteryBadge(
                     modifier = Modifier
                         .align(Alignment.CenterStart)
                         .fillMaxWidth(pct / 100f)
-                        .height(12.dp)
+                        .height(14.dp)
                         .background(fillColor.copy(alpha = 0.78f)),
                 )
+                // 关闭 includeFontPadding 并显式对齐 lineHeight，让闪电与百分比像素级垂直居中不裁切
                 Text(
                     text = if (charging) "⚡$pct" else "$pct%",
-                    color = Color.White,
-                    fontSize = 8.sp,
-                    fontWeight = FontWeight.Bold,
+                    style = TextStyle(
+                        color = Color.White,
+                        fontSize = 9.sp,
+                        lineHeight = 9.sp,
+                        fontWeight = FontWeight.Bold,
+                        platformStyle = PlatformTextStyle(includeFontPadding = false),
+                    ),
                     maxLines = 1,
                 )
             }
