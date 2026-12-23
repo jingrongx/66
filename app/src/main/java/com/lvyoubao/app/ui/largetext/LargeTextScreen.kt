@@ -46,6 +46,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -93,6 +94,7 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -100,6 +102,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -114,7 +117,10 @@ import com.lvyoubao.app.data.LocationContext
 import com.lvyoubao.app.data.SessionMessage
 import com.lvyoubao.app.ui.ChatViewModel
 import com.lvyoubao.app.ui.SentImageThumbnails
+import com.lvyoubao.app.data.speaker.SpeakerRole
+import com.lvyoubao.app.data.speaker.VoiceprintProfile
 import com.lvyoubao.app.ui.common.RoleChipSelector
+import com.lvyoubao.app.ui.common.RoleInlineSelector
 import com.lvyoubao.app.ui.common.CardShareDialog
 import com.lvyoubao.app.ui.common.AutoSpeakEffect
 import com.lvyoubao.app.ui.common.CardShareTipDialog
@@ -133,6 +139,7 @@ import com.lvyoubao.app.ui.common.WakeHub
 import com.lvyoubao.app.ui.common.rememberCardShareState
 import com.lvyoubao.app.ui.common.rememberDraftValue
 import com.lvyoubao.app.ui.common.rememberHoldTalkGestureModifier
+import com.lvyoubao.app.ui.common.rememberLongPressHoldTalkModifier
 import com.lvyoubao.app.ui.map.RouteMapCard
 import com.lvyoubao.app.ui.settings.SettingsScreen
 import com.lvyoubao.app.ui.update.UpdateReadyDialog
@@ -405,6 +412,26 @@ fun LargeTextScreen(
         onCancel = { vm.cancelHoldTalk() },
     )
 
+    @Composable
+    fun longPressHoldToTalkModifier(autoSend: Boolean): Modifier = rememberLongPressHoldTalkModifier(
+        key = "lp_hold_$autoSend",
+        onBegin = {
+            keyboard?.hide()
+            holdTalkAutoSend = autoSend
+            vm.beginHoldTalk(
+                context = context,
+                settings = settings,
+                autoSend = autoSend,
+                prompt = if (classicKidQuiz != null) "说出你的答案（或点选卡片）" else "请说话",
+            ) {
+                recordPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
+        },
+        onCancelStateChange = { vm.setHoldTalkCancelling(it) },
+        onRelease = { vm.endHoldTalk(context, settings, autoSend = autoSend) },
+        onCancel = { vm.cancelHoldTalk() },
+    )
+
     // ---------- 附件：拍照 / 相册 ----------
     fun handlePicked(uri: android.net.Uri) {
         scope.launch {
@@ -527,7 +554,7 @@ fun LargeTextScreen(
         val compactScreen = maxHeight < 500.dp
 
         Column(modifier = Modifier.fillMaxSize()) {
-            // ---------- 顶部工作台 ----------
+            // ---------- 顶部工作台（精简 2 行：品牌+对话对象+设置退出 / 新对话·历史·通话·对讲） ----------
             LargeTextTopBar(
                 palette = palette,
                 compact = compactScreen,
@@ -535,11 +562,14 @@ fun LargeTextScreen(
                 wakeWordEnabled = settings.wakeWordEnabled,
                 sessionCount = sessionList.size,
                 callLabel = if (settings.callEngine == "doubao") "实时通话" else "语音通话",
+                activeRole = activeRole,
+                voiceProfiles = voiceProfiles,
                 newVersion = newVersion,
                 alarmActive = alarmActive,
                 alarmText = alarmText,
                 timerRemainSec = timerState.remainSec,
                 timerLabel = timerState.label,
+                onSelectRole = { vm.selectRole(it) },
                 onNewChat = { keyboard?.hide(); vm.newSession() },
                 onOpenHistory = { keyboard?.hide(); showHistory = true },
                 onStartCall = {
@@ -547,6 +577,7 @@ fun LargeTextScreen(
                     if (settings.callEngine == "doubao") vm.startDuplexCall(settings)
                     else showClassicCall = true
                 },
+                onOpenWalkie = { keyboard?.hide(); showWalkie = true },
                 onOpenSettings = { keyboard?.hide(); showSettings = true },
                 onExitApp = {
                     TtsPlayer.stop()
@@ -556,33 +587,6 @@ fun LargeTextScreen(
                 onStopAlarm = { CallTimer.stopAlarm() },
                 onCancelTimer = { CallTimer.cancel() },
             )
-            // 当前对话对象：大字可见、可点选切换；历史与记忆随角色走；右侧提供醒目「对讲」入口
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                RoleChipSelector(
-                    activeRole = activeRole,
-                    profiles = voiceProfiles,
-                    onSelect = { vm.selectRole(it) },
-                )
-                Spacer(Modifier.weight(1f))
-                Surface(
-                    shape = RoundedCornerShape(14.dp),
-                    color = MaterialTheme.colorScheme.primaryContainer,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(14.dp))
-                        .clickable { keyboard?.hide(); showWalkie = true },
-                ) {
-                    Text(
-                        "📻 对讲",
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                    )
-                }
-            }
 
             // ---------- 中间核心阅读区：欢迎引导首页 或 完整对话卡片流 ----------
             LazyColumn(
@@ -655,6 +659,7 @@ fun LargeTextScreen(
                 autoSendIn = autoSendIn,
                 canSend = canSend,
                 holdModifier = holdToTalkModifier(autoSend = false),
+                longPressHoldModifier = longPressHoldToTalkModifier(autoSend = false),
                 onQuestionChange = { vm.updateQuestion(it) },
                 onClearQuestion = { vm.clearQuestion() },
                 onInputFocus = { vm.cancelAutoSend() },
@@ -822,7 +827,7 @@ fun LargeTextScreen(
     }
 }
 
-/** 顶部双层适老化工作台：品牌标题+唤醒指示+设置退出 / 高频三宫格入口（新对话·历史·通话） / 状态横幅 */
+/** 顶部双层适老化工作台：品牌+对话对象胶囊+设置退出 / 高频四宫格入口（新对话·历史·通话·对讲） / 状态横幅 */
 @Composable
 private fun LargeTextTopBar(
     palette: LargeTextPalette,
@@ -831,14 +836,18 @@ private fun LargeTextTopBar(
     wakeWordEnabled: Boolean,
     sessionCount: Int,
     callLabel: String,
+    activeRole: SpeakerRole,
+    voiceProfiles: List<VoiceprintProfile>,
     newVersion: String?,
     alarmActive: Boolean,
     alarmText: String,
     timerRemainSec: Int,
     timerLabel: String,
+    onSelectRole: (String) -> Unit,
     onNewChat: () -> Unit,
     onOpenHistory: () -> Unit,
     onStartCall: () -> Unit,
+    onOpenWalkie: () -> Unit,
     onOpenSettings: () -> Unit,
     onExitApp: () -> Unit,
     onUpdateClick: () -> Unit,
@@ -857,7 +866,7 @@ private fun LargeTextTopBar(
         modifier = Modifier
             .fillMaxWidth()
             .shadow(
-                elevation = 6.dp,
+                elevation = 5.dp,
                 shape = RoundedCornerShape(bottomStart = 20.dp, bottomEnd = 20.dp),
             ),
         shape = RoundedCornerShape(bottomStart = 20.dp, bottomEnd = 20.dp),
@@ -867,10 +876,10 @@ private fun LargeTextTopBar(
             modifier = Modifier
                 .fillMaxWidth()
                 .windowInsetsPadding(WindowInsets.statusBars)
-                .padding(horizontal = 14.dp, vertical = if (compact) 6.dp else 10.dp),
-            verticalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 10.dp),
+                .padding(horizontal = 12.dp, vertical = if (compact) 6.dp else 9.dp),
+            verticalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 8.dp),
         ) {
-            // 第一行：名称 + 待机呼吸指示 + 设置 + 退出
+            // 第一行：品牌 + 轻量对话对象胶囊 + 唤醒指示 + 设置 + 退出
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -883,22 +892,22 @@ private fun LargeTextTopBar(
                     ) {
                         Text(
                             "旅游宝",
-                            fontSize = if (compact) 18.sp else 21.sp,
+                            fontSize = if (compact) 18.sp else 20.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
                             color = MaterialTheme.colorScheme.onSurface,
                         )
                         Surface(
-                            shape = RoundedCornerShape(8.dp),
+                            shape = RoundedCornerShape(10.dp),
                             color = palette.primarySoft,
                         ) {
-                            Text(
-                                "大字版",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
+                            RoleInlineSelector(
+                                activeRole = activeRole,
+                                profiles = voiceProfiles,
+                                onSelect = onSelectRole,
                                 color = palette.primaryOnSoft,
-                                maxLines = 1,
-                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                fontSize = 12,
+                                modifier = Modifier.padding(horizontal = 3.dp),
                             )
                         }
                     }
@@ -921,11 +930,11 @@ private fun LargeTextTopBar(
                             Spacer(Modifier.width(5.dp))
                             Text(
                                 when {
-                                    wakeReady -> "语音待命中，喊「小源」可直接问"
-                                    wakeWordEnabled -> "按住下方大按钮直接说话"
-                                    else -> "语音唤醒已关闭 · 支持按住说话"
+                                    wakeReady -> "小源待命中"
+                                    wakeWordEnabled -> "长按输入框说话"
+                                    else -> "语音唤醒已关闭"
                                 },
-                                fontSize = 13.sp,
+                                fontSize = 12.sp,
                                 color = palette.mutedText,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -934,30 +943,30 @@ private fun LargeTextTopBar(
                     }
                 }
 
-                // 设置按钮（与三宫格同规格：等高、等圆角、等图标、等字号）
+                // 设置按钮
                 Surface(
                     modifier = Modifier
-                        .height(if (compact) LtSpec.CompactHeight else LtSpec.ButtonHeight)
-                        .clip(RoundedCornerShape(LtSpec.Corner))
+                        .height(if (compact) LtSpec.CompactHeight else 42.dp)
+                        .clip(RoundedCornerShape(LtSpec.CompactCorner))
                         .clickable(onClick = onOpenSettings),
-                    shape = RoundedCornerShape(LtSpec.Corner),
+                    shape = RoundedCornerShape(LtSpec.CompactCorner),
                     color = palette.softSlotBg,
                     border = BorderStroke(1.dp, palette.cardBorder),
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 12.dp),
+                        modifier = Modifier.padding(horizontal = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Icon(
                             Icons.Default.Settings,
                             contentDescription = "设置",
                             tint = MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.size(LtSpec.Icon),
+                            modifier = Modifier.size(18.dp),
                         )
-                        Spacer(Modifier.width(5.dp))
+                        Spacer(Modifier.width(4.dp))
                         Text(
                             "设置",
-                            fontSize = LtSpec.TextSize,
+                            fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
                             color = MaterialTheme.colorScheme.onSurface,
@@ -965,30 +974,30 @@ private fun LargeTextTopBar(
                     }
                 }
 
-                // 退出按钮（柔红高对比轮廓，防止与日常操作混淆；规格与设置/三宫格一致）
+                // 退出按钮
                 Surface(
                     modifier = Modifier
-                        .height(if (compact) LtSpec.CompactHeight else LtSpec.ButtonHeight)
-                        .clip(RoundedCornerShape(LtSpec.Corner))
+                        .height(if (compact) LtSpec.CompactHeight else 42.dp)
+                        .clip(RoundedCornerShape(LtSpec.CompactCorner))
                         .clickable(onClick = onExitApp),
-                    shape = RoundedCornerShape(LtSpec.Corner),
+                    shape = RoundedCornerShape(LtSpec.CompactCorner),
                     color = palette.dangerSoft,
                     border = BorderStroke(1.dp, palette.danger.copy(alpha = 0.35f)),
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 12.dp),
+                        modifier = Modifier.padding(horizontal = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Icon(
                             painter = painterResource(R.drawable.ic_spark_power),
                             contentDescription = "退出",
                             tint = palette.danger,
-                            modifier = Modifier.size(LtSpec.Icon),
+                            modifier = Modifier.size(18.dp),
                         )
-                        Spacer(Modifier.width(5.dp))
+                        Spacer(Modifier.width(4.dp))
                         Text(
                             "退出",
-                            fontSize = LtSpec.TextSize,
+                            fontSize = 14.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
                             color = palette.danger,
@@ -997,25 +1006,26 @@ private fun LargeTextTopBar(
                 }
             }
 
-            // 第二行：高频三宫格入口（新对话 · 历史 · 通话，文字+图标一眼即懂）
+            // 第二行：四等分功能栏（新对话 · 历史 · 通话 · 对讲）
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
+                val pillHeight = if (compact) LtSpec.CompactHeight else 46.dp
                 TopActionPill(
                     modifier = Modifier.weight(1f),
-                    height = if (compact) LtSpec.CompactHeight else LtSpec.ButtonHeight,
+                    height = pillHeight,
                     bgColor = palette.softSlotBg,
                     borderColor = palette.cardBorder,
                     contentColor = MaterialTheme.colorScheme.onSurface,
                     label = "新对话",
                     onClick = onNewChat,
                 ) {
-                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(LtSpec.Icon))
+                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                 }
                 TopActionPill(
                     modifier = Modifier.weight(1f),
-                    height = if (compact) LtSpec.CompactHeight else LtSpec.ButtonHeight,
+                    height = pillHeight,
                     bgColor = palette.softSlotBg,
                     borderColor = palette.cardBorder,
                     contentColor = MaterialTheme.colorScheme.onSurface,
@@ -1025,22 +1035,37 @@ private fun LargeTextTopBar(
                     Icon(
                         painter = painterResource(R.drawable.ic_lt_history),
                         contentDescription = null,
-                        modifier = Modifier.size(LtSpec.Icon),
+                        modifier = Modifier.size(17.dp),
                     )
                 }
                 TopActionPill(
                     modifier = Modifier.weight(1f),
-                    height = if (compact) LtSpec.CompactHeight else LtSpec.ButtonHeight,
+                    height = pillHeight,
                     bgColor = palette.primarySoft,
                     borderColor = palette.primary.copy(alpha = 0.35f),
                     contentColor = palette.primaryOnSoft,
-                    label = callLabel,
+                    label = if (callLabel.length > 2) "通话" else callLabel,
                     onClick = onStartCall,
                 ) {
                     Icon(
                         painter = painterResource(R.drawable.ic_spark_phone),
                         contentDescription = null,
-                        modifier = Modifier.size(LtSpec.Icon),
+                        modifier = Modifier.size(17.dp),
+                    )
+                }
+                TopActionPill(
+                    modifier = Modifier.weight(1f),
+                    height = pillHeight,
+                    bgColor = if (palette.isDark) Color(0xFF15314B) else Color(0xFFE8F3FF),
+                    borderColor = if (palette.isDark) Color(0xFF2B5C8A) else Color(0xFFBFD9F7),
+                    contentColor = if (palette.isDark) Color(0xFF9AC9FF) else Color(0xFF175B9E),
+                    label = "对讲",
+                    onClick = onOpenWalkie,
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_spark_mic),
+                        contentDescription = null,
+                        modifier = Modifier.size(17.dp),
                     )
                 }
             }
@@ -1222,97 +1247,89 @@ private fun TopActionPill(
     }
 }
 
-/** 空白欢迎页：时段问候 + 精炼指南 + 首屏完整呈现 2×2 大字场景卡片 */
+/** 空白欢迎页：精简清爽版 —— 居中大字问候 + 极简副标 + 2×2 轻量快捷卡片 */
 @Composable
 private fun LargeTextWelcomePanel(
     palette: LargeTextPalette,
     callLabel: String,
     onPickSuggestion: (String) -> Unit,
 ) {
+    val glyphs = listOf("餐", "晴", "茶", "路")
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(top = 2.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+            .padding(top = 48.dp, bottom = 12.dp, start = 4.dp, end = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(28.dp),
     ) {
-        // 问候与操作指南卡片（精炼文案，确保下方 2×2 快捷卡片首屏全览不截断）
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(LtSpec.CardCorner),
-            color = palette.cardBg,
-            border = BorderStroke(1.dp, palette.cardBorder),
-            shadowElevation = 2.dp,
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Column(modifier = Modifier.padding(horizontal = 18.dp, vertical = 16.dp)) {
-                Text(
-                    "${timeGreeting()}，有事您说话",
-                    fontSize = 25.sp,
-                    lineHeight = 32.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    "按住下方「按住说话」讲出问题，上滑可取消、松手记入框后再点「发送」；也可以点上方「$callLabel」像打电话一样聊。",
-                    fontSize = 17.sp,
-                    lineHeight = 25.sp,
-                    color = palette.mutedText,
-                )
-            }
+            Text(
+                "${timeGreeting()}，有事您说话",
+                fontSize = 29.sp,
+                lineHeight = 36.sp,
+                fontWeight = FontWeight.ExtraBold,
+                color = MaterialTheme.colorScheme.onSurface,
+                textAlign = TextAlign.Center,
+            )
+            Text(
+                "点卡片直接问，或在下方打字、长按说话",
+                fontSize = 15.sp,
+                color = palette.mutedText,
+                textAlign = TextAlign.Center,
+            )
         }
 
-        // 2×2 大字常用问法卡片
-        Text(
-            "直接点下方卡片提问",
-            fontSize = 15.sp,
-            fontWeight = FontWeight.Bold,
-            color = palette.mutedText,
-            modifier = Modifier.padding(start = 4.dp, top = 2.dp),
-        )
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            LargeTextQuickCards.chunked(2).forEach { rowCards ->
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            LargeTextQuickCards.chunked(2).forEachIndexed { rowIdx, rowCards ->
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    rowCards.forEach { card ->
+                    rowCards.forEachIndexed { colIdx, card ->
                         val bgAccent = if (palette.isDark) card.accentBgDark else card.accentBgLight
                         val fgAccent = if (palette.isDark) card.accentFgDark else card.accentFgLight
+                        val glyph = glyphs.getOrElse(rowIdx * 2 + colIdx) { "问" }
                         Surface(
                             modifier = Modifier
                                 .weight(1f)
-                                .defaultMinSize(minHeight = 90.dp)
-                                .clip(RoundedCornerShape(LtSpec.CardCorner))
+                                .defaultMinSize(minHeight = 96.dp)
+                                .clip(RoundedCornerShape(18.dp))
                                 .clickable { onPickSuggestion(card.question) },
-                            shape = RoundedCornerShape(LtSpec.CardCorner),
+                            shape = RoundedCornerShape(18.dp),
                             color = palette.cardBg,
                             border = BorderStroke(1.dp, palette.cardBorder),
                             shadowElevation = 1.dp,
                         ) {
                             Column(
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                                verticalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
-                                Surface(
-                                    shape = RoundedCornerShape(8.dp),
-                                    color = bgAccent,
+                                Box(
+                                    modifier = Modifier
+                                        .size(36.dp)
+                                        .clip(RoundedCornerShape(11.dp))
+                                        .background(bgAccent),
+                                    contentAlignment = Alignment.Center,
                                 ) {
                                     Text(
-                                        card.title,
+                                        glyph,
                                         fontSize = 18.sp,
                                         fontWeight = FontWeight.Bold,
                                         color = fgAccent,
-                                        maxLines = 1,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                                     )
                                 }
-                                Spacer(Modifier.height(6.dp))
                                 Text(
-                                    card.subtitle,
-                                    fontSize = 15.sp,
-                                    lineHeight = 20.sp,
-                                    color = palette.mutedText,
-                                    maxLines = 2,
+                                    card.title,
+                                    fontSize = 19.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
@@ -1781,7 +1798,7 @@ private fun LargeTextStreamingCard(
     }
 }
 
-/** 底部语音与输入控制台（悬浮圆角工作台） */
+/** 底部多态智能输入框（v2 克制自然版）：轻点打字 · 长按输入框激活说话 · 拍照/相册/发送全集成 */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun LargeTextBottomDock(
@@ -1792,6 +1809,7 @@ private fun LargeTextBottomDock(
     autoSendIn: Int?,
     canSend: Boolean,
     holdModifier: Modifier,
+    longPressHoldModifier: Modifier,
     onQuestionChange: (String) -> Unit,
     onClearQuestion: () -> Unit,
     onInputFocus: () -> Unit,
@@ -1801,217 +1819,122 @@ private fun LargeTextBottomDock(
     onPickGallery: () -> Unit,
     onSend: () -> Unit,
 ) {
-    val micScale by animateFloatAsState(
-        targetValue = if (holdState.isRecording) 0.96f else 1f,
-        animationSpec = tween(120),
-        label = "micHoldScale",
-    )
+    var attachExpanded by remember { mutableStateOf(false) }
+    var inputFocused by remember { mutableStateOf(false) }
+    val hasExpandedContent = state.question.isNotBlank() || state.attachments.isNotEmpty()
+    val isVoiceActive = holdState.isRecording || holdState.listening || wakeOneShot
+    val draftValue = rememberDraftValue(state.question)
 
-    Surface(
+    LaunchedEffect(isVoiceActive) {
+        if (isVoiceActive) attachExpanded = false
+    }
+
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .shadow(elevation = 14.dp, shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)),
-        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
-        color = palette.chromeBg,
-        border = BorderStroke(1.dp, palette.cardBorder),
+            .background(palette.pageBg)
+            .windowInsetsPadding(WindowInsets.navigationBars)
+            .imePadding()
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .windowInsetsPadding(WindowInsets.navigationBars)
-                .imePadding()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            // 1. 瞬态报错提醒
-            state.error?.let { err ->
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = palette.warmSoft,
-                    border = BorderStroke(1.dp, palette.warmText.copy(alpha = 0.35f)),
-                    modifier = Modifier.fillMaxWidth(),
+        // 1. 瞬态报错提醒
+        state.error?.let { err ->
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = palette.warmSoft,
+                border = BorderStroke(1.dp, palette.warmText.copy(alpha = 0.35f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(
-                            Icons.Default.Warning,
-                            contentDescription = null,
-                            tint = palette.warmText,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            err,
-                            fontSize = 15.sp,
-                            lineHeight = 22.sp,
-                            color = palette.warmText,
-                        )
-                    }
+                    Icon(
+                        Icons.Default.Warning,
+                        contentDescription = null,
+                        tint = palette.warmText,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        err,
+                        fontSize = 15.sp,
+                        lineHeight = 22.sp,
+                        color = palette.warmText,
+                    )
                 }
             }
+        }
 
-            // 2. 录音实时秒表 / 转写 / 智能纠错 / 自动发送倒计时反馈条
-            AnimatedVisibility(
-                visible = holdState.isRecording || holdState.listening || wakeOneShot || state.polishing || autoSendIn != null,
-                enter = expandVertically() + fadeIn(),
-                exit = shrinkVertically() + fadeOut(),
-            ) {
-                when {
-                    holdState.isRecording -> {
-                        Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = palette.dangerSoft,
-                            border = BorderStroke(1.dp, palette.danger.copy(alpha = 0.45f)),
-                            modifier = Modifier.fillMaxWidth(),
+        // 2. 智能纠错 / 自动发送倒计时反馈条
+        AnimatedVisibility(
+            visible = state.polishing || autoSendIn != null,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut(),
+        ) {
+            when {
+                state.polishing -> {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = palette.warmSoft,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
-                                verticalAlignment = Alignment.CenterVertically,
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = palette.warmText,
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                "正在帮您顺一下文字；点发送也可直接发出",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = palette.warmText,
+                            )
+                        }
+                    }
+                }
+                autoSendIn != null -> {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = palette.primarySoft,
+                        border = BorderStroke(1.dp, palette.primary.copy(alpha = 0.35f)),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                "$autoSendIn 秒后自动发出去",
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = palette.primaryOnSoft,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Surface(
+                                modifier = Modifier
+                                    .height(36.dp)
+                                    .clip(RoundedCornerShape(LtSpec.CompactCorner))
+                                    .clickable(onClick = onCancelAutoSend),
+                                shape = RoundedCornerShape(LtSpec.CompactCorner),
+                                color = palette.chromeBg,
+                                border = BorderStroke(1.dp, palette.primary.copy(alpha = 0.4f)),
                             ) {
                                 Box(
-                                    modifier = Modifier
-                                        .size(10.dp)
-                                        .clip(CircleShape)
-                                        .background(palette.danger),
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                Text(
-                                    "正在听您说… ${holdState.recordTick} 秒（说完请松手）",
-                                    fontSize = 16.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = palette.danger,
-                                )
-                            }
-                        }
-                    }
-                    holdState.listening || wakeOneShot -> {
-                        Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = palette.primarySoft,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(16.dp),
-                                    strokeWidth = 2.dp,
-                                    color = palette.primaryOnSoft,
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                Text(
-                                    if (wakeOneShot) "已唤醒，请直接说出您想问的问题…" else "正在把声音整理成文字…",
-                                    fontSize = 16.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = palette.primaryOnSoft,
-                                )
-                            }
-                        }
-                    }
-                    state.polishing -> {
-                        Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = palette.warmSoft,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(16.dp),
-                                    strokeWidth = 2.dp,
-                                    color = palette.warmText,
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                Text(
-                                    "正在帮您顺一下识别文字；现在点发送也会直接发出",
-                                    fontSize = 15.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = palette.warmText,
-                                )
-                            }
-                        }
-                    }
-                    autoSendIn != null -> {
-                        Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = palette.primarySoft,
-                            border = BorderStroke(1.dp, palette.primary.copy(alpha = 0.35f)),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(
-                                    "$autoSendIn 秒后自动发出去",
-                                    fontSize = 16.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = palette.primaryOnSoft,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                Surface(
-                                    modifier = Modifier
-                                        .height(LtSpec.CompactHeight)
-                                        .clip(RoundedCornerShape(LtSpec.CompactCorner))
-                                        .clickable(onClick = onCancelAutoSend),
-                                    shape = RoundedCornerShape(LtSpec.CompactCorner),
-                                    color = palette.chromeBg,
-                                    border = BorderStroke(1.dp, palette.primary.copy(alpha = 0.4f)),
+                                    modifier = Modifier.padding(horizontal = 12.dp),
+                                    contentAlignment = Alignment.Center,
                                 ) {
-                                    Box(
-                                        modifier = Modifier.padding(horizontal = 14.dp),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        Text(
-                                            "先别发",
-                                            fontSize = LtSpec.CompactTextSize,
-                                            fontWeight = FontWeight.Bold,
-                                            color = palette.primaryOnSoft,
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 3. 已挂附件条
-            if (state.attachments.isNotEmpty()) {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    state.attachments.forEach { a ->
-                        Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = palette.softSlotBg,
-                            border = BorderStroke(1.dp, palette.cardBorder),
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Icon(
-                                    painter = painterResource(
-                                        if (a.isImage) R.drawable.ic_spark_gallery else R.drawable.ic_spark_chat,
-                                    ),
-                                    contentDescription = null,
-                                    tint = palette.primary,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                                Spacer(Modifier.width(6.dp))
-                                Text(a.name.take(14), fontSize = 15.sp, fontWeight = FontWeight.Medium)
-                                IconButton(onClick = { onRemoveAttachment(a) }, modifier = Modifier.size(30.dp)) {
-                                    Icon(
-                                        Icons.Default.Close,
-                                        contentDescription = "移除附件",
-                                        modifier = Modifier.size(16.dp),
+                                    Text(
+                                        "先别发",
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = palette.primaryOnSoft,
                                     )
                                 }
                             }
@@ -2019,210 +1942,455 @@ private fun LargeTextBottomDock(
                     }
                 }
             }
+        }
 
-            // 4. 文字输入框（大字易读，右侧配明确清空胶囊）
-            val draftValue = rememberDraftValue(state.question)
-            OutlinedTextField(
-                value = draftValue.value,
-                onValueChange = {
-                    draftValue.value = it
-                    onQuestionChange(it.text)
-                },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .onFocusChanged { if (it.isFocused) onInputFocus() },
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedContainerColor = palette.softSlotBg,
-                    unfocusedContainerColor = palette.softSlotBg,
-                    focusedBorderColor = palette.primary,
-                    unfocusedBorderColor = palette.cardBorder,
-                ),
-                placeholder = {
-                    Text(
-                        when {
-                            holdState.isRecording -> "正在听您说…"
-                            wakeOneShot -> "唤醒聆听中…"
-                            else -> "说话或打字，内容记到这里"
-                        },
-                        fontSize = 19.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        color = palette.mutedText,
-                    )
-                },
-                maxLines = 4,
-                textStyle = TextStyle(fontSize = 20.sp, lineHeight = 29.sp),
-                shape = RoundedCornerShape(16.dp),
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                keyboardActions = KeyboardActions(onSend = { if (canSend) onSend() }),
-                trailingIcon = {
-                    if (state.question.isNotBlank()) {
-                        Surface(
-                            modifier = Modifier
-                                .padding(end = 6.dp)
-                                .height(LtSpec.CompactHeight)
-                                .clip(RoundedCornerShape(LtSpec.CompactCorner))
-                                .clickable(onClick = onClearQuestion),
-                            shape = RoundedCornerShape(LtSpec.CompactCorner),
-                            color = palette.chromeBg,
-                            border = BorderStroke(1.dp, palette.cardBorder),
-                        ) {
-                            Box(
-                                modifier = Modifier.padding(horizontal = 14.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text("清空", fontSize = LtSpec.CompactTextSize, fontWeight = FontWeight.SemiBold, color = palette.mutedText)
-                            }
-                        }
-                    }
-                },
-            )
-
-            // 5. 核心操作主排：拍照 | 相册 | 按住说话(超大C位) | 发送
+        // 3. 可展开的「拍照 / 相册」附件托盘（点击输入框左侧 ＋ 触发）
+        AnimatedVisibility(
+            visible = attachExpanded && !isVoiceActive,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut(),
+        ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                DockSquareActionButton(
-                    palette = palette,
-                    iconRes = R.drawable.ic_spark_camera,
-                    label = "拍照",
-                    onClick = onPickCamera,
-                )
-                DockSquareActionButton(
-                    palette = palette,
-                    iconRes = R.drawable.ic_spark_gallery,
-                    label = "相册",
-                    onClick = onPickGallery,
-                )
-
-                // 按住说话大主按钮（矢量话筒 + 大号粗体文字 + 按下回弹感）
                 Surface(
                     modifier = Modifier
                         .weight(1f)
-                        .height(DockSpec.Height)
-                        .scale(micScale)
-                        .clip(RoundedCornerShape(DockSpec.Corner))
-                        .then(holdModifier),
-                    shape = RoundedCornerShape(DockSpec.Corner),
-                    color = when {
-                        holdState.isRecording -> palette.danger
-                        holdState.listening || wakeOneShot -> palette.primarySoft
-                        else -> palette.primary
-                    },
-                    border = if (holdState.listening || wakeOneShot) {
-                        BorderStroke(1.5.dp, palette.primary)
-                    } else null,
+                        .height(52.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .clickable {
+                            attachExpanded = false
+                            onPickCamera()
+                        },
+                    shape = RoundedCornerShape(16.dp),
+                    color = palette.cardBg,
+                    border = BorderStroke(1.dp, palette.cardBorder),
+                    shadowElevation = 1.dp,
                 ) {
                     Row(
-                        modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.Center,
                     ) {
-                        val contentColor = when {
-                            holdState.isRecording -> MaterialTheme.colorScheme.onError
-                            holdState.listening || wakeOneShot -> palette.primaryOnSoft
-                            else -> MaterialTheme.colorScheme.onPrimary
-                        }
                         Icon(
-                            painter = painterResource(R.drawable.ic_spark_mic),
-                            contentDescription = null,
-                            tint = contentColor,
-                            modifier = Modifier.size(DockSpec.Icon),
+                            painter = painterResource(R.drawable.ic_spark_camera),
+                            contentDescription = "拍照",
+                            tint = palette.primary,
+                            modifier = Modifier.size(20.dp),
                         )
-                        Spacer(Modifier.width(6.dp))
+                        Spacer(Modifier.width(8.dp))
                         Text(
-                            when {
-                                holdState.cancelling -> "松手取消"
-                                holdState.isRecording -> "松手 (${holdState.recordTick}s)"
-                                holdState.listening -> "整理文字…"
-                                wakeOneShot -> "请说话…"
-                                else -> "按住说话"
-                            },
-                            fontSize = DockSpec.MicTextSize,
+                            "拍照识物",
+                            fontSize = 16.sp,
                             fontWeight = FontWeight.Bold,
-                            color = contentColor,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis,
+                            color = MaterialTheme.colorScheme.onSurface,
                         )
                     }
                 }
-
-                // 发送大按钮（尺寸与拍照/相册一致，状态分明）
                 Surface(
                     modifier = Modifier
-                        .width(DockSpec.SecondaryWidth)
-                        .height(DockSpec.Height)
-                        .clip(RoundedCornerShape(DockSpec.Corner))
-                        .then(if (canSend) Modifier.clickable(onClick = onSend) else Modifier),
-                    shape = RoundedCornerShape(DockSpec.Corner),
-                    color = if (canSend) palette.primary else palette.softSlotBg,
-                    border = if (!canSend) BorderStroke(1.dp, palette.cardBorder) else null,
+                        .weight(1f)
+                        .height(52.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .clickable {
+                            attachExpanded = false
+                            onPickGallery()
+                        },
+                    shape = RoundedCornerShape(16.dp),
+                    color = palette.cardBg,
+                    border = BorderStroke(1.dp, palette.cardBorder),
+                    shadowElevation = 1.dp,
                 ) {
-                    val sendTint = if (canSend) MaterialTheme.colorScheme.onPrimary else palette.mutedText.copy(alpha = 0.55f)
-                    Column(
-                        modifier = Modifier.fillMaxSize(),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center,
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center,
                     ) {
                         Icon(
-                            Icons.AutoMirrored.Filled.Send,
-                            contentDescription = "发送",
-                            tint = sendTint,
-                            modifier = Modifier.size(DockSpec.Icon),
+                            painter = painterResource(R.drawable.ic_spark_gallery),
+                            contentDescription = "相册",
+                            tint = palette.primary,
+                            modifier = Modifier.size(20.dp),
                         )
-                        Spacer(Modifier.height(3.dp))
+                        Spacer(Modifier.width(8.dp))
                         Text(
-                            "发送",
-                            fontSize = DockSpec.TextSize,
+                            "选照片",
+                            fontSize = 16.sp,
                             fontWeight = FontWeight.Bold,
-                            color = sendTint,
-                            maxLines = 1,
+                            color = MaterialTheme.colorScheme.onSurface,
                         )
                     }
                 }
             }
         }
-    }
-}
 
-@Composable
-private fun DockSquareActionButton(
-    palette: LargeTextPalette,
-    iconRes: Int,
-    label: String,
-    onClick: () -> Unit,
-) {
-    Surface(
-        modifier = Modifier
-            .size(width = DockSpec.SecondaryWidth, height = DockSpec.Height)
-            .clip(RoundedCornerShape(DockSpec.Corner))
-            .clickable(onClick = onClick),
-        shape = RoundedCornerShape(DockSpec.Corner),
-        color = palette.softSlotBg,
-        border = BorderStroke(1.dp, palette.cardBorder),
-    ) {
-        Column(
-            modifier = Modifier.fillMaxSize(),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center,
-        ) {
-            Icon(
-                painter = painterResource(iconRes),
-                contentDescription = label,
-                tint = MaterialTheme.colorScheme.onSurface,
-                modifier = Modifier.size(DockSpec.Icon),
-            )
-            Spacer(Modifier.height(3.dp))
-            Text(
-                label,
-                fontSize = DockSpec.TextSize,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-            )
+        // 4. 多态智能输入框本体
+        if (holdState.isRecording || holdState.listening || wakeOneShot) {
+            // 录音 / 转写 / 唤醒态：输入框原地变身为清爽高亮声波状态胶囊
+            val activeBg = when {
+                holdState.cancelling -> palette.danger
+                holdState.isRecording -> palette.primary
+                else -> palette.primarySoft
+            }
+            val activeFg = if (holdState.isRecording || holdState.cancelling) {
+                MaterialTheme.colorScheme.onPrimary
+            } else {
+                palette.primaryOnSoft
+            }
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .shadow(elevation = 4.dp, shape = RoundedCornerShape(28.dp)),
+                shape = RoundedCornerShape(28.dp),
+                color = activeBg,
+                border = if (!holdState.isRecording && !holdState.cancelling) {
+                    BorderStroke(1.5.dp, palette.primary)
+                } else null,
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 18.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center,
+                ) {
+                    if (holdState.isRecording || holdState.cancelling) {
+                        Box(
+                            modifier = Modifier
+                                .size(10.dp)
+                                .clip(CircleShape)
+                                .background(activeFg),
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            if (holdState.cancelling) {
+                                "松手取消本次说话"
+                            } else {
+                                "正在听您说… ${holdState.recordTick}秒 · 松手转文字"
+                            },
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = activeFg,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    } else {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = activeFg,
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            if (wakeOneShot) "已唤醒，请直接说出问题…" else "正在把声音整理成文字…",
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = activeFg,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        } else {
+            // 默认 / 打字 / 有字可发送 / 带图提问 统一柔和白底圆角多态输入框
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .shadow(elevation = if (hasExpandedContent || inputFocused) 4.dp else 2.dp, shape = RoundedCornerShape(28.dp)),
+                shape = RoundedCornerShape(28.dp),
+                color = palette.chromeBg,
+                border = BorderStroke(
+                    width = if (hasExpandedContent || inputFocused) 1.5.dp else 1.dp,
+                    color = if (hasExpandedContent || inputFocused) palette.primary else palette.cardBorder,
+                ),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 7.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    // 已挂附件内嵌到输入框顶部（带醒目删除角标）
+                    if (state.attachments.isNotEmpty()) {
+                        FlowRow(
+                            modifier = Modifier.padding(start = 6.dp, end = 6.dp, top = 2.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            state.attachments.forEach { a ->
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = palette.softSlotBg,
+                                    border = BorderStroke(1.dp, palette.cardBorder),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(start = 10.dp, end = 2.dp, top = 2.dp, bottom = 2.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Icon(
+                                            painter = painterResource(
+                                                if (a.isImage) R.drawable.ic_spark_gallery else R.drawable.ic_spark_chat,
+                                            ),
+                                            contentDescription = null,
+                                            tint = palette.primary,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(
+                                            a.name.take(14),
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                        )
+                                        IconButton(
+                                            onClick = { onRemoveAttachment(a) },
+                                            modifier = Modifier.size(28.dp),
+                                        ) {
+                                            Icon(
+                                                Icons.Default.Close,
+                                                contentDescription = "移除附件",
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (!hasExpandedContent) {
+                        // 紧凑单行态：左 [＋] | 中 [轻点打字 / 长按说话] | 右 [柔和话筒]
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Surface(
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(CircleShape)
+                                    .clickable { attachExpanded = !attachExpanded },
+                                shape = CircleShape,
+                                color = if (attachExpanded) palette.primarySoft else palette.softSlotBg,
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        if (attachExpanded) Icons.Default.Close else Icons.Default.Add,
+                                        contentDescription = "拍照或选照片",
+                                        tint = if (attachExpanded) palette.primaryOnSoft else MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.size(22.dp),
+                                    )
+                                }
+                            }
+
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .defaultMinSize(minHeight = 44.dp)
+                                    .then(longPressHoldModifier)
+                                    .padding(horizontal = 4.dp),
+                                contentAlignment = Alignment.CenterStart,
+                            ) {
+                                BasicTextField(
+                                    value = draftValue.value,
+                                    onValueChange = {
+                                        draftValue.value = it
+                                        onQuestionChange(it.text)
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .onFocusChanged {
+                                            inputFocused = it.isFocused
+                                            if (it.isFocused) {
+                                                attachExpanded = false
+                                                onInputFocus()
+                                            }
+                                        },
+                                    textStyle = TextStyle(
+                                        fontSize = 18.sp,
+                                        lineHeight = 25.sp,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    ),
+                                    cursorBrush = SolidColor(palette.primary),
+                                    singleLine = false,
+                                    maxLines = 4,
+                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                                    keyboardActions = KeyboardActions(onSend = { if (canSend) onSend() }),
+                                    decorationBox = { innerTextField ->
+                                        Box(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            contentAlignment = Alignment.CenterStart,
+                                        ) {
+                                            if (state.question.isEmpty()) {
+                                                Text(
+                                                    "说点什么，或长按说话…",
+                                                    fontSize = 17.sp,
+                                                    color = palette.mutedText,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                            innerTextField()
+                                        }
+                                    },
+                                )
+                            }
+
+                            // 右侧柔和话筒图标（按住即可说话，不抢视觉重心）
+                            Surface(
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(CircleShape)
+                                    .then(holdModifier),
+                                shape = CircleShape,
+                                color = palette.primarySoft,
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_spark_mic),
+                                        contentDescription = "按住说话",
+                                        tint = palette.primaryOnSoft,
+                                        modifier = Modifier.size(21.dp),
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        // 展开多行态（有字或有图片）：上方大字编辑区（仍支持长按说话）+ 下方 [＋][清空] ··· [深青发送]
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .then(longPressHoldModifier)
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                        ) {
+                            BasicTextField(
+                                value = draftValue.value,
+                                onValueChange = {
+                                    draftValue.value = it
+                                    onQuestionChange(it.text)
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .onFocusChanged {
+                                        inputFocused = it.isFocused
+                                        if (it.isFocused) {
+                                            attachExpanded = false
+                                            onInputFocus()
+                                        }
+                                    },
+                                textStyle = TextStyle(
+                                    fontSize = 19.sp,
+                                    lineHeight = 27.sp,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                ),
+                                cursorBrush = SolidColor(palette.primary),
+                                maxLines = 5,
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                                keyboardActions = KeyboardActions(onSend = { if (canSend) onSend() }),
+                                decorationBox = { innerTextField ->
+                                    Box(modifier = Modifier.fillMaxWidth()) {
+                                        if (state.question.isEmpty()) {
+                                            Text(
+                                                "补充一句话，或长按说话…",
+                                                fontSize = 17.sp,
+                                                color = palette.mutedText,
+                                            )
+                                        }
+                                        innerTextField()
+                                    }
+                                },
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Surface(
+                                    modifier = Modifier
+                                        .size(40.dp)
+                                        .clip(CircleShape)
+                                        .clickable { attachExpanded = !attachExpanded },
+                                    shape = CircleShape,
+                                    color = if (attachExpanded) palette.primarySoft else palette.softSlotBg,
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            if (attachExpanded) Icons.Default.Close else Icons.Default.Add,
+                                            contentDescription = "拍照或选照片",
+                                            tint = if (attachExpanded) palette.primaryOnSoft else MaterialTheme.colorScheme.onSurface,
+                                            modifier = Modifier.size(20.dp),
+                                        )
+                                    }
+                                }
+                                if (state.question.isNotBlank()) {
+                                    Surface(
+                                        modifier = Modifier
+                                            .height(36.dp)
+                                            .clip(CircleShape)
+                                            .clickable(onClick = onClearQuestion),
+                                        shape = CircleShape,
+                                        color = palette.softSlotBg,
+                                    ) {
+                                        Box(
+                                            modifier = Modifier.padding(horizontal = 12.dp),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Text(
+                                                "清空",
+                                                fontSize = 14.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = palette.mutedText,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 内嵌高亮「发送」按钮
+                            Surface(
+                                modifier = Modifier
+                                    .height(42.dp)
+                                    .clip(CircleShape)
+                                    .then(if (canSend) Modifier.clickable(onClick = onSend) else Modifier),
+                                shape = CircleShape,
+                                color = if (canSend) palette.primary else palette.softSlotBg,
+                            ) {
+                                val sendTint = if (canSend) {
+                                    MaterialTheme.colorScheme.onPrimary
+                                } else {
+                                    palette.mutedText.copy(alpha = 0.55f)
+                                }
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 18.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    Text(
+                                        "发送",
+                                        fontSize = 16.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = sendTint,
+                                    )
+                                    Icon(
+                                        Icons.AutoMirrored.Filled.Send,
+                                        contentDescription = "发送",
+                                        tint = sendTint,
+                                        modifier = Modifier.size(17.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

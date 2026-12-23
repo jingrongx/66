@@ -52,7 +52,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withTimeoutOrNull
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
@@ -123,6 +126,82 @@ fun rememberHoldTalkGestureModifier(
                 }
             } finally {
                 // 系统来电/弹窗强制打断触摸事件时，确保安全清理麦克风与全屏动效
+                if (!handled) {
+                    currentOnCancel()
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 专用于「多态输入框」的长按说话手势修饰器：
+ * - 轻点（<[longPressMs] 松手）或小幅移动：不消费事件，交还给输入框正常聚焦打字；
+ * - 长按（满 [longPressMs] 未松手）：震动反馈并激活说话，随后持续追踪上滑取消，抬手按取消态分流。
+ */
+@Composable
+fun rememberLongPressHoldTalkModifier(
+    key: Any = Unit,
+    longPressMs: Long = 320L,
+    cancelThreshold: Dp = 88.dp,
+    onBegin: () -> Unit,
+    onCancelStateChange: (Boolean) -> Unit,
+    onRelease: () -> Unit,
+    onCancel: () -> Unit,
+): Modifier {
+    val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    val currentOnBegin by rememberUpdatedState(onBegin)
+    val currentOnCancelState by rememberUpdatedState(onCancelStateChange)
+    val currentOnRelease by rememberUpdatedState(onRelease)
+    val currentOnCancel by rememberUpdatedState(onCancel)
+
+    return Modifier.pointerInput(key, longPressMs, cancelThreshold) {
+        val thresholdPx = with(density) { cancelThreshold.toPx() }
+        val slopPx = viewConfiguration.touchSlop * 1.5f
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            val startPos = down.position
+            // 等待 longPressMs：期间若手指抬起或显著滑走（滚动文字），直接放行给输入框
+            val releasedOrMovedEarly = withTimeoutOrNull(longPressMs) {
+                while (true) {
+                    val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                    val change = event.changes.firstOrNull { it.id == down.id } ?: event.changes.firstOrNull()
+                    if (change == null || !change.pressed) return@withTimeoutOrNull true
+                    if ((change.position - startPos).getDistance() > slopPx) return@withTimeoutOrNull true
+                }
+            }
+            if (releasedOrMovedEarly == true) return@awaitEachGesture
+
+            // 确认长按：激活录音并接管后续指针事件
+            var inCancelZone = false
+            var handled = false
+            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+            currentOnBegin()
+            val startY = startPos.y
+            try {
+                while (true) {
+                    val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                    val change = event.changes.firstOrNull { it.id == down.id } ?: event.changes.firstOrNull()
+                    if (change == null || !change.pressed) {
+                        break
+                    }
+                    change.consume()
+                    val dragUpPx = startY - change.position.y
+                    val shouldCancel = dragUpPx >= thresholdPx
+                    if (shouldCancel != inCancelZone) {
+                        inCancelZone = shouldCancel
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        currentOnCancelState(shouldCancel)
+                    }
+                }
+                handled = true
+                if (inCancelZone) {
+                    currentOnCancel()
+                } else {
+                    currentOnRelease()
+                }
+            } finally {
                 if (!handled) {
                     currentOnCancel()
                 }

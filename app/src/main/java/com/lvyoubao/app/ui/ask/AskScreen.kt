@@ -85,6 +85,8 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import com.lvyoubao.app.R
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -499,7 +501,7 @@ fun AskScreen(
                     Icon(Icons.Default.Settings, contentDescription = "设置")
                 }
             }
-            // 当前在和谁说话：点按切换对话对象，历史/记忆/提示词归属随之切换（声纹命中会自动切）
+            // 当前在和谁说话：点按切换对话对象；右侧提供直达「对讲」入口
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -511,6 +513,36 @@ fun AskScreen(
                     profiles = voiceProfiles,
                     onSelect = { vm.selectRole(it) },
                 )
+                Spacer(Modifier.weight(1f))
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable {
+                            keyboard?.hide()
+                            onOpenWalkie()
+                        },
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_spark_mic),
+                            contentDescription = "对讲",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Text(
+                            "对讲",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                }
             }
 
             if (updateAvailable) {
