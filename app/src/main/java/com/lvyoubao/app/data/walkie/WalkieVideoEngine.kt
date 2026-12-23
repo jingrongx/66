@@ -1048,9 +1048,11 @@ class WalkieVideoEngine(
             put("charging", myCharging.toString())
         }.toString()
 
-        // 1. 局域网 TCP 直连发送给已知邻居
+        // 1. 局域网 TCP 直连发送给已知邻居（合并学习到的真实 LAN IP，防止公网中转覆盖后丢信令）
         val bytes = obj.toByteArray(Charsets.UTF_8)
-        val ips = peerIpsProvider().filter { it.isNotBlank() && !it.startsWith("BLE") && it != "公网中转" }.distinct()
+        val ips = (peerIpsProvider() + peerLanIps.values)
+            .filter { it.isNotBlank() && !it.startsWith("BLE") && it != "公网中转" && !it.startsWith("127.") }
+            .distinct()
         scope.launch {
             ips.forEach { ip ->
                 runCatching {

@@ -276,8 +276,23 @@ fun WalkieTalkieScreen(
         }
     }
 
+    // 统一退出视频房间并恢复默认按住说话（确保释放麦克风以便继续呼唤小源，杜绝后台幽灵挂房）
+    val leaveVideoRoom: () -> Unit = {
+        engine.setOpenMicEnabled(false)
+        if (engine.videoEngine.state.value.micMode != com.lvyoubao.app.data.walkie.WalkieVideoProtocol.MIC_MODE_PTT) {
+            engine.setVoxEnabled(false)
+            engine.videoEngine.setMicMode(com.lvyoubao.app.data.walkie.WalkieVideoProtocol.MIC_MODE_PTT)
+        }
+        engine.videoEngine.leaveRoom()
+        page = WalkiePage.CALL
+    }
+
     BackHandler {
-        if (page != WalkiePage.CALL) page = WalkiePage.CALL else onClose()
+        when (page) {
+            WalkiePage.VIDEO -> leaveVideoRoom()
+            WalkiePage.CALL -> onClose()
+            else -> page = WalkiePage.CALL
+        }
     }
 
     val myLabel = WalkieTalkieProtocol.formatLabel(
@@ -338,7 +353,13 @@ fun WalkieTalkieScreen(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 IconButton(
-                    onClick = { if (page != WalkiePage.CALL) page = WalkiePage.CALL else onClose() },
+                    onClick = {
+                        when (page) {
+                            WalkiePage.VIDEO -> leaveVideoRoom()
+                            WalkiePage.CALL -> onClose()
+                            else -> page = WalkiePage.CALL
+                        }
+                    },
                     modifier = if (isCompactLandscape) Modifier.size(38.dp) else Modifier,
                 ) {
                     Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
@@ -552,15 +573,7 @@ fun WalkieTalkieScreen(
                     },
                     onStartAudioTalk = { engine.startTalk() },
                     onStopAudioTalk = { engine.stopTalk() },
-                    onLeaveRoom = {
-                        engine.setOpenMicEnabled(false)
-                        if (videoState.micMode != com.lvyoubao.app.data.walkie.WalkieVideoProtocol.MIC_MODE_PTT) {
-                            engine.setVoxEnabled(false)
-                            engine.videoEngine.setMicMode(com.lvyoubao.app.data.walkie.WalkieVideoProtocol.MIC_MODE_PTT)
-                        }
-                        engine.videoEngine.leaveRoom()
-                        page = WalkiePage.CALL
-                    },
+                    onLeaveRoom = leaveVideoRoom,
                 )
             }
             // ================= 视图 1：纯净对讲通话主界面（竖屏上下 / 横屏左右分栏） =================
