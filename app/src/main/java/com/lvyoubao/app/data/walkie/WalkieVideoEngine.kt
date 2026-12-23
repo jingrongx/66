@@ -113,6 +113,8 @@ class WalkieVideoEngine(
         val mode: String = MODE_GROUP,
         val cameraEnabled: Boolean = true,
         val useFrontCamera: Boolean = true,
+        val manualRotationDeg: Int = 0,           // 用户手动额外旋转角（0/90/180/270）
+        val manualMirror: Boolean = false,        // 用户手动额外水平镜像
         val permanentMode: Boolean = false,       // 常开值守：屏幕常亮，可随时加入退出
         val localFrame: Bitmap? = null,
         val localFps: Int = 0,
@@ -141,6 +143,8 @@ class WalkieVideoEngine(
     private val peerPresences = ConcurrentHashMap<String, PeerVideoPresence>()
     private val roomsMap = ConcurrentHashMap<String, VideoRoomInfo>()
     private val streamFpsCounters = ConcurrentHashMap<String, Pair<Long, Int>>() // id -> (windowStart, count)
+    /** 每个远端发送者最近一次收到 Wi-Fi 直连帧的时间戳（用于通道滞回锁定，防角标疯狂跳动） */
+    private val lastWifiFrameAt = ConcurrentHashMap<String, Long>()
 
     private val _state = MutableStateFlow(UiState())
     val state: StateFlow<UiState> = _state.asStateFlow()
@@ -198,6 +202,7 @@ class WalkieVideoEngine(
         runCatching { sigServer?.close() }; sigServer = null
         peerPresences.clear()
         roomsMap.clear()
+        lastWifiFrameAt.clear()
         assembler.clear()
         _state.value = UiState()
     }
@@ -328,6 +333,26 @@ class WalkieVideoEngine(
             stopCamera()
             startCamera()
         }
+    }
+
+    /** 同步已保存的摄像头方向与镜像配置（启动或 DataStore 变更时调用） */
+    fun applyCameraTransform(rotationDeg: Int, mirror: Boolean) {
+        val norm = WalkieVideoProtocol.normalizeRotationDeg(rotationDeg)
+        _state.update { it.copy(manualRotationDeg = norm, manualMirror = mirror) }
+    }
+
+    /** 手动顺时针旋转 90°（0→90→180→270→0），返回新角度用于持久化保存 */
+    fun rotateCameraNext(): Int {
+        val next = (_state.value.manualRotationDeg + 90) % 360
+        _state.update { it.copy(manualRotationDeg = next) }
+        return next
+    }
+
+    /** 切换水平镜像，返回新状态用于持久化保存 */
+    fun toggleMirror(): Boolean {
+        val next = !_state.value.manualMirror
+        _state.update { it.copy(manualMirror = next) }
+        return next
     }
 
     fun setPermanentMode(enabled: Boolean) {
@@ -723,8 +748,17 @@ class WalkieVideoEngine(
     }
 
     private fun onRemoteJpegFrame(senderId: String, senderName: String, jpeg: ByteArray, channel: String) {
-        val bmp = runCatching { BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) }.getOrNull() ?: return
         val now = System.currentTimeMillis()
+        // 通道滞回仲裁：3.5 秒内收到过 Wi-Fi 直连帧时严格锁定 Wi-Fi，丢弃滞后的公网中转重复帧
+        // 既彻底消除左上角 Wi-Fi / 公网中转 疯狂跳动，也防止公网旧帧覆盖 Wi-Fi 新帧
+        val lastWifi = lastWifiFrameAt[senderId] ?: 0L
+        if (!WalkieVideoProtocol.shouldAcceptVideoFrame(channel, lastWifi, now)) {
+            return
+        }
+        if (channel == "Wi-Fi") {
+            lastWifiFrameAt[senderId] = now
+        }
+        val bmp = runCatching { BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) }.getOrNull() ?: return
         val counter = streamFpsCounters[senderId]
         val (winStart, cnt) = if (counter == null || now - counter.first >= 1000L) {
             now to 1
@@ -885,14 +919,17 @@ class WalkieVideoEngine(
         isFlippedModel: Boolean,
     ): Pair<Bitmap, ByteArray>? = runCatching {
         val src = BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size) ?: return@runCatching null
-        val extra = if (isFlippedModel) 180 else 0
+        val curState = _state.value
+        val extra = (if (isFlippedModel) 180 else 0) + curState.manualRotationDeg
         val deg = ((sensorOrientation + extra) % 360 + 360) % 360
-        val bmp = if (deg == 0 && !isFront) {
+        // 前摄默认镜像；用户可额外切换 manualMirror 进行翻转矫正
+        val doMirror = isFront xor curState.manualMirror
+        val bmp = if (deg == 0 && !doMirror) {
             src
         } else {
             val m = Matrix()
             if (deg != 0) m.postRotate(deg.toFloat())
-            if (isFront) m.postScale(-1f, 1f)
+            if (doMirror) m.postScale(-1f, 1f)
             Bitmap.createBitmap(src, 0, 0, src.width, src.height, m, true).also {
                 if (it !== src) src.recycle()
             }

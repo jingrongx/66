@@ -98,6 +98,8 @@ class SettingsRepository(private val context: Context) {
         val walkieRelayEnabled = booleanPreferencesKey("walkie_relay_enabled")
         val walkieShareLocation = booleanPreferencesKey("walkie_share_location")
         val walkieRelayServerUrl = stringPreferencesKey("walkie_relay_server_url")
+        val walkieCameraRotation = intPreferencesKey("walkie_camera_rotation")
+        val walkieCameraMirror = booleanPreferencesKey("walkie_camera_mirror")
     }
 
     val settings: Flow<AiSettings> = context.dataStore.data.map { p ->
@@ -185,6 +187,8 @@ class SettingsRepository(private val context: Context) {
             walkieRelayEnabled = p[Keys.walkieRelayEnabled] ?: defaults.walkieRelayEnabled,
             walkieShareLocation = p[Keys.walkieShareLocation] ?: defaults.walkieShareLocation,
             walkieRelayServerUrl = p[Keys.walkieRelayServerUrl] ?: "",
+            walkieCameraRotation = p[Keys.walkieCameraRotation] ?: defaults.walkieCameraRotation,
+            walkieCameraMirror = p[Keys.walkieCameraMirror] ?: defaults.walkieCameraMirror,
         )
     }
 
@@ -268,6 +272,8 @@ class SettingsRepository(private val context: Context) {
             p[Keys.walkieRelayEnabled] = settings.walkieRelayEnabled
             p[Keys.walkieShareLocation] = settings.walkieShareLocation
             p[Keys.walkieRelayServerUrl] = settings.walkieRelayServerUrl
+            p[Keys.walkieCameraRotation] = settings.walkieCameraRotation
+            p[Keys.walkieCameraMirror] = settings.walkieCameraMirror
         }
         // 仅在配置含真实有效内容时滚动备份（严禁用空默认配置覆盖本地备份）
         if (hasMeaningfulConfig(settings)) {
@@ -291,6 +297,8 @@ class SettingsRepository(private val context: Context) {
         relayEnabled: Boolean? = null,
         shareLocation: Boolean? = null,
         relayServerUrl: String? = null,
+        cameraRotation: Int? = null,
+        cameraMirror: Boolean? = null,
     ) {
         context.dataStore.edit { p ->
             nodeId?.let { p[Keys.walkieNodeId] = it }
@@ -301,6 +309,8 @@ class SettingsRepository(private val context: Context) {
             relayEnabled?.let { p[Keys.walkieRelayEnabled] = it }
             shareLocation?.let { p[Keys.walkieShareLocation] = it }
             relayServerUrl?.let { p[Keys.walkieRelayServerUrl] = it.trim() }
+            cameraRotation?.let { p[Keys.walkieCameraRotation] = ((it % 360) + 360) % 360 }
+            cameraMirror?.let { p[Keys.walkieCameraMirror] = it }
         }
     }
 

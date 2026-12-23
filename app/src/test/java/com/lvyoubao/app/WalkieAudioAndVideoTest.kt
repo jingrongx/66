@@ -136,4 +136,23 @@ class WalkieAudioAndVideoTest {
         assertNotNull(assembled3)
         assertArrayEquals(frame3, assembled3)
     }
+
+    @Test
+    fun `摄像头旋转角度规范化与双通道WiFi锁定防跳动`() {
+        assertEquals(0, WalkieVideoProtocol.normalizeRotationDeg(0))
+        assertEquals(90, WalkieVideoProtocol.normalizeRotationDeg(90))
+        assertEquals(180, WalkieVideoProtocol.normalizeRotationDeg(180))
+        assertEquals(270, WalkieVideoProtocol.normalizeRotationDeg(-90))
+        assertEquals(0, WalkieVideoProtocol.normalizeRotationDeg(360))
+        assertEquals(90, WalkieVideoProtocol.normalizeRotationDeg(88))
+
+        // 无 Wi-Fi 帧时允许走公网中转
+        assertTrue(WalkieVideoProtocol.shouldAcceptVideoFrame("公网中转", lastWifiFrameAtMs = 0L, nowMs = 10_000L))
+        // 刚刚收到 Wi-Fi 帧（3.5s 内）必须屏蔽公网中转重复帧，防角标跳动
+        assertEquals(false, WalkieVideoProtocol.shouldAcceptVideoFrame("公网中转", lastWifiFrameAtMs = 10_000L, nowMs = 11_500L))
+        // 超过 3.5s 未收到 Wi-Fi 帧时平滑回退到公网中转
+        assertTrue(WalkieVideoProtocol.shouldAcceptVideoFrame("公网中转", lastWifiFrameAtMs = 10_000L, nowMs = 14_000L))
+        // Wi-Fi 帧始终无条件接受
+        assertTrue(WalkieVideoProtocol.shouldAcceptVideoFrame("Wi-Fi", lastWifiFrameAtMs = 10_000L, nowMs = 10_100L))
+    }
 }

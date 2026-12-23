@@ -77,6 +77,27 @@ object WalkieVideoProtocol {
         val payload: ByteArray,
     )
 
+    /** 规范化摄像头旋转角为 0 / 90 / 180 / 270 之一 */
+    fun normalizeRotationDeg(deg: Int): Int {
+        val m = ((deg % 360) + 360) % 360
+        return ((m + 45) / 90 * 90) % 360
+    }
+
+    /**
+     * 视频双通道滞回仲裁（防角标在 Wi-Fi 与公网中转之间疯狂跳动，同时避免公网旧帧覆盖 Wi-Fi 新帧）：
+     * - 收到 `Wi-Fi` 帧时始终接受；
+     * - 收到 `公网中转` 帧时，若 `holdMs`（默认 3500ms）内刚刚收到过 `Wi-Fi` 帧，则忽略该重复中转帧。
+     */
+    fun shouldAcceptVideoFrame(
+        channel: String,
+        lastWifiFrameAtMs: Long,
+        nowMs: Long,
+        holdMs: Long = 3_500L,
+    ): Boolean {
+        if (channel == "Wi-Fi") return true
+        return lastWifiFrameAtMs <= 0L || (nowMs - lastWifiFrameAtMs) > holdMs
+    }
+
     /**
      * 判定目标节点是否占线。
      * @param myRoomId 本机当前所在房间（空表示不在通话中）

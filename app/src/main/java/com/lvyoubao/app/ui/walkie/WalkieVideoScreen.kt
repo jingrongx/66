@@ -82,6 +82,8 @@ fun WalkieVideoRoomContent(
     transmittingAudio: Boolean,
     onToggleCamera: () -> Unit,
     onSwitchCamera: () -> Unit,
+    onRotateCamera: () -> Unit,
+    onToggleMirror: () -> Unit,
     onTogglePermanent: (Boolean) -> Unit,
     onStartAudioTalk: () -> Unit,
     onStopAudioTalk: () -> Unit,
@@ -242,6 +244,34 @@ fun WalkieVideoRoomContent(
                         modifier = Modifier.weight(1f),
                     ) {
                         Text("退出", color = Color.White, fontSize = 13.sp, maxLines = 1)
+                    }
+                }
+
+                // 摄像头方向矫正（旋转 90° 与镜像，自动保存配置）
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedButton(
+                        onClick = onRotateCamera,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(
+                            text = if (videoState.manualRotationDeg == 0) "旋转方向 0°" else "旋转方向 ${videoState.manualRotationDeg}°",
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onToggleMirror,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(
+                            text = if (videoState.manualMirror) "镜像：翻转" else "镜像：默认",
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                        )
                     }
                 }
 

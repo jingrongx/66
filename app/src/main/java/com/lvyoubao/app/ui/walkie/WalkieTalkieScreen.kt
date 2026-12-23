@@ -188,6 +188,11 @@ fun WalkieTalkieScreen(
     val videoState by engine.videoEngine.state.collectAsState()
     var relayUrlInput by remember(settings.walkieRelayServerUrl) { mutableStateOf(settings.walkieRelayServerUrl) }
 
+    // 启动或配置变化时，自动同步已保存的摄像头旋转与镜像设置
+    LaunchedEffect(settings.walkieCameraRotation, settings.walkieCameraMirror) {
+        engine.videoEngine.applyCameraTransform(settings.walkieCameraRotation, settings.walkieCameraMirror)
+    }
+
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
@@ -500,6 +505,16 @@ fun WalkieTalkieScreen(
                     transmittingAudio = state.transmitting,
                     onToggleCamera = { engine.videoEngine.toggleCamera() },
                     onSwitchCamera = { engine.videoEngine.switchCamera() },
+                    onRotateCamera = {
+                        val nextDeg = engine.videoEngine.rotateCameraNext()
+                        scope.launch { app.settingsRepository.updateWalkie(cameraRotation = nextDeg) }
+                        Toast.makeText(context, "摄像头方向已设为 ${nextDeg}° 并保存", Toast.LENGTH_SHORT).show()
+                    },
+                    onToggleMirror = {
+                        val nextMirror = engine.videoEngine.toggleMirror()
+                        scope.launch { app.settingsRepository.updateWalkie(cameraMirror = nextMirror) }
+                        Toast.makeText(context, if (nextMirror) "已开启额外水平镜像并保存" else "已恢复默认镜像并保存", Toast.LENGTH_SHORT).show()
+                    },
                     onTogglePermanent = { engine.videoEngine.setPermanentMode(it) },
                     onStartAudioTalk = { engine.startTalk() },
                     onStopAudioTalk = { engine.stopTalk() },
