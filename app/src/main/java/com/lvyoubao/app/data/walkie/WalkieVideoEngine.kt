@@ -92,6 +92,8 @@ class WalkieVideoEngine(
         val channel: String,      // "Wi-Fi" / "公网中转"
         val fps: Int,
         val updatedAt: Long,
+        val batteryPct: Int = -1, // 0..100，-1 表示未知/旧版未上报
+        val charging: Boolean = false,
     )
 
     /** 收到的视频来电邀请 */
@@ -118,6 +120,8 @@ class WalkieVideoEngine(
         val permanentMode: Boolean = false,       // 常开值守：屏幕常亮，可随时加入退出
         val localFrame: Bitmap? = null,
         val localFps: Int = 0,
+        val localBatteryPct: Int = -1,
+        val localCharging: Boolean = false,
         val remoteStreams: Map<String, RemoteStream> = emptyMap(),
         val activeRooms: List<VideoRoomInfo> = emptyList(),
         val peerPresences: Map<String, PeerVideoPresence> = emptyMap(),
@@ -144,6 +148,8 @@ class WalkieVideoEngine(
     private val peerPresences = ConcurrentHashMap<String, PeerVideoPresence>()
     private val roomsMap = ConcurrentHashMap<String, VideoRoomInfo>()
     private val streamFpsCounters = ConcurrentHashMap<String, Pair<Long, Int>>() // id -> (windowStart, count)
+    /** 远端设备真实电量与充电状态缓存（senderId -> Pair(batteryPct, charging)） */
+    private val peerBatteryMap = ConcurrentHashMap<String, Pair<Int, Boolean>>()
     /** 每个远端发送者最近一次收到 Wi-Fi 直连帧的时间戳（用于通道滞回锁定，防角标疯狂跳动） */
     private val lastWifiFrameAt = ConcurrentHashMap<String, Long>()
 
@@ -488,7 +494,12 @@ class WalkieVideoEngine(
         val mode = obj["mode"]?.jsonPrimitive?.content.orEmpty().ifBlank { MODE_GROUP }
         val permanent = obj["permanent"]?.jsonPrimitive?.content == "true"
         val targets = obj["targets"]?.jsonPrimitive?.content.orEmpty()
+        val batPct = obj["batteryPct"]?.jsonPrimitive?.content?.toIntOrNull() ?: -1
+        val isCharging = obj["charging"]?.jsonPrimitive?.content == "true"
         if (g != groupId || senderId.isBlank() || senderId == nodeId) return
+        if (batPct in 0..100) {
+            peerBatteryMap[senderId] = batPct to isCharging
+        }
         if (sigId.isNotBlank() && !seenSigIds.add(sigId)) return
         if (seenSigIds.size > 500) seenSigIds.clear()
 
@@ -636,12 +647,29 @@ class WalkieVideoEngine(
         }
     }
 
+    /** 读取本机真实系统电量百分比与充电状态（严禁假数据，读取失败返回 -1 to false） */
+    private fun readLocalBattery(): Pair<Int, Boolean> = runCatching {
+        val intent = context.registerReceiver(null, android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED))
+            ?: return@runCatching (-1 to false)
+        val level = intent.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1)
+        val scale = intent.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, -1)
+        val status = intent.getIntExtra(android.os.BatteryManager.EXTRA_STATUS, -1)
+        val pct = if (level >= 0 && scale > 0) ((level * 100f) / scale).toInt().coerceIn(0, 100) else -1
+        val charging = status == android.os.BatteryManager.BATTERY_STATUS_CHARGING ||
+            status == android.os.BatteryManager.BATTERY_STATUS_FULL
+        pct to charging
+    }.getOrDefault(-1 to false)
+
     private fun refreshRoomsAndPresences(now: Long) {
+        val (myBat, myCharging) = readLocalBattery()
         peerPresences.entries.removeIf { now - it.value.lastSeenAt > 12_000L }
         roomsMap.entries.removeIf { now - it.value.updatedAt > 15_000L }
-        // 清理超过 5 秒未更新画面的远端视频流
+        // 清理超过 5 秒未更新画面的远端视频流，并同步最新真实电量
         val curStreams = _state.value.remoteStreams
-        val aliveStreams = curStreams.filterValues { now - it.updatedAt <= 5_000L }
+        val aliveStreams = curStreams.filterValues { now - it.updatedAt <= 5_000L }.mapValues { (sid, s) ->
+            val bat = peerBatteryMap[sid]
+            if (bat != null) s.copy(batteryPct = bat.first, charging = bat.second) else s
+        }
         val hint = when {
             aliveStreams.values.any { it.channel == "Wi-Fi" } && aliveStreams.values.any { it.channel == "公网中转" } -> "Wi-Fi + 公网混合"
             aliveStreams.values.any { it.channel == "公网中转" } -> "公网中转"
@@ -650,6 +678,8 @@ class WalkieVideoEngine(
         }
         _state.update {
             it.copy(
+                localBatteryPct = myBat,
+                localCharging = myCharging,
                 activeRooms = roomsMap.values.sortedByDescending { r -> r.memberIds.size },
                 peerPresences = peerPresences.toMap(),
                 remoteStreams = aliveStreams,
@@ -666,6 +696,7 @@ class WalkieVideoEngine(
         permanent: Boolean,
         targetIds: String = "",
     ) {
+        val (myBat, myCharging) = readLocalBattery()
         val obj = buildJsonObject {
             put("g", groupId)
             put("sigId", UUID.randomUUID().toString().take(12))
@@ -677,6 +708,8 @@ class WalkieVideoEngine(
             put("mode", mode)
             put("permanent", permanent.toString())
             put("targets", targetIds)
+            put("batteryPct", myBat.toString())
+            put("charging", myCharging.toString())
         }.toString()
 
         // 1. 局域网 TCP 直连发送给已知邻居
@@ -785,6 +818,7 @@ class WalkieVideoEngine(
 
         _state.update { st ->
             val updated = st.remoteStreams.toMutableMap()
+            val bat = peerBatteryMap[senderId]
             updated[senderId] = RemoteStream(
                 senderId = senderId,
                 senderName = senderName,
@@ -792,6 +826,8 @@ class WalkieVideoEngine(
                 channel = channel,
                 fps = displayFps,
                 updatedAt = now,
+                batteryPct = bat?.first ?: -1,
+                charging = bat?.second ?: false,
             )
             st.copy(remoteStreams = updated)
         }
@@ -833,11 +869,13 @@ class WalkieVideoEngine(
             val isFlipped = flippedModels.any { Build.MODEL.contains(it, ignoreCase = true) }
             val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             val sizes = map?.getOutputSizes(ImageFormat.YUV_420_888) ?: emptyArray()
-            // 选用低分辨率 320x240 或最接近 360px 宽的尺寸，保证多路流畅不卡顿
-            val targetSize = sizes.filter { it.width in 240..480 && it.height in 180..360 }
-                .minByOrNull { kotlin.math.abs(it.width - 320) }
+            // 选用 480x360 ~ 640x480 清晰分辨率，在流畅与高清画质之间取得最佳平衡
+            val targetSize = sizes.filter { it.width in 400..640 && it.height in 280..480 }
+                .minByOrNull { kotlin.math.abs(it.width - 480) }
+                ?: sizes.filter { it.width in 320..640 }
+                    .minByOrNull { kotlin.math.abs(it.width - 480) }
                 ?: sizes.minByOrNull { it.width * it.height }
-                ?: Size(320, 240)
+                ?: Size(480, 360)
 
             val reader = ImageReader.newInstance(targetSize.width, targetSize.height, ImageFormat.YUV_420_888, 2)
             imageReader = reader
@@ -847,7 +885,7 @@ class WalkieVideoEngine(
                     val now = System.currentTimeMillis()
                     if (now - lastCaptureAtMs < 95L) return@setOnImageAvailableListener
                     lastCaptureAtMs = now
-                    val rawJpeg = yuv420ToJpeg(img, quality = 52) ?: return@setOnImageAvailableListener
+                    val rawJpeg = yuv420ToJpeg(img, quality = 68) ?: return@setOnImageAvailableListener
                     val rotated = rotateBitmapIfNeeded(rawJpeg, sensorOrientation, isFront, isFlipped)
                     if (rotated != null) {
                         txFrameCount++
@@ -949,7 +987,7 @@ class WalkieVideoEngine(
             }
         }
         val out = ByteArrayOutputStream()
-        bmp.compress(Bitmap.CompressFormat.JPEG, 52, out)
+        bmp.compress(Bitmap.CompressFormat.JPEG, 68, out)
         bmp to out.toByteArray()
     }.getOrNull()
 }

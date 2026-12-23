@@ -67,6 +67,8 @@ private data class VideoTileData(
     val channel: String,
     val fps: Int,
     val isLocal: Boolean,
+    val batteryPct: Int = -1,
+    val charging: Boolean = false,
 )
 
 /**
@@ -99,7 +101,15 @@ fun WalkieVideoRoomContent(
 
     var focusedTileId by remember { mutableStateOf<String?>(null) }
 
-    val tiles = remember(videoState.localFrame, videoState.localFps, videoState.remoteStreams, videoState.cameraEnabled, myName) {
+    val tiles = remember(
+        videoState.localFrame,
+        videoState.localFps,
+        videoState.localBatteryPct,
+        videoState.localCharging,
+        videoState.remoteStreams,
+        videoState.cameraEnabled,
+        myName,
+    ) {
         buildList {
             add(
                 VideoTileData(
@@ -109,6 +119,8 @@ fun WalkieVideoRoomContent(
                     channel = "本机预览",
                     fps = if (videoState.cameraEnabled) videoState.localFps else 0,
                     isLocal = true,
+                    batteryPct = videoState.localBatteryPct,
+                    charging = videoState.localCharging,
                 )
             )
             videoState.remoteStreams.values.sortedBy { it.senderName }.forEach { s ->
@@ -120,6 +132,8 @@ fun WalkieVideoRoomContent(
                         channel = s.channel,
                         fps = s.fps,
                         isLocal = false,
+                        batteryPct = s.batteryPct,
+                        charging = s.charging,
                     )
                 )
             }
@@ -313,7 +327,7 @@ private fun VideoTileCard(
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(12.dp))
-            .background(Color(0xFF1F2B37))
+            .background(Color(0xFF0A0E13))
             .border(
                 width = 1.5.dp,
                 color = if (tile.isLocal) Color(0xFF38BDF8) else Color(0xFF22C55E),
@@ -322,10 +336,11 @@ private fun VideoTileCard(
             .clickable { onClick() },
     ) {
         if (tile.bitmap != null) {
+            // 使用 ContentScale.Fit 保持全画幅完整显示，绝不裁剪左右画面
             Image(
                 bitmap = tile.bitmap.asImageBitmap(),
                 contentDescription = tile.title,
-                contentScale = ContentScale.Crop,
+                contentScale = ContentScale.Fit,
                 modifier = Modifier.fillMaxSize(),
             )
         } else {
@@ -354,6 +369,17 @@ private fun VideoTileCard(
             )
         }
 
+        // 右上角真实电量图标（电池内部显示百分比；充电中显示闪电图标+百分比）
+        if (tile.batteryPct in 0..100) {
+            BatteryBadge(
+                batteryPct = tile.batteryPct,
+                charging = tile.charging,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(6.dp),
+            )
+        }
+
         // 底部设备名条
         Box(
             modifier = Modifier
@@ -368,6 +394,66 @@ private fun VideoTileCard(
                 fontSize = 12.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+/** 电池电量角标：未充电时在电池内部显示百分比，充电中显示绿色充电图标与百分比 */
+@Composable
+private fun BatteryBadge(
+    batteryPct: Int,
+    charging: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val pct = batteryPct.coerceIn(0, 100)
+    val fillColor = when {
+        charging -> Color(0xFF22C55E)
+        pct <= 20 -> Color(0xFFEF4444)
+        pct <= 45 -> Color(0xFFF59E0B)
+        else -> Color(0xFF4ADE80)
+    }
+    Surface(
+        color = Color(0xAA000000),
+        shape = RoundedCornerShape(6.dp),
+        modifier = modifier,
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(28.dp)
+                    .height(14.dp)
+                    .clip(RoundedCornerShape(3.dp))
+                    .border(1.dp, Color(0xCCFFFFFF), RoundedCornerShape(3.dp))
+                    .background(Color(0x44000000)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.CenterStart)
+                        .fillMaxWidth(pct / 100f)
+                        .height(12.dp)
+                        .background(fillColor.copy(alpha = 0.78f)),
+                )
+                Text(
+                    text = if (charging) "⚡$pct" else "$pct%",
+                    color = Color.White,
+                    fontSize = 8.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                )
+            }
+            // 电池正极凸起头
+            Box(
+                modifier = Modifier
+                    .width(2.dp)
+                    .height(6.dp)
+                    .clip(RoundedCornerShape(topEnd = 1.dp, bottomEnd = 1.dp))
+                    .background(Color(0xCCFFFFFF)),
             )
         }
     }

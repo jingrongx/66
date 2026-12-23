@@ -23,8 +23,8 @@ object WalkieVideoProtocol {
     /** 单片载荷上限（字节），加上固定头后仍远低于 UDP MTU 1500 */
     const val MAX_CHUNK_BYTES = 1100
 
-    /** 单帧允许最大分片数（约 140KB），防异常包 OOM */
-    const val MAX_CHUNKS_PER_FRAME = 128
+    /** 单帧允许最大分片数（约 210KB），支持高清清晰画面不丢帧且防异常包 OOM */
+    const val MAX_CHUNKS_PER_FRAME = 192
 
     /** 呼叫模式 */
     const val MODE_SINGLE = "single"

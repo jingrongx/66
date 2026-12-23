@@ -60,10 +60,10 @@ class WalkieAudioProcessor(
     private var lastRemoteRms = 0f
 
     /**
-     * 一阶高通系数：cutoff ≈ 120Hz @ 16kHz（切除直流、喷麦风噪与低频发闷能量）
+     * 一阶高通系数：cutoff ≈ 140Hz @ 16kHz（彻底切除闷罐低频、直流与喷麦风噪）
      */
-    private val hpAlpha = (1f / (2f * Math.PI.toFloat() * 120f)) /
-        ((1f / (2f * Math.PI.toFloat() * 120f)) + (1f / sampleRate.toFloat()))
+    private val hpAlpha = (1f / (2f * Math.PI.toFloat() * 140f)) /
+        ((1f / (2f * Math.PI.toFloat() * 140f)) + (1f / sampleRate.toFloat()))
 
     /** 通知处理器本机刚播放了一帧远端语音（用于回声尾音抑制与 VOX 门限抬高） */
     fun markRemotePlayback(remotePcm: ByteArray, nowMs: Long = System.currentTimeMillis()) {
@@ -135,7 +135,7 @@ class WalkieAudioProcessor(
             txHp2PrevX = hp1
             txHp2PrevY = hp2
 
-            // 适度提升辅音清晰度（0.32 系数在 2~6kHz 带来约 +3dB~+4.5dB 清脆通透感）
+            // 明亮通透高频激励（0.52 系数在 2.5~7kHz 带来显著清脆存在感，告别发糊发闷）
             val bright = hp2 + TX_CLARITY_BOOST * (hp2 - txEmphPrevX)
             txEmphPrevX = hp2
 
@@ -230,8 +230,8 @@ class WalkieAudioProcessor(
             val hp = hpAlpha * (rxHpPrevY + s - rxHpPrevX)
             rxHpPrevX = s
             rxHpPrevY = hp
-            // 接收端轻度清晰度提亮 + 1.18 倍清晰响度余量，听起来干净通透不发闷
-            val bright = (hp + RX_CLARITY_BOOST * (hp - rxEmphPrevX)) * 1.18f
+            // 接收端明亮人声激励 + 1.22 倍清晰响度余量，声音干净明亮不发闷
+            val bright = (hp + RX_CLARITY_BOOST * (hp - rxEmphPrevX)) * 1.22f
             rxEmphPrevX = hp
             val v = softLimit(bright)
             val outS = (v * 32767f).toInt().coerceIn(-32768, 32767)
@@ -250,8 +250,8 @@ class WalkieAudioProcessor(
         const val TARGET_SPEECH_RMS = 0.24f
         const val MIN_AGC_GAIN = 0.55f
         const val MAX_AGC_GAIN = 3.2f
-        const val TX_CLARITY_BOOST = 0.32f
-        const val RX_CLARITY_BOOST = 0.16f
+        const val TX_CLARITY_BOOST = 0.52f
+        const val RX_CLARITY_BOOST = 0.28f
 
         /** 软限幅函数：0.78 以下线性无失真，超过部分平滑压缩绝不硬削波 */
         fun softLimit(x: Float): Float {
