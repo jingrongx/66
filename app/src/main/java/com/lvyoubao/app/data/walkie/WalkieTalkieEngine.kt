@@ -68,6 +68,8 @@ class WalkieTalkieEngine(private val context: Context) {
         val muted: Boolean = false,
         val relayEnabled: Boolean = true,
         val voxEnabled: Boolean = false,       // 声控免按（带 320ms 环形预录防吞头字）
+        val openMicEnabled: Boolean = false,   // 麦克风一直开启（视频常开自由麦）
+        val hostMuted: Boolean = false,        // 是否被视频房主静音
         val postRollMs: Int = DEFAULT_POST_ROLL_MS, // 松手延录毫秒数（0/300/500/800）
         val beepCueEnabled: Boolean = true,    // 麦克风就绪/结束短提示音
         val denoiseEnabled: Boolean = true,    // 降噪精修（高通/低通/软噪声门/RNNoise）
@@ -106,7 +108,9 @@ class WalkieTalkieEngine(private val context: Context) {
             localBroadcastsProvider = { cachedBroadcasts },
             peerIpsProvider = { peersMap.values.map { it.ip }.distinct() },
             internetRelay = internetRelay,
-        )
+        ).also { ve ->
+            ve.onHostMutedChanged = { muted -> setHostMuted(muted) }
+        }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -139,6 +143,7 @@ class WalkieTalkieEngine(private val context: Context) {
     private var rxPlayJob: Job? = null
     private var txJob: Job? = null
     private var voxJob: Job? = null
+    private var openMicJob: Job? = null
     @Volatile private var pttHeld = false
     @Volatile private var tailUntilMs = 0L
 
@@ -273,6 +278,7 @@ class WalkieTalkieEngine(private val context: Context) {
         }
         heartbeatJob?.cancel(); heartbeatJob = null
         voxJob?.cancel(); voxJob = null
+        openMicJob?.cancel(); openMicJob = null
         rxPlayJob?.cancel(); rxPlayJob = null
         rxAudioQueue.clear()
         udpRxJob?.cancel(); udpRxJob = null
@@ -526,13 +532,59 @@ class WalkieTalkieEngine(private val context: Context) {
 
     /** 开启/关闭声控免按（VOX）：带 320ms 环形预录缓冲，开口自动带上头音、停顿自动收尾 */
     fun setVoxEnabled(enabled: Boolean) {
+        if (enabled && _state.value.openMicEnabled) {
+            setOpenMicEnabled(false)
+        }
         _state.update { it.copy(voxEnabled = enabled) }
-        if (enabled && _state.value.running) {
+        if (enabled && _state.value.running && !_state.value.hostMuted) {
             startVoxLoop()
         } else {
             voxJob?.cancel()
             voxJob = null
-            if (!_state.value.transmitting) runCatching { WakeHub.setStandbyAllowed(true) }
+            if (!_state.value.transmitting && !_state.value.openMicEnabled) {
+                runCatching { WakeHub.setStandbyAllowed(true) }
+            }
+        }
+    }
+
+    /** 开启/关闭麦克风一直开启（常开自由麦，视频通话中可选择此模式） */
+    fun setOpenMicEnabled(enabled: Boolean) {
+        if (enabled && _state.value.voxEnabled) {
+            voxJob?.cancel()
+            voxJob = null
+            _state.update { it.copy(voxEnabled = false) }
+        }
+        _state.update { it.copy(openMicEnabled = enabled) }
+        if (enabled && _state.value.running && !_state.value.hostMuted) {
+            startOpenMicLoop()
+        } else {
+            openMicJob?.cancel()
+            openMicJob = null
+            if (!pttHeld && !_state.value.voxEnabled) {
+                _state.update { it.copy(transmitting = false, tailHolding = false, txLevel = 0f) }
+                runCatching { WakeHub.setStandbyAllowed(true) }
+            }
+        }
+    }
+
+    /** 房主控麦状态同步：被静音时立刻停录并阻断发声；解除静音后按所选模式自动恢复 */
+    fun setHostMuted(muted: Boolean) {
+        val prev = _state.value.hostMuted
+        if (prev == muted) return
+        _state.update { it.copy(hostMuted = muted) }
+        if (muted) {
+            pttHeld = false
+            tailUntilMs = 0L
+            voxJob?.cancel(); voxJob = null
+            openMicJob?.cancel(); openMicJob = null
+            _state.update { it.copy(transmitting = false, tailHolding = false, txLevel = 0f) }
+            // 被房主静音后释放麦克风，允许继续呼唤小源问答
+            runCatching { WakeHub.setStandbyAllowed(true) }
+        } else if (_state.value.running) {
+            when {
+                _state.value.openMicEnabled -> startOpenMicLoop()
+                _state.value.voxEnabled -> startVoxLoop()
+            }
         }
     }
 
@@ -954,6 +1006,10 @@ class WalkieTalkieEngine(private val context: Context) {
     fun startTalk() {
         val st = _state.value
         if (!st.running) return
+        if (st.hostMuted) {
+            _state.update { it.copy(error = "已被房主静音，等待房主开启麦克风") }
+            return
+        }
         pttHeld = true
         tailUntilMs = 0L
         if (st.transmitting) {
@@ -1012,7 +1068,9 @@ class WalkieTalkieEngine(private val context: Context) {
             emitAudioEnd()
             if (_state.value.beepCueEnabled) playCueTone(freqHz = 620.0, durationMs = 55)
             _state.update { it.copy(transmitting = false, tailHolding = false, txLevel = 0f) }
-            if (!_state.value.voxEnabled) runCatching { WakeHub.setStandbyAllowed(true) }
+            if (!_state.value.voxEnabled && !_state.value.openMicEnabled) {
+                runCatching { WakeHub.setStandbyAllowed(true) }
+            }
         }
     }
 
@@ -1051,7 +1109,7 @@ class WalkieTalkieEngine(private val context: Context) {
             var lastVoiceAt = 0L
             runCatching {
                 rec.startRecording()
-                while (isActive && _state.value.running && _state.value.voxEnabled) {
+                while (isActive && _state.value.running && _state.value.voxEnabled && !_state.value.hostMuted) {
                     if (pttHeld) {
                         delay(40)
                         continue
@@ -1106,6 +1164,59 @@ class WalkieTalkieEngine(private val context: Context) {
             runCatching { rec.release() }
             releaseAudioEffects(effects)
             _state.update { it.copy(transmitting = false, tailHolding = false, txLevel = 0f) }
+        }
+    }
+
+    /** 麦克风一直开启（常开自由麦）循环：持续采集并走硬件 AEC/NS + 降噪防啸叫发送 */
+    @SuppressLint("MissingPermission")
+    private fun startOpenMicLoop() {
+        openMicJob?.cancel()
+        openMicJob = scope.launch {
+            runCatching { WakeHub.setStandbyAllowed(false) }
+            val created = createWalkieAudioRecord()
+            if (created == null) {
+                _state.update { it.copy(openMicEnabled = false, error = "常开麦克风启动失败，请检查录音权限") }
+                if (!_state.value.voxEnabled) runCatching { WakeHub.setStandbyAllowed(true) }
+                return@launch
+            }
+            val (rec, effects) = created
+            val hasHwNs = effects.second?.enabled == true
+            val rnSession = if (_state.value.denoiseEnabled && !hasHwNs) RnNoise.createSession() else null
+            val buf = ByteArray(FRAME_BYTES)
+            var sentAny = false
+            runCatching {
+                rec.startRecording()
+                _state.update { it.copy(transmitting = true, tailHolding = false, error = null) }
+                while (isActive && _state.value.running && _state.value.openMicEnabled && !_state.value.hostMuted) {
+                    val read = rec.read(buf, 0, buf.size)
+                    if (read <= 0) continue
+                    val raw = if (read == buf.size) buf.copyOf() else buf.copyOf(read)
+                    val now = System.currentTimeMillis()
+                    val cur = _state.value
+                    val denoised = if (cur.denoiseEnabled) applyRnNoise(rnSession, raw) else raw
+                    val frame = audioProcessor.processTx(
+                        pcm = denoised,
+                        enabled = cur.denoiseEnabled,
+                        strongAntiHowling = cur.antiHowlingEnabled,
+                        nowMs = now,
+                    )
+                    val level = computeRmsLevel(frame)
+                    _state.update { it.copy(transmitting = true, txLevel = level) }
+                    emitAudioFrame(frame)
+                    sentAny = true
+                }
+            }
+            if (sentAny) emitAudioEnd()
+            runCatching { rnSession?.close() }
+            runCatching { rec.stop() }
+            runCatching { rec.release() }
+            releaseAudioEffects(effects)
+            if (!pttHeld) {
+                _state.update { it.copy(transmitting = false, tailHolding = false, txLevel = 0f) }
+            }
+            if (!_state.value.voxEnabled && !_state.value.openMicEnabled) {
+                runCatching { WakeHub.setStandbyAllowed(true) }
+            }
         }
     }
 

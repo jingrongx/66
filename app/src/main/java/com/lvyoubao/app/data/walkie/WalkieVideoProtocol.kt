@@ -37,6 +37,18 @@ object WalkieVideoProtocol {
     const val SIG_LEAVE = "leave"       // 退出房间（不影响其他人继续视频）
     const val SIG_STATE = "state"       // 周期性广播房间存活状态（支持随时加入 & 占线识别）
     const val SIG_BUSY = "busy"         // 被叫回复占线（含所在房间 ID）
+    const val SIG_MIC_CTRL = "mic_ctrl" // 房主控麦信令（全员静音 / 解除全员静音 / 单人静音或开麦）
+
+    /** 视频通话麦克风模式 */
+    const val MIC_MODE_PTT = "ptt"      // 按住说话（默认，不占麦，可正常呼唤小源问答）
+    const val MIC_MODE_VOX = "vox"      // 说话触发（声控免按，开口自动发声）
+    const val MIC_MODE_OPEN = "open"    // 麦克风一直开启（常开自由麦）
+
+    /** 房主控麦动作 */
+    const val MIC_ACTION_MUTE_ALL = "mute_all"
+    const val MIC_ACTION_UNMUTE_ALL = "unmute_all"
+    const val MIC_ACTION_MUTE_ONE = "mute_one"
+    const val MIC_ACTION_UNMUTE_ONE = "unmute_one"
 
     /** 占线判断结果 */
     sealed class BusyStatus {
@@ -45,16 +57,94 @@ object WalkieVideoProtocol {
         data class BusyOtherRoom(val roomId: String, val roomName: String) : BusyStatus()
     }
 
+    /** 房主控麦状态快照 */
+    data class MicControlState(
+        val allMuted: Boolean = false,
+        val mutedIds: Set<String> = emptySet(),
+        val unmutedIds: Set<String> = emptySet(),
+    )
+
     /** 活跃视频房间信息 */
     data class VideoRoomInfo(
         val roomId: String,
         val roomName: String,
         val mode: String,
         val permanent: Boolean = false,
+        val hostId: String = "",
+        val allMuted: Boolean = false,
+        val mutedIds: Set<String> = emptySet(),
+        val unmutedIds: Set<String> = emptySet(),
         val memberIds: Set<String> = emptySet(),
         val memberNames: Map<String, String> = emptyMap(),
         val updatedAt: Long = System.currentTimeMillis(),
     )
+
+    /** 规范化麦克风模式（未知值回退为按住说话，保证安全不误占麦） */
+    fun normalizeMicMode(mode: String): String = when (mode) {
+        MIC_MODE_VOX -> MIC_MODE_VOX
+        MIC_MODE_OPEN -> MIC_MODE_OPEN
+        else -> MIC_MODE_PTT
+    }
+
+    /** 无论是否为常开房间，只要所有成员都已退出即应销毁该房间 */
+    fun shouldRemoveRoom(memberIds: Set<String>): Boolean = memberIds.isEmpty()
+
+    /**
+     * 确定房间房主 ID：原房主仍在房间内则保留；否则按成员 ID 字典序选举接任房主，
+     * 保证多端在无中心情况下得到完全一致的房主结果。
+     */
+    fun resolveHostId(currentHostId: String, memberIds: Set<String>): String {
+        if (currentHostId.isNotBlank() && currentHostId in memberIds) return currentHostId
+        return memberIds.minOrNull().orEmpty()
+    }
+
+    /**
+     * 判定某位成员当前是否被房主静音：
+     * - 房主本人不会被全员静音逻辑锁死；
+     * - 在 `unmutedIds`（房主显式允许开麦）中的成员 -> 不静音；
+     * - 在 `mutedIds`（房主显式静音）中的成员 -> 静音；
+     * - 否则遵循 `allMuted` 全局开关。
+     */
+    fun isMemberHostMuted(
+        hostId: String,
+        memberId: String,
+        allMuted: Boolean,
+        mutedIds: Set<String>,
+        unmutedIds: Set<String>,
+    ): Boolean {
+        if (memberId.isBlank()) return false
+        if (hostId.isNotBlank() && memberId == hostId) return false
+        if (memberId in unmutedIds) return false
+        if (memberId in mutedIds) return true
+        return allMuted
+    }
+
+    /** 应用一次房主控麦操作，返回新的控麦状态快照 */
+    fun applyMicControl(
+        current: MicControlState,
+        action: String,
+        targetId: String = "",
+    ): MicControlState = when (action) {
+        MIC_ACTION_MUTE_ALL -> MicControlState(
+            allMuted = true,
+            mutedIds = emptySet(),
+            unmutedIds = emptySet(),
+        )
+        MIC_ACTION_UNMUTE_ALL -> MicControlState(
+            allMuted = false,
+            mutedIds = emptySet(),
+            unmutedIds = emptySet(),
+        )
+        MIC_ACTION_MUTE_ONE -> if (targetId.isBlank()) current else current.copy(
+            mutedIds = current.mutedIds + targetId,
+            unmutedIds = current.unmutedIds - targetId,
+        )
+        MIC_ACTION_UNMUTE_ONE -> if (targetId.isBlank()) current else current.copy(
+            mutedIds = current.mutedIds - targetId,
+            unmutedIds = current.unmutedIds + targetId,
+        )
+        else -> current
+    }
 
     /** 远端节点视频状态（用于占线识别与列表展示） */
     data class PeerVideoPresence(

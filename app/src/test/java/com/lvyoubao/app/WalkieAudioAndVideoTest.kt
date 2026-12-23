@@ -218,4 +218,53 @@ class WalkieAudioAndVideoTest {
         assertNotNull("超时重连后新设备画面必须自动恢复", afterTimeout)
         assertArrayEquals(newFrame, afterTimeout)
     }
+
+    @Test
+    fun `所有成员退出后无论是否常开房间都必须立即销毁`() {
+        assertTrue(WalkieVideoProtocol.shouldRemoveRoom(emptySet()))
+        assertEquals(false, WalkieVideoProtocol.shouldRemoveRoom(setOf("nodeA")))
+        assertEquals(false, WalkieVideoProtocol.shouldRemoveRoom(setOf("nodeA", "nodeB")))
+    }
+
+    @Test
+    fun `房主控麦支持一键全员静音解除全员静音及给指定人开麦`() {
+        val host = "host_1"
+        val p1 = "peer_1"
+        val p2 = "peer_2"
+
+        // 1. 房主自动选举：原房主在则保留；退出后按字典序选举
+        assertEquals(host, WalkieVideoProtocol.resolveHostId(host, setOf(host, p1, p2)))
+        assertEquals(p1, WalkieVideoProtocol.resolveHostId(host, setOf(p1, p2)))
+        assertEquals("", WalkieVideoProtocol.resolveHostId(host, emptySet()))
+
+        // 2. 初始无静音
+        var ctrl = WalkieVideoProtocol.MicControlState()
+        assertEquals(false, WalkieVideoProtocol.isMemberHostMuted(host, p1, ctrl.allMuted, ctrl.mutedIds, ctrl.unmutedIds))
+
+        // 3. 房主一键全员静音：房主本人不被锁死，其他成员全部静音
+        ctrl = WalkieVideoProtocol.applyMicControl(ctrl, WalkieVideoProtocol.MIC_ACTION_MUTE_ALL)
+        assertEquals(false, WalkieVideoProtocol.isMemberHostMuted(host, host, ctrl.allMuted, ctrl.mutedIds, ctrl.unmutedIds))
+        assertTrue(WalkieVideoProtocol.isMemberHostMuted(host, p1, ctrl.allMuted, ctrl.mutedIds, ctrl.unmutedIds))
+        assertTrue(WalkieVideoProtocol.isMemberHostMuted(host, p2, ctrl.allMuted, ctrl.mutedIds, ctrl.unmutedIds))
+
+        // 4. 全员静音状态下给指定人 p1 开麦：仅 p1 可发言，p2 仍静音
+        ctrl = WalkieVideoProtocol.applyMicControl(ctrl, WalkieVideoProtocol.MIC_ACTION_UNMUTE_ONE, p1)
+        assertEquals(false, WalkieVideoProtocol.isMemberHostMuted(host, p1, ctrl.allMuted, ctrl.mutedIds, ctrl.unmutedIds))
+        assertTrue(WalkieVideoProtocol.isMemberHostMuted(host, p2, ctrl.allMuted, ctrl.mutedIds, ctrl.unmutedIds))
+
+        // 5. 再对 p1 单独静音
+        ctrl = WalkieVideoProtocol.applyMicControl(ctrl, WalkieVideoProtocol.MIC_ACTION_MUTE_ONE, p1)
+        assertTrue(WalkieVideoProtocol.isMemberHostMuted(host, p1, ctrl.allMuted, ctrl.mutedIds, ctrl.unmutedIds))
+
+        // 6. 解除全员静音：所有成员恢复可发言
+        ctrl = WalkieVideoProtocol.applyMicControl(ctrl, WalkieVideoProtocol.MIC_ACTION_UNMUTE_ALL)
+        assertEquals(false, WalkieVideoProtocol.isMemberHostMuted(host, p1, ctrl.allMuted, ctrl.mutedIds, ctrl.unmutedIds))
+        assertEquals(false, WalkieVideoProtocol.isMemberHostMuted(host, p2, ctrl.allMuted, ctrl.mutedIds, ctrl.unmutedIds))
+
+        // 7. 麦克风模式规范化（未知值安全回退为按住说话，保障小源可唤醒）
+        assertEquals(WalkieVideoProtocol.MIC_MODE_PTT, WalkieVideoProtocol.normalizeMicMode("ptt"))
+        assertEquals(WalkieVideoProtocol.MIC_MODE_VOX, WalkieVideoProtocol.normalizeMicMode("vox"))
+        assertEquals(WalkieVideoProtocol.MIC_MODE_OPEN, WalkieVideoProtocol.normalizeMicMode("open"))
+        assertEquals(WalkieVideoProtocol.MIC_MODE_PTT, WalkieVideoProtocol.normalizeMicMode("unknown"))
+    }
 }

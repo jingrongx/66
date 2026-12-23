@@ -78,6 +78,7 @@ private data class VideoTileData(
     val batteryPct: Int = -1,
     val charging: Boolean = false,
     val isSpeaking: Boolean = false,
+    val hostMuted: Boolean = false,
 )
 
 /**
@@ -97,6 +98,10 @@ fun WalkieVideoRoomContent(
     onRotateCamera: () -> Unit,
     onToggleMirror: () -> Unit,
     onTogglePermanent: (Boolean) -> Unit,
+    onMicModeChange: (String) -> Unit,
+    onMuteAll: () -> Unit,
+    onUnmuteAll: () -> Unit,
+    onToggleMemberMute: (targetId: String, muted: Boolean) -> Unit,
     onStartAudioTalk: () -> Unit,
     onStopAudioTalk: () -> Unit,
     onLeaveRoom: () -> Unit,
@@ -133,7 +138,8 @@ fun WalkieVideoRoomContent(
                     isLocal = true,
                     batteryPct = videoState.localBatteryPct,
                     charging = videoState.localCharging,
-                    isSpeaking = transmittingAudio,
+                    isSpeaking = transmittingAudio && !videoState.hostMutedMe,
+                    hostMuted = videoState.hostMutedMe,
                 )
             )
             videoState.remoteStreams.values.sortedBy { it.senderName }.forEach { s ->
@@ -148,6 +154,7 @@ fun WalkieVideoRoomContent(
                         batteryPct = s.batteryPct,
                         charging = s.charging,
                         isSpeaking = !activeSpeakerName.isNullOrBlank() && s.senderName == activeSpeakerName,
+                        hostMuted = s.hostMuted,
                     )
                 )
             }
@@ -179,6 +186,8 @@ fun WalkieVideoRoomContent(
                     if (focusedTile != null) {
                         VideoTileCard(
                             tile = focusedTile,
+                            canHostControl = videoState.isHost && !focusedTile.isLocal,
+                            onToggleMute = { onToggleMemberMute(focusedTile.id, !focusedTile.hostMuted) },
                             modifier = Modifier.fillMaxSize(),
                             onClick = { focusedTileId = null },
                         )
@@ -199,6 +208,8 @@ fun WalkieVideoRoomContent(
                             items(tiles, key = { it.id }) { tile ->
                                 VideoTileCard(
                                     tile = tile,
+                                    canHostControl = videoState.isHost && !tile.isLocal,
+                                    onToggleMute = { onToggleMemberMute(tile.id, !tile.hostMuted) },
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .aspectRatio(4f / 3f),
@@ -217,38 +228,78 @@ fun WalkieVideoRoomContent(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .weight(1.6f)
-                            .height(34.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(if (transmittingAudio) Color(0xFF2E7D32) else Color(0xFF0B7285))
-                            .pointerInput(Unit) {
-                                awaitEachGesture {
-                                    awaitFirstDown()
-                                    onStartAudioTalk()
-                                    waitForUpOrCancellation()
-                                    onStopAudioTalk()
-                                }
+                    if (videoState.micMode == WalkieVideoProtocol.MIC_MODE_PTT) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1.5f)
+                                .height(34.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(
+                                    when {
+                                        videoState.hostMutedMe -> Color(0xFF475569)
+                                        transmittingAudio -> Color(0xFF2E7D32)
+                                        else -> Color(0xFF0B7285)
+                                    },
+                                )
+                                .pointerInput(videoState.hostMutedMe) {
+                                    if (videoState.hostMutedMe) return@pointerInput
+                                    awaitEachGesture {
+                                        awaitFirstDown()
+                                        onStartAudioTalk()
+                                        waitForUpOrCancellation()
+                                        onStopAudioTalk()
+                                    }
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = when {
+                                    videoState.hostMutedMe -> "被静音"
+                                    transmittingAudio -> "松开结束"
+                                    else -> "按住说"
+                                },
+                                color = Color.White,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 10.sp,
+                                maxLines = 1,
+                            )
+                        }
+                    } else {
+                        TinyVideoChip(
+                            label = when {
+                                videoState.hostMutedMe -> "被静音"
+                                videoState.micMode == WalkieVideoProtocol.MIC_MODE_OPEN -> "常开中"
+                                else -> "声控中"
                             },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = if (transmittingAudio) "松开结束" else "按住说话",
-                            color = Color.White,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 11.sp,
-                            maxLines = 1,
+                            bgColor = if (videoState.hostMutedMe) Color(0xFF475569) else Color(0xFF2E7D32),
+                            onClick = { onMicModeChange(WalkieVideoProtocol.MIC_MODE_PTT) },
+                        )
+                    }
+                    TinyVideoChip(
+                        label = when (videoState.micMode) {
+                            WalkieVideoProtocol.MIC_MODE_PTT -> "麦:按"
+                            WalkieVideoProtocol.MIC_MODE_VOX -> "麦:触"
+                            else -> "麦:开"
+                        },
+                        bgColor = if (videoState.micMode == WalkieVideoProtocol.MIC_MODE_PTT) Color(0xFF26323E) else Color(0xFF0E7490),
+                        onClick = {
+                            val next = when (videoState.micMode) {
+                                WalkieVideoProtocol.MIC_MODE_PTT -> WalkieVideoProtocol.MIC_MODE_VOX
+                                WalkieVideoProtocol.MIC_MODE_VOX -> WalkieVideoProtocol.MIC_MODE_OPEN
+                                else -> WalkieVideoProtocol.MIC_MODE_PTT
+                            }
+                            onMicModeChange(next)
+                        },
+                    )
+                    if (videoState.isHost) {
+                        TinyVideoChip(
+                            label = if (videoState.allMuted) "全开" else "全静",
+                            bgColor = if (videoState.allMuted) Color(0xFFB45309) else Color(0xFF334155),
+                            onClick = { if (videoState.allMuted) onUnmuteAll() else onMuteAll() },
                         )
                     }
                     TinyVideoChip(if (videoState.cameraEnabled) "关镜" else "开镜", onClick = onToggleCamera)
                     TinyVideoChip("转${videoState.manualRotationDeg}°", onClick = onRotateCamera)
-                    TinyVideoChip(if (videoState.manualMirror) "已翻" else "镜像", onClick = onToggleMirror)
-                    TinyVideoChip(
-                        if (videoState.permanentMode) "常开" else "普通",
-                        bgColor = if (videoState.permanentMode) Color(0xFF0E7490) else Color(0xFF26323E),
-                        onClick = { onTogglePermanent(!videoState.permanentMode) },
-                    )
                     TinyVideoChip("退出", bgColor = Color(0xFFD32F2F), onClick = onLeaveRoom)
                 }
             }
@@ -284,7 +335,8 @@ fun WalkieVideoRoomContent(
                     )
                     Text(
                         text = "${tiles.size} 路画面 · ${videoState.transportHint}" +
-                            if (videoState.permanentMode) " · 常开值守中" else "",
+                            (if (videoState.isHost) " · 房主" else "") +
+                            (if (videoState.permanentMode) " · 常开值守中" else ""),
                         color = Color(0xFF9EB4C8),
                         fontSize = 12.sp,
                     )
@@ -314,6 +366,8 @@ fun WalkieVideoRoomContent(
             if (focusedTile != null) {
                 VideoTileCard(
                     tile = focusedTile,
+                    canHostControl = videoState.isHost && !focusedTile.isLocal,
+                    onToggleMute = { onToggleMemberMute(focusedTile.id, !focusedTile.hostMuted) },
                     modifier = Modifier.fillMaxSize(),
                     onClick = { focusedTileId = null },
                 )
@@ -328,6 +382,8 @@ fun WalkieVideoRoomContent(
                     items(tiles, key = { it.id }) { tile ->
                         VideoTileCard(
                             tile = tile,
+                            canHostControl = videoState.isHost && !tile.isLocal,
+                            onToggleMute = { onToggleMemberMute(tile.id, !tile.hostMuted) },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .aspectRatio(if (tiles.size == 1) 3f / 4f else 4f / 3f),
@@ -402,29 +458,136 @@ fun WalkieVideoRoomContent(
                     }
                 }
 
-                // 视频通话中按住说话（走防啸叫降噪对讲通道）
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(48.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(if (transmittingAudio) Color(0xFF2E7D32) else Color(0xFF0B7285))
-                        .pointerInput(Unit) {
-                            awaitEachGesture {
-                                awaitFirstDown()
-                                onStartAudioTalk()
-                                waitForUpOrCancellation()
-                                onStopAudioTalk()
-                            }
-                        },
-                    contentAlignment = Alignment.Center,
+                // 房主一键控麦（仅房主可见：一键全员静音 / 解除全员静音）
+                if (videoState.isHost) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Button(
+                            onClick = { if (videoState.allMuted) onUnmuteAll() else onMuteAll() },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (videoState.allMuted) Color(0xFFB45309) else Color(0xFF334155),
+                            ),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = if (videoState.allMuted) "已全员静音 · 点击解除全员静音" else "房主控麦：一键全员静音（点成员卡片可单独开麦）",
+                                color = Color.White,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+
+                // 麦克风模式 3 选 1：按住说话 / 说话触发 / 麦克风常开
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = if (transmittingAudio) "正在说话…（松开结束）" else "按住说话（降噪防啸叫）",
-                        color = Color.White,
-                        fontWeight = FontWeight.Medium,
-                        fontSize = 14.sp,
+                    MicModeChip(
+                        label = "按住说话",
+                        selected = videoState.micMode == WalkieVideoProtocol.MIC_MODE_PTT,
+                        onClick = { onMicModeChange(WalkieVideoProtocol.MIC_MODE_PTT) },
+                        modifier = Modifier.weight(1f),
                     )
+                    MicModeChip(
+                        label = "说话触发",
+                        selected = videoState.micMode == WalkieVideoProtocol.MIC_MODE_VOX,
+                        onClick = { onMicModeChange(WalkieVideoProtocol.MIC_MODE_VOX) },
+                        modifier = Modifier.weight(1f),
+                    )
+                    MicModeChip(
+                        label = "一直开启",
+                        selected = videoState.micMode == WalkieVideoProtocol.MIC_MODE_OPEN,
+                        onClick = { onMicModeChange(WalkieVideoProtocol.MIC_MODE_OPEN) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+
+                // 底部麦克风操作条：按当前模式展示
+                if (videoState.hostMutedMe) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0xFF475569)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "已被房主静音，等待房主开启麦克风（仍可唤小源）",
+                            color = Color(0xFFE2E8F0),
+                            fontWeight = FontWeight.Medium,
+                            fontSize = 13.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                } else when (videoState.micMode) {
+                    WalkieVideoProtocol.MIC_MODE_VOX -> {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (transmittingAudio) Color(0xFF2E7D32) else Color(0xFF0E7490)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = if (transmittingAudio) "检测到说话 · 正在发送（防啸叫）" else "说话触发中 · 开口自动发声",
+                                color = Color.White,
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 14.sp,
+                            )
+                        }
+                    }
+                    WalkieVideoProtocol.MIC_MODE_OPEN -> {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Color(0xFF15803D)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "麦克风一直开启中（降噪防啸叫）",
+                                color = Color.White,
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 14.sp,
+                            )
+                        }
+                    }
+                    else -> {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (transmittingAudio) Color(0xFF2E7D32) else Color(0xFF0B7285))
+                                .pointerInput(Unit) {
+                                    awaitEachGesture {
+                                        awaitFirstDown()
+                                        onStartAudioTalk()
+                                        waitForUpOrCancellation()
+                                        onStopAudioTalk()
+                                    }
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = if (transmittingAudio) "正在说话…（松开结束）" else "按住说话（松开可唤小源问答）",
+                                color = Color.White,
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 14.sp,
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -458,9 +621,41 @@ private fun TinyVideoChip(
 }
 
 @Composable
+private fun MicModeChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .height(34.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (selected) Color(0xFF0B7285) else Color(0xFF26323E))
+            .border(
+                width = 1.dp,
+                color = if (selected) Color(0xFF38BDF8) else Color(0xFF334155),
+                shape = RoundedCornerShape(8.dp),
+            )
+            .clickable { onClick() },
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            color = if (selected) Color.White else Color(0xFFCBD5E1),
+            fontSize = 12.sp,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
 private fun VideoTileCard(
     tile: VideoTileData,
     modifier: Modifier = Modifier,
+    canHostControl: Boolean = false,
+    onToggleMute: () -> Unit = {},
     onClick: () -> Unit,
 ) {
     // 说话人高亮呼吸脉冲动效：仅在真实说话时激活，边框与发光柔和高亮
@@ -571,7 +766,30 @@ private fun VideoTileCard(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            if (tile.isSpeaking) {
+            if (canHostControl) {
+                Surface(
+                    color = if (tile.hostMuted) Color(0xFFD97706) else Color(0xCC334155),
+                    shape = RoundedCornerShape(6.dp),
+                    modifier = Modifier.clickable { onToggleMute() },
+                ) {
+                    Text(
+                        text = if (tile.hostMuted) "开麦" else "静音",
+                        color = Color.White,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                }
+            } else if (tile.hostMuted) {
+                Text(
+                    text = "已静音",
+                    color = Color(0xFFFDE68A),
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                )
+            } else if (tile.isSpeaking) {
                 Text(
                     text = "说话中",
                     color = Color(0xFFDCFCE7),

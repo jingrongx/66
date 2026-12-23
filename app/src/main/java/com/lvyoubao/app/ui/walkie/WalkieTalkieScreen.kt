@@ -518,9 +518,46 @@ fun WalkieTalkieScreen(
                         Toast.makeText(context, if (nextMirror) "已开启额外水平镜像并保存" else "已恢复默认镜像并保存", Toast.LENGTH_SHORT).show()
                     },
                     onTogglePermanent = { engine.videoEngine.setPermanentMode(it) },
+                    onMicModeChange = { nextMode ->
+                        if (nextMode != com.lvyoubao.app.data.walkie.WalkieVideoProtocol.MIC_MODE_PTT) {
+                            val hasMic = ContextCompat.checkSelfPermission(
+                                context,
+                                Manifest.permission.RECORD_AUDIO,
+                            ) == PackageManager.PERMISSION_GRANTED
+                            if (!hasMic) {
+                                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                return@WalkieVideoRoomContent
+                            }
+                        }
+                        engine.videoEngine.setMicMode(nextMode)
+                        when (nextMode) {
+                            com.lvyoubao.app.data.walkie.WalkieVideoProtocol.MIC_MODE_VOX -> {
+                                engine.setOpenMicEnabled(false)
+                                engine.setVoxEnabled(true)
+                            }
+                            com.lvyoubao.app.data.walkie.WalkieVideoProtocol.MIC_MODE_OPEN -> {
+                                engine.setVoxEnabled(false)
+                                engine.setOpenMicEnabled(true)
+                            }
+                            else -> {
+                                engine.setOpenMicEnabled(false)
+                                engine.setVoxEnabled(false)
+                            }
+                        }
+                    },
+                    onMuteAll = { engine.videoEngine.muteAllMembers() },
+                    onUnmuteAll = { engine.videoEngine.unmuteAllMembers() },
+                    onToggleMemberMute = { targetId, muted ->
+                        engine.videoEngine.setMemberMicMuted(targetId, muted)
+                    },
                     onStartAudioTalk = { engine.startTalk() },
                     onStopAudioTalk = { engine.stopTalk() },
                     onLeaveRoom = {
+                        engine.setOpenMicEnabled(false)
+                        if (videoState.micMode != com.lvyoubao.app.data.walkie.WalkieVideoProtocol.MIC_MODE_PTT) {
+                            engine.setVoxEnabled(false)
+                            engine.videoEngine.setMicMode(com.lvyoubao.app.data.walkie.WalkieVideoProtocol.MIC_MODE_PTT)
+                        }
                         engine.videoEngine.leaveRoom()
                         page = WalkiePage.CALL
                     },
