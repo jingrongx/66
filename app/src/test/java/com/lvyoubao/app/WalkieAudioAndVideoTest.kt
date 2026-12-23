@@ -1,0 +1,139 @@
+package com.lvyoubao.app
+
+import com.lvyoubao.app.data.walkie.WalkieAudioProcessor
+import com.lvyoubao.app.data.walkie.WalkieTalkieProtocol
+import com.lvyoubao.app.data.walkie.WalkieVideoProtocol
+import com.lvyoubao.app.data.walkie.WalkieVideoProtocol.BusyStatus
+import com.lvyoubao.app.data.walkie.WalkieVideoProtocol.FrameAssembler
+import com.lvyoubao.app.data.walkie.WalkieVideoProtocol.PeerVideoPresence
+import kotlin.math.PI
+import kotlin.math.sin
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class WalkieAudioAndVideoTest {
+
+    private fun pcmFromFloats(samples: FloatArray): ByteArray {
+        val out = ByteArray(samples.size * 2)
+        for (i in samples.indices) {
+            val s = (samples[i] * 32767f).toInt().coerceIn(-32768, 32767)
+            out[i * 2] = (s and 0xFF).toByte()
+            out[i * 2 + 1] = ((s shr 8) and 0xFF).toByte()
+        }
+        return out
+    }
+
+    private fun sineWave(freqHz: Double, amp: Float, samples: Int = WalkieTalkieProtocol.FRAME_SAMPLES, dcOffset: Float = 0f): ByteArray {
+        val arr = FloatArray(samples) { i ->
+            dcOffset + amp * sin(2.0 * PI * freqHz * i / WalkieTalkieProtocol.SAMPLE_RATE).toFloat()
+        }
+        return pcmFromFloats(arr)
+    }
+
+    @Test
+    fun `软噪声门显著压制微弱沙沙底噪并保留正常人声`() {
+        val proc = WalkieAudioProcessor()
+        val lowNoise = sineWave(freqHz = 2500.0, amp = 0.008f)
+        var lastNoiseRms = 1f
+        repeat(6) {
+            val processed = proc.processTx(lowNoise, enabled = true, strongAntiHowling = true, nowMs = 1000L + it * 40L)
+            lastNoiseRms = WalkieAudioProcessor.computeRms(processed)
+        }
+        val origNoiseRms = WalkieAudioProcessor.computeRms(lowNoise)
+        assertTrue("底噪应被软噪声门大幅压低 orig=$origNoiseRms after=$lastNoiseRms", lastNoiseRms < origNoiseRms * 0.45f)
+
+        val speech = sineWave(freqHz = 600.0, amp = 0.35f)
+        val outSpeech = proc.processTx(speech, enabled = true, strongAntiHowling = true, nowMs = 2000L)
+        val speechRms = WalkieAudioProcessor.computeRms(outSpeech)
+        assertTrue("正常人声能量应清晰保留 rms=$speechRms", speechRms > 0.16f)
+    }
+
+    @Test
+    fun `远端播放保护窗口抬高VOX门槛并有效抑制近端回声`() {
+        val proc = WalkieAudioProcessor()
+        val base = proc.effectiveVoxThreshold(0.18f, nowMs = 1000L)
+        assertEquals(0.18f, base, 0.001f)
+
+        val remote = sineWave(freqHz = 500.0, amp = 0.4f)
+        proc.markRemotePlayback(remote, nowMs = 2000L)
+        assertTrue(proc.isEchoGuardActive(nowMs = 2150L))
+        val guarded = proc.effectiveVoxThreshold(0.18f, nowMs = 2150L)
+        assertTrue("远端发声时 VOX 门限必须抬高以防啸叫 base=$base guarded=$guarded", guarded > base + 0.2f)
+
+        // 过期后恢复正常门槛
+        val recovered = proc.effectiveVoxThreshold(0.18f, nowMs = 3000L)
+        assertEquals(0.18f, recovered, 0.001f)
+    }
+
+    @Test
+    fun `高频啸叫持续多帧时触发增益压制`() {
+        val proc = WalkieAudioProcessor()
+        val howl = sineWave(freqHz = 3200.0, amp = 0.65f)
+        repeat(5) {
+            proc.processTx(howl, enabled = true, strongAntiHowling = true, nowMs = 5000L + it * 40L)
+        }
+        assertTrue("啸叫检测命中后增益应显著压低 gain=${proc.currentHowlGain()}", proc.currentHowlGain() < 0.3f)
+    }
+
+    @Test
+    fun `软限幅避免超过0_99的硬削波爆音`() {
+        val over = WalkieAudioProcessor.softLimit(2.5f)
+        val under = WalkieAudioProcessor.softLimit(-2.5f)
+        assertTrue(over in 0.90f..0.995f)
+        assertTrue(under in -0.995f..-0.90f)
+        assertEquals(0.42f, WalkieAudioProcessor.softLimit(0.42f), 0.0001f)
+    }
+
+    @Test
+    fun `视频通话占线判定区分空闲同房间占线和过期状态`() {
+        val now = 100_000L
+        assertTrue(WalkieVideoProtocol.checkBusyStatus("", null, now) is BusyStatus.Available)
+
+        val peerBusy = PeerVideoPresence("p1", "山岚-01", "roomA", "营地直播", true, now - 1000L)
+        val busyRes = WalkieVideoProtocol.checkBusyStatus("", peerBusy, now)
+        assertTrue(busyRes is BusyStatus.BusyOtherRoom)
+        assertEquals("roomA", (busyRes as BusyStatus.BusyOtherRoom).roomId)
+
+        val sameRes = WalkieVideoProtocol.checkBusyStatus("roomA", peerBusy, now)
+        assertTrue(sameRes is BusyStatus.SameRoom)
+
+        val stalePeer = peerBusy.copy(lastSeenAt = now - 20_000L)
+        assertTrue(WalkieVideoProtocol.checkBusyStatus("", stalePeer, now) is BusyStatus.Available)
+    }
+
+    @Test
+    fun `视频帧分片乱序重组完整且拒绝其他群组并丢弃过期残帧`() {
+        val frame1 = ByteArray(2800) { (it % 251).toByte() }
+        val chunks1 = WalkieVideoProtocol.splitFrame("668899", "room1", "nodeA", frameId = 1, jpegBytes = frame1)
+        assertEquals(3, chunks1.size)
+
+        // 群组不匹配必须被拒
+        assertNull(WalkieVideoProtocol.decodeChunk(chunks1[0], expectedGroupId = "000000"))
+
+        val assembler = FrameAssembler()
+        // 故意乱序投递分片
+        val c0 = WalkieVideoProtocol.decodeChunk(chunks1[0], expectedGroupId = "668899")!!
+        val c1 = WalkieVideoProtocol.decodeChunk(chunks1[1], expectedGroupId = "668899")!!
+        val c2 = WalkieVideoProtocol.decodeChunk(chunks1[2], expectedGroupId = "668899")!!
+        assertNull(assembler.addChunk(c2))
+        assertNull(assembler.addChunk(c0))
+        val assembled1 = assembler.addChunk(c1)
+        assertNotNull(assembled1)
+        assertArrayEquals(frame1, assembled1)
+
+        // 模拟帧 2 丢片后，帧 3 直接到达并完成重组，旧帧 2 分片不再污染
+        val frame2 = ByteArray(2400) { 2 }
+        val frame3 = ByteArray(1500) { 3 }
+        val chunks2 = WalkieVideoProtocol.splitFrame("668899", "room1", "nodeA", frameId = 2, jpegBytes = frame2)
+        val chunks3 = WalkieVideoProtocol.splitFrame("668899", "room1", "nodeA", frameId = 3, jpegBytes = frame3)
+        assertNull(assembler.addChunk(WalkieVideoProtocol.decodeChunk(chunks2[0], expectedGroupId = "668899")!!))
+        assertNull(assembler.addChunk(WalkieVideoProtocol.decodeChunk(chunks3[0], expectedGroupId = "668899")!!))
+        val assembled3 = assembler.addChunk(WalkieVideoProtocol.decodeChunk(chunks3[1], expectedGroupId = "668899")!!)
+        assertNotNull(assembled3)
+        assertArrayEquals(frame3, assembled3)
+    }
+}

@@ -165,6 +165,16 @@ class RelayHandler(BaseHTTPRequestHandler):
             room = get_room(g, t)
             cond: threading.Condition = room["cond"]
             with cond:
+                # 若是高频视频帧，先清理同一发送者的未消费旧视频帧，保证公网中转绝不堆积卡顿
+                if body.get("kind") == "video_frame":
+                    sid = body.get("senderId")
+                    rid = body.get("roomId")
+                    kept = [
+                        e for e in room["events"]
+                        if not (e.get("kind") == "video_frame" and e.get("senderId") == sid and e.get("roomId") == rid)
+                    ]
+                    room["events"].clear()
+                    room["events"].extend(kept)
                 room["seq"] += 1
                 seq = room["seq"]
                 event = {**body, "seq": seq, "serverTs": int(time.time() * 1000)}

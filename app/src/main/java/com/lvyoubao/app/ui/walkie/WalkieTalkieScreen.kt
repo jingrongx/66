@@ -90,7 +90,7 @@ import kotlin.math.cos
 import kotlin.math.sin
 import kotlinx.coroutines.launch
 
-private enum class WalkiePage { CALL, CHAT, RADAR, SETTINGS }
+private enum class WalkiePage { CALL, VIDEO, CHAT, RADAR, SETTINGS }
 
 private fun fmtBytes(bytes: Long): String = when {
     bytes >= 1L shl 20 -> String.format(java.util.Locale.CHINA, "%.1f MB", bytes / 1048576f)
@@ -169,6 +169,7 @@ fun WalkieTalkieScreen(
     var showScanner by remember { mutableStateOf(false) }
     var showManualJoin by remember { mutableStateOf(false) }
     var showEditName by remember { mutableStateOf(false) }
+    var showVideoDialog by remember { mutableStateOf(false) }
     var tipMessage by remember { mutableStateOf<String?>(null) }
 
     var editName by remember { mutableStateOf("") }
@@ -184,7 +185,18 @@ fun WalkieTalkieScreen(
     val chatStatus by engine.messageHub.status.collectAsState()
     val bleStatus by engine.bleRelay.status.collectAsState()
     val internetStatus by engine.internetRelay.status.collectAsState()
+    val videoState by engine.videoEngine.state.collectAsState()
     var relayUrlInput by remember(settings.walkieRelayServerUrl) { mutableStateOf(settings.walkieRelayServerUrl) }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            showVideoDialog = true
+        } else {
+            Toast.makeText(context, "需要相机权限才能使用视频通话", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     val blePermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
@@ -329,6 +341,7 @@ fun WalkieTalkieScreen(
                     Text(
                         when (page) {
                             WalkiePage.CALL -> "Wi-Fi 对讲"
+                            WalkiePage.VIDEO -> "多人视频通话"
                             WalkiePage.CHAT -> "文字 / 文件消息"
                             WalkiePage.RADAR -> "队友位置雷达"
                             WalkiePage.SETTINGS -> "对讲机设置"
@@ -349,6 +362,31 @@ fun WalkieTalkieScreen(
                     }
                 }
                 if (page == WalkiePage.CALL) {
+                    TextButton(
+                        onClick = {
+                            if (videoState.inCall) {
+                                page = WalkiePage.VIDEO
+                            } else if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                                showVideoDialog = true
+                            } else {
+                                cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                            }
+                        },
+                        contentPadding = if (isCompactLandscape) PaddingValues(horizontal = 8.dp, vertical = 0.dp) else ButtonDefaults.TextButtonContentPadding,
+                        modifier = if (isCompactLandscape) Modifier.heightIn(min = 32.dp) else Modifier,
+                    ) {
+                        val activeCnt = videoState.activeRooms.size
+                        Text(
+                            when {
+                                videoState.inCall -> "视频中"
+                                activeCnt > 0 -> "视频($activeCnt)"
+                                else -> "视频"
+                            },
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            color = if (videoState.inCall || activeCnt > 0) Color(0xFF16A34A) else MaterialTheme.colorScheme.primary,
+                        )
+                    }
                     TextButton(
                         onClick = { page = WalkiePage.CHAT },
                         contentPadding = if (isCompactLandscape) PaddingValues(horizontal = 8.dp, vertical = 0.dp) else ButtonDefaults.TextButtonContentPadding,
@@ -375,7 +413,102 @@ fun WalkieTalkieScreen(
                 }
             }
 
+        // 全局视频来电横幅（非视频页且未在通话中时随时提示接听）
+        videoState.incomingCall?.let { call ->
+            if (!videoState.inCall) {
+                Surface(
+                    color = Color(0xFF0B7285),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                "${call.callerName} 发起视频邀请",
+                                color = Color.White,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                call.roomName + if (call.permanent) " · 常开直播" else "",
+                                color = Color(0xFFE0F2FE),
+                                fontSize = 11.sp,
+                            )
+                        }
+                        TextButton(onClick = { engine.videoEngine.dismissIncomingCall() }) {
+                            Text("忽略", color = Color(0xFFE0F2FE), fontSize = 12.sp)
+                        }
+                        Button(
+                            onClick = {
+                                engine.videoEngine.joinRoom(call.roomId, call.roomName, call.mode)
+                                page = WalkiePage.VIDEO
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF22C55E)),
+                        ) {
+                            Text("接听", color = Color.White, fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 群组内有进行中的视频房间（含常开直播）时常驻一键加入提示条
+        if (!videoState.inCall && page == WalkiePage.CALL && videoState.activeRooms.isNotEmpty()) {
+            val firstRoom = videoState.activeRooms.first()
+            Surface(
+                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp)
+                    .clickable {
+                        engine.videoEngine.joinRoom(firstRoom.roomId, firstRoom.roomName, firstRoom.mode)
+                        page = WalkiePage.VIDEO
+                    },
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        "🎥 ${firstRoom.roomName}（${firstRoom.memberIds.size}人在视频中${if (firstRoom.permanent) " · 常开" else ""}）",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text("随时加入", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                }
+            }
+        }
+
         when (page) {
+            WalkiePage.VIDEO -> {
+                WalkieVideoRoomContent(
+                    videoState = videoState,
+                    myName = myLabel,
+                    transmittingAudio = state.transmitting,
+                    onToggleCamera = { engine.videoEngine.toggleCamera() },
+                    onSwitchCamera = { engine.videoEngine.switchCamera() },
+                    onTogglePermanent = { engine.videoEngine.setPermanentMode(it) },
+                    onStartAudioTalk = { engine.startTalk() },
+                    onStopAudioTalk = { engine.stopTalk() },
+                    onLeaveRoom = {
+                        engine.videoEngine.leaveRoom()
+                        page = WalkiePage.CALL
+                    },
+                )
+            }
             // ================= 视图 1：纯净对讲通话主界面（竖屏上下 / 横屏左右分栏） =================
             WalkiePage.CALL -> {
                 val isActiveVoice = state.transmitting || state.activeSpeaker != null
@@ -1161,7 +1294,13 @@ fun WalkieTalkieScreen(
                     // 4. 防吞字与音频（使用 FlowRow，彻底解决 800ms 挤成竖条）
                     ElevatedCard(Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
                         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Text("防吞字与音频", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                            Text("防吞字与音频精修", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                            WalkieSwitchRow("降噪消除沙沙底噪（RNNoise + 滤波噪声门）", state.denoiseEnabled) { checked ->
+                                engine.setDenoiseEnabled(checked)
+                            }
+                            WalkieSwitchRow("强力防啸叫（近距离回声抑制与反馈压制）", state.antiHowlingEnabled) { checked ->
+                                engine.setAntiHowlingEnabled(checked)
+                            }
                             WalkieSwitchRow("声控免按 VOX（320ms 预录防吞头字）", state.voxEnabled) { checked ->
                                 engine.setVoxEnabled(checked)
                             }
@@ -1228,6 +1367,51 @@ fun WalkieTalkieScreen(
             }
         }
         }
+    }
+
+    // 发起视频通话对话框（单呼 / 多呼 / 群呼 + 占线识别 + 常开模式）
+    if (showVideoDialog) {
+        WalkieVideoCallDialog(
+            peers = state.peers,
+            presences = videoState.peerPresences,
+            activeRooms = videoState.activeRooms,
+            onDismiss = { showVideoDialog = false },
+            onStartCall = { mode, targetIds, permanent ->
+                engine.videoEngine.startCall(mode, targetIds, permanent)
+                if (engine.videoEngine.state.value.inCall) {
+                    page = WalkiePage.VIDEO
+                }
+            },
+            onJoinRoom = { roomId, roomName, mode ->
+                engine.videoEngine.joinRoom(roomId, roomName, mode)
+                page = WalkiePage.VIDEO
+            },
+        )
+    }
+
+    // 对方占线提示对话框（可一键直接加入对方通话房间）
+    videoState.busyNotice?.let { notice ->
+        AlertDialog(
+            onDismissRequest = { engine.videoEngine.clearBusyNotice() },
+            title = { Text("对方正在视频通话中") },
+            text = { Text(notice) },
+            confirmButton = {
+                val targetRoom = videoState.busyTargetRoomId
+                if (!targetRoom.isNullOrBlank()) {
+                    Button(onClick = {
+                        engine.videoEngine.joinRoom(targetRoom, videoState.busyTargetRoomName ?: "视频通话")
+                        page = WalkiePage.VIDEO
+                    }) {
+                        Text("加入对方通话")
+                    }
+                } else {
+                    Button(onClick = { engine.videoEngine.clearBusyNotice() }) { Text("知道了") }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { engine.videoEngine.clearBusyNotice() }) { Text("取消") }
+            },
+        )
     }
 
     // 出示配对二维码弹窗

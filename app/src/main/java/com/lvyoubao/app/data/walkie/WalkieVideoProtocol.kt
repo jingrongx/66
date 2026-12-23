@@ -1,0 +1,239 @@
+package com.lvyoubao.app.data.walkie
+
+import java.nio.ByteBuffer
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * Wi-Fi / 公网中转 视频通话房间协议（纯标准 JVM，无平台依赖，可直接单元测试）。
+ *
+ * 设计要点：
+ * - 支持 **单呼 / 多呼 / 群呼**，底层统一采用持久 **房间（Room）模型**：
+ *   只要房间内还有设备或处于「常开值守」状态，其他设备可随时加入、随时退出；
+ * - **占线识别**：信令与心跳携带 `activeRoomId`，精准区分「空闲 / 同房间 / 占线(其他房间)」；
+ * - **低延迟视频分片**：单分片最大 1100 字节（低于以太网/Wi-Fi MTU 1500），避免 IP 分片丢包；
+ * - **严格背压**：帧重组器仅保留极少数最新帧，绝不堆积卡顿。
+ */
+object WalkieVideoProtocol {
+
+    const val VIDEO_UDP_PORT = 49824
+    const val VIDEO_SIG_PORT = 49825
+    const val MAGIC = "LYBV"
+    const val VERSION: Byte = 1
+
+    /** 单片载荷上限（字节），加上固定头后仍远低于 UDP MTU 1500 */
+    const val MAX_CHUNK_BYTES = 1100
+
+    /** 单帧允许最大分片数（约 140KB），防异常包 OOM */
+    const val MAX_CHUNKS_PER_FRAME = 128
+
+    /** 呼叫模式 */
+    const val MODE_SINGLE = "single"
+    const val MODE_MULTI = "multi"
+    const val MODE_GROUP = "group"
+
+    /** 信令类型 */
+    const val SIG_INVITE = "invite"     // 发起呼叫（单呼/多呼/群呼）
+    const val SIG_JOIN = "join"         // 加入房间
+    const val SIG_LEAVE = "leave"       // 退出房间（不影响其他人继续视频）
+    const val SIG_STATE = "state"       // 周期性广播房间存活状态（支持随时加入 & 占线识别）
+    const val SIG_BUSY = "busy"         // 被叫回复占线（含所在房间 ID）
+
+    /** 占线判断结果 */
+    sealed class BusyStatus {
+        data object Available : BusyStatus()
+        data object SameRoom : BusyStatus()
+        data class BusyOtherRoom(val roomId: String, val roomName: String) : BusyStatus()
+    }
+
+    /** 活跃视频房间信息 */
+    data class VideoRoomInfo(
+        val roomId: String,
+        val roomName: String,
+        val mode: String,
+        val permanent: Boolean = false,
+        val memberIds: Set<String> = emptySet(),
+        val memberNames: Map<String, String> = emptyMap(),
+        val updatedAt: Long = System.currentTimeMillis(),
+    )
+
+    /** 远端节点视频状态（用于占线识别与列表展示） */
+    data class PeerVideoPresence(
+        val nodeId: String,
+        val displayName: String,
+        val activeRoomId: String,
+        val roomName: String,
+        val permanent: Boolean,
+        val lastSeenAt: Long,
+    )
+
+    /** 解码后的单个视频 UDP 分片 */
+    data class VideoChunk(
+        val groupHash: Int,
+        val roomHash: Int,
+        val senderHash: Int,
+        val frameId: Int,
+        val chunkIndex: Int,
+        val totalChunks: Int,
+        val payload: ByteArray,
+    )
+
+    /**
+     * 判定目标节点是否占线。
+     * @param myRoomId 本机当前所在房间（空表示不在通话中）
+     * @param peerPresence 目标节点的视频在线状态
+     */
+    fun checkBusyStatus(
+        myRoomId: String,
+        peerPresence: PeerVideoPresence?,
+        nowMs: Long = System.currentTimeMillis(),
+        staleMs: Long = 12_000L,
+    ): BusyStatus {
+        if (peerPresence == null || peerPresence.activeRoomId.isBlank()) return BusyStatus.Available
+        if (nowMs - peerPresence.lastSeenAt > staleMs) return BusyStatus.Available
+        return if (myRoomId.isNotBlank() && peerPresence.activeRoomId == myRoomId) {
+            BusyStatus.SameRoom
+        } else {
+            BusyStatus.BusyOtherRoom(peerPresence.activeRoomId, peerPresence.roomName)
+        }
+    }
+
+    /**
+     * 将一帧 JPEG 数据切分为适合 UDP 传输的分片列表。
+     */
+    fun splitFrame(
+        groupId: String,
+        roomId: String,
+        senderId: String,
+        frameId: Int,
+        jpegBytes: ByteArray,
+    ): List<ByteArray> {
+        if (jpegBytes.isEmpty()) return emptyList()
+        val totalChunks = (jpegBytes.size + MAX_CHUNK_BYTES - 1) / MAX_CHUNK_BYTES
+        if (totalChunks > MAX_CHUNKS_PER_FRAME) return emptyList()
+        val gHash = WalkieTalkieProtocol.shortHash4("vg:$groupId")
+        val rHash = WalkieTalkieProtocol.shortHash4("vr:$roomId")
+        val sHash = WalkieTalkieProtocol.shortHash4(senderId)
+        val out = ArrayList<ByteArray>(totalChunks)
+        for (i in 0 until totalChunks) {
+            val offset = i * MAX_CHUNK_BYTES
+            val len = minOf(MAX_CHUNK_BYTES, jpegBytes.size - offset)
+            val buf = ByteBuffer.allocate(24 + len)
+            buf.put(MAGIC.toByteArray(Charsets.US_ASCII))
+            buf.put(VERSION)
+            buf.put(i.toByte())
+            buf.put(totalChunks.toByte())
+            buf.put(0.toByte()) // reserved
+            buf.putInt(gHash)
+            buf.putInt(rHash)
+            buf.putInt(sHash)
+            buf.putInt(frameId)
+            buf.put(jpegBytes, offset, len)
+            out.add(buf.array())
+        }
+        return out
+    }
+
+    /**
+     * 解析单个 UDP 视频分片；任何校验失败返回 null。
+     */
+    fun decodeChunk(bytes: ByteArray, length: Int = bytes.size, expectedGroupId: String): VideoChunk? {
+        if (length < 24 || length > bytes.size) return null
+        return runCatching {
+            val buf = ByteBuffer.wrap(bytes, 0, length)
+            val magic = ByteArray(4)
+            buf.get(magic)
+            if (String(magic, Charsets.US_ASCII) != MAGIC) return@runCatching null
+            if (buf.get() != VERSION) return@runCatching null
+            val chunkIndex = buf.get().toInt() and 0xFF
+            val totalChunks = buf.get().toInt() and 0xFF
+            buf.get() // reserved
+            if (totalChunks !in 1..MAX_CHUNKS_PER_FRAME || chunkIndex >= totalChunks) return@runCatching null
+            val gHash = buf.int
+            val expectedGHash = WalkieTalkieProtocol.shortHash4("vg:$expectedGroupId")
+            if (gHash != expectedGHash) return@runCatching null
+            val rHash = buf.int
+            val sHash = buf.int
+            val frameId = buf.int
+            val payload = ByteArray(buf.remaining())
+            buf.get(payload)
+            VideoChunk(
+                groupHash = gHash,
+                roomHash = rHash,
+                senderHash = sHash,
+                frameId = frameId,
+                chunkIndex = chunkIndex,
+                totalChunks = totalChunks,
+                payload = payload,
+            )
+        }.getOrNull()
+    }
+
+    /**
+     * 低延迟视频帧重组器（线程安全）：
+     * - 按 `(senderHash, roomHash)` 独立重组；
+     * - 一旦收到更高序号的 `frameId` 且旧帧尚未收齐，立刻丢弃旧帧，确保画面绝不卡顿堆积。
+     */
+    class FrameAssembler {
+        private class PendingFrame(
+            val frameId: Int,
+            val totalChunks: Int,
+            val chunks: Array<ByteArray?> = arrayOfNulls(totalChunks),
+            var received: Int = 0,
+            val createdAt: Long = System.currentTimeMillis(),
+        )
+
+        private val pendingBySender = ConcurrentHashMap<Long, PendingFrame>()
+        private val lastCompletedFrameId = ConcurrentHashMap<Long, Int>()
+
+        /**
+         * 喂入一个分片。若本分片正好收齐一整帧，返回完整 JPEG 字节数组；否则返回 null。
+         */
+        fun addChunk(chunk: VideoChunk): ByteArray? {
+            val key = (chunk.roomHash.toLong() shl 32) or (chunk.senderHash.toLong() and 0xFFFFFFFFL)
+            synchronized(this) {
+                val lastDone = lastCompletedFrameId[key]
+                if (lastDone != null && chunk.frameId <= lastDone && (lastDone - chunk.frameId) < 10000) {
+                    return null // 过时分片直接丢弃
+                }
+                val cur = pendingBySender[key]
+                val pf = if (cur == null || chunk.frameId > cur.frameId || (cur.frameId - chunk.frameId) > 10000) {
+                    PendingFrame(frameId = chunk.frameId, totalChunks = chunk.totalChunks).also {
+                        pendingBySender[key] = it
+                    }
+                } else if (cur.frameId == chunk.frameId) {
+                    cur
+                } else {
+                    return null
+                }
+                if (chunk.chunkIndex >= pf.chunks.size) return null
+                if (pf.chunks[chunk.chunkIndex] == null) {
+                    pf.chunks[chunk.chunkIndex] = chunk.payload
+                    pf.received++
+                }
+                if (pf.received >= pf.totalChunks) {
+                    pendingBySender.remove(key)
+                    lastCompletedFrameId[key] = pf.frameId
+                    var totalSize = 0
+                    for (c in pf.chunks) totalSize += c?.size ?: 0
+                    val full = ByteArray(totalSize)
+                    var pos = 0
+                    for (c in pf.chunks) {
+                        if (c != null) {
+                            System.arraycopy(c, 0, full, pos, c.size)
+                            pos += c.size
+                        }
+                    }
+                    return full
+                }
+                return null
+            }
+        }
+
+        fun clear() {
+            synchronized(this) {
+                pendingBySender.clear()
+                lastCompletedFrameId.clear()
+            }
+        }
+    }
+}

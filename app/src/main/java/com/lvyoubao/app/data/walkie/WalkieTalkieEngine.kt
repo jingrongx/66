@@ -7,6 +7,9 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.AutomaticGainControl
+import android.media.audiofx.NoiseSuppressor
 import com.lvyoubao.app.KeepAliveService
 import com.lvyoubao.app.data.AiSettings
 import com.lvyoubao.app.data.LogStore
@@ -21,6 +24,7 @@ import com.lvyoubao.app.data.walkie.WalkieTalkieProtocol.TYPE_AUDIO_END
 import com.lvyoubao.app.data.walkie.WalkieTalkieProtocol.TYPE_BYE
 import com.lvyoubao.app.data.walkie.WalkieTalkieProtocol.TYPE_HELLO
 import com.lvyoubao.app.data.walkie.WalkieTalkieProtocol.UDP_PORT
+import com.lvyoubao.app.ui.common.RnNoise
 import com.lvyoubao.app.ui.common.WakeHub
 import java.io.DataInputStream
 import java.io.DataOutputStream
@@ -66,6 +70,8 @@ class WalkieTalkieEngine(private val context: Context) {
         val voxEnabled: Boolean = false,       // 声控免按（带 320ms 环形预录防吞头字）
         val postRollMs: Int = DEFAULT_POST_ROLL_MS, // 松手延录毫秒数（0/300/500/800）
         val beepCueEnabled: Boolean = true,    // 麦克风就绪/结束短提示音
+        val denoiseEnabled: Boolean = true,    // 降噪精修（高通/低通/软噪声门/RNNoise）
+        val antiHowlingEnabled: Boolean = true, // 强力防啸叫（近距离回声抑制 + 啸叫压制）
         val shareLocation: Boolean = true,     // 心跳共享真实 GPS 位置
         val myLat: Double? = null,
         val myLon: Double? = null,
@@ -94,6 +100,14 @@ class WalkieTalkieEngine(private val context: Context) {
     val internetRelay = WalkieInternetRelay { event ->
         onInternetEvent(event)
     }
+    val videoEngine by lazy {
+        WalkieVideoEngine(
+            context = context,
+            localBroadcastsProvider = { cachedBroadcasts },
+            peerIpsProvider = { peersMap.values.map { it.ip }.distinct() },
+            internetRelay = internetRelay,
+        )
+    }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val seen = SeenCache(512)
@@ -101,7 +115,8 @@ class WalkieTalkieEngine(private val context: Context) {
     private val msgIdBase = AtomicLong(System.currentTimeMillis() shl 16)
     private val peersMap = ConcurrentHashMap<String, PeerInfo>()
     private val tcpNeighbors = ConcurrentHashMap<String, Socket>()
-    private val rxAudioQueue = java.util.concurrent.LinkedBlockingQueue<ByteArray>(32)
+    private val rxAudioQueue = java.util.concurrent.LinkedBlockingQueue<ByteArray>(24)
+    private val audioProcessor = WalkieAudioProcessor(SAMPLE_RATE)
 
     private val _state = MutableStateFlow(UiState())
     val state: StateFlow<UiState> = _state.asStateFlow()
@@ -220,6 +235,12 @@ class WalkieTalkieEngine(private val context: Context) {
             nodeId = nodeId,
             displayName = displayName,
         )
+        videoEngine.startService(
+            groupId = settings.walkieGroupId,
+            groupToken = settings.walkieGroupToken,
+            nodeId = nodeId,
+            displayName = displayName,
+        )
         if (!extraPeerHost.isNullOrBlank()) {
             connectTcpPeer(extraPeerHost, TCP_PORT)
         }
@@ -255,6 +276,7 @@ class WalkieTalkieEngine(private val context: Context) {
         tcpAcceptJob?.cancel(); tcpAcceptJob = null
         messageHub.stop()
         bleRelay.stop()
+        videoEngine.stopService()
         internetRelay.stop()
         runCatching { udpSocket?.close() }; udpSocket = null
         runCatching { tcpServer?.close() }; tcpServer = null
@@ -400,6 +422,9 @@ class WalkieTalkieEngine(private val context: Context) {
             "ack" -> {
                 if (payload.isNotBlank()) messageHub.receiveExternalAck(payload, senderId)
             }
+            "video_sig", "video_frame" -> {
+                videoEngine.onInternetEvent(kind, obj)
+            }
         }
     }
 
@@ -474,6 +499,15 @@ class WalkieTalkieEngine(private val context: Context) {
 
     fun setBeepCueEnabled(enabled: Boolean) {
         _state.update { it.copy(beepCueEnabled = enabled) }
+    }
+
+    fun setDenoiseEnabled(enabled: Boolean) {
+        _state.update { it.copy(denoiseEnabled = enabled) }
+        if (!enabled) audioProcessor.reset()
+    }
+
+    fun setAntiHowlingEnabled(enabled: Boolean) {
+        _state.update { it.copy(antiHowlingEnabled = enabled) }
     }
 
     fun setShareLocation(enabled: Boolean) {
@@ -824,7 +858,87 @@ class WalkieTalkieEngine(private val context: Context) {
         }
     }
 
-    /** 按住说话开始（支持就绪提示音 + 松手尾音延录，解决按键与开口不同步） */
+    /** 创建最优音频采集器：优先 VOICE_COMMUNICATION（硬件回声消除/降噪友好），失败自动回退 MIC */
+    @SuppressLint("MissingPermission")
+    private fun createWalkieAudioRecord(): Pair<AudioRecord, Triple<AcousticEchoCanceler?, NoiseSuppressor?, AutomaticGainControl?>>? {
+        val minBuf = AudioRecord.getMinBufferSize(
+            SAMPLE_RATE,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+        ).coerceAtLeast(FRAME_BYTES * 2)
+        val sources = listOf(
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+            MediaRecorder.AudioSource.MIC,
+        )
+        for (src in sources) {
+            val rec = runCatching {
+                AudioRecord(
+                    src,
+                    SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minBuf,
+                )
+            }.getOrNull()
+            if (rec != null && rec.state == AudioRecord.STATE_INITIALIZED) {
+                val sid = rec.audioSessionId
+                val aec = runCatching {
+                    if (AcousticEchoCanceler.isAvailable()) {
+                        AcousticEchoCanceler.create(sid)?.apply { enabled = true }
+                    } else null
+                }.getOrNull()
+                val ns = runCatching {
+                    if (NoiseSuppressor.isAvailable()) {
+                        NoiseSuppressor.create(sid)?.apply { enabled = true }
+                    } else null
+                }.getOrNull()
+                val agc = runCatching {
+                    if (AutomaticGainControl.isAvailable()) {
+                        AutomaticGainControl.create(sid)?.apply { enabled = true }
+                    } else null
+                }.getOrNull()
+                LogStore.log(
+                    "walkie",
+                    "麦克风已启用 source=${if (src == MediaRecorder.AudioSource.VOICE_COMMUNICATION) "VOICE_COMM" else "MIC"} " +
+                        "hwAEC=${aec?.enabled == true} hwNS=${ns?.enabled == true} hwAGC=${agc?.enabled == true}",
+                )
+                return rec to Triple(aec, ns, agc)
+            } else {
+                runCatching { rec?.release() }
+            }
+        }
+        return null
+    }
+
+    private fun releaseAudioEffects(effects: Triple<AcousticEchoCanceler?, NoiseSuppressor?, AutomaticGainControl?>) {
+        runCatching { effects.first?.release() }
+        runCatching { effects.second?.release() }
+        runCatching { effects.third?.release() }
+    }
+
+    /** 对 16kHz PCM16 字节数组执行 RNNoise 神经降噪（可选，失败/超慢自动降级） */
+    private fun applyRnNoise(session: RnNoise.Session?, pcm: ByteArray): ByteArray {
+        if (session == null || !session.active || pcm.size < 320) return pcm
+        val count = pcm.size / 2
+        // RNNoise 按 10ms = 160 采样 @ 16kHz 处理
+        val valid = (count / 160) * 160
+        if (valid <= 0) return pcm
+        val shorts = ShortArray(valid)
+        for (i in 0 until valid) {
+            shorts[i] = ((pcm[i * 2 + 1].toInt() shl 8) or (pcm[i * 2].toInt() and 0xFF)).toShort()
+        }
+        val vad = session.processInPlace(shorts, SAMPLE_RATE)
+        if (vad < 0f) return pcm
+        val out = pcm.copyOf()
+        for (i in 0 until valid) {
+            val s = shorts[i].toInt()
+            out[i * 2] = (s and 0xFF).toByte()
+            out[i * 2 + 1] = ((s shr 8) and 0xFF).toByte()
+        }
+        return out
+    }
+
+    /** 按住说话开始（支持就绪提示音 + 硬件/RNNoise/DSP 降噪防啸叫 + 松手尾音延录） */
     @SuppressLint("MissingPermission")
     fun startTalk() {
         val st = _state.value
@@ -835,32 +949,23 @@ class WalkieTalkieEngine(private val context: Context) {
             _state.update { it.copy(tailHolding = false) }
             return
         }
+        // 立刻丢弃未播完的远端残余音频，避免松手→按下瞬间把外放尾音录回造成啸叫
+        rxAudioQueue.clear()
         // 让出待机唤醒麦克风，避免 Android 8.1/部分机型 AudioRecord 冲突
         runCatching { WakeHub.setStandbyAllowed(false) }
         _state.update { it.copy(transmitting = true, tailHolding = false, txLevel = 0f, error = null) }
 
         txJob = scope.launch {
-            val minBuf = AudioRecord.getMinBufferSize(
-                SAMPLE_RATE,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-            ).coerceAtLeast(FRAME_BYTES * 2)
-            val rec = runCatching {
-                AudioRecord(
-                    MediaRecorder.AudioSource.MIC,
-                    SAMPLE_RATE,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    minBuf,
-                )
-            }.getOrNull()
-            if (rec == null || rec.state != AudioRecord.STATE_INITIALIZED) {
+            val created = createWalkieAudioRecord()
+            if (created == null) {
                 pttHeld = false
                 _state.update { it.copy(transmitting = false, tailHolding = false, error = "麦克风启动失败，请检查录音权限") }
                 if (!_state.value.voxEnabled) runCatching { WakeHub.setStandbyAllowed(true) }
                 return@launch
             }
+            val (rec, effects) = created
             audioRecord = rec
+            val rnSession = if (_state.value.denoiseEnabled) RnNoise.createSession() else null
             runCatching {
                 rec.startRecording()
                 // 麦克风真正开始采集后发出短「嘀」，提示用户现在开口不会切头字
@@ -871,15 +976,25 @@ class WalkieTalkieEngine(private val context: Context) {
                     if (!pttHeld && now >= tailUntilMs) break
                     val read = rec.read(buf, 0, buf.size)
                     if (read > 0) {
-                        val payload = if (read == buf.size) buf.copyOf() else buf.copyOf(read)
+                        val raw = if (read == buf.size) buf.copyOf() else buf.copyOf(read)
+                        val cur = _state.value
+                        val denoised = if (cur.denoiseEnabled) applyRnNoise(rnSession, raw) else raw
+                        val payload = audioProcessor.processTx(
+                            pcm = denoised,
+                            enabled = cur.denoiseEnabled,
+                            strongAntiHowling = cur.antiHowlingEnabled,
+                            nowMs = now,
+                        )
                         val level = computeRmsLevel(payload)
                         _state.update { it.copy(txLevel = level) }
                         emitAudioFrame(payload)
                     }
                 }
             }
+            runCatching { rnSession?.close() }
             runCatching { rec.stop() }
             runCatching { rec.release() }
+            releaseAudioEffects(effects)
             audioRecord = null
             emitAudioEnd()
             if (_state.value.beepCueEnabled) playCueTone(freqHz = 620.0, durationMs = 55)
@@ -902,31 +1017,20 @@ class WalkieTalkieEngine(private val context: Context) {
         }
     }
 
-    /** 声控免按（VOX）监听循环：自带 320ms 真实环形预录缓冲，开口自动带上头音 */
+    /** 声控免按（VOX）监听循环：带 320ms 环形预录缓冲 + 动态回声门限 + 降噪防啸叫 */
     @SuppressLint("MissingPermission")
     private fun startVoxLoop() {
         voxJob?.cancel()
         voxJob = scope.launch {
             runCatching { WakeHub.setStandbyAllowed(false) }
-            val minBuf = AudioRecord.getMinBufferSize(
-                SAMPLE_RATE,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-            ).coerceAtLeast(FRAME_BYTES * 2)
-            val rec = runCatching {
-                AudioRecord(
-                    MediaRecorder.AudioSource.MIC,
-                    SAMPLE_RATE,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    minBuf,
-                )
-            }.getOrNull()
-            if (rec == null || rec.state != AudioRecord.STATE_INITIALIZED) {
+            val created = createWalkieAudioRecord()
+            if (created == null) {
                 _state.update { it.copy(voxEnabled = false, error = "声控启动失败，请检查录音权限") }
                 runCatching { WakeHub.setStandbyAllowed(true) }
                 return@launch
             }
+            val (rec, effects) = created
+            val rnSession = if (_state.value.denoiseEnabled) RnNoise.createSession() else null
             val preRoll = PreRollBuffer(maxFrames = 8) // 8 × 40ms = 320ms 预录缓冲
             val buf = ByteArray(FRAME_BYTES)
             var speaking = false
@@ -940,15 +1044,28 @@ class WalkieTalkieEngine(private val context: Context) {
                     }
                     val read = rec.read(buf, 0, buf.size)
                     if (read <= 0) continue
-                    val frame = if (read == buf.size) buf.copyOf() else buf.copyOf(read)
-                    val level = computeRmsLevel(frame)
+                    val raw = if (read == buf.size) buf.copyOf() else buf.copyOf(read)
                     val now = System.currentTimeMillis()
-                    val activeSpeech = level >= VOX_THRESHOLD
+                    val cur = _state.value
+                    val denoised = if (cur.denoiseEnabled) applyRnNoise(rnSession, raw) else raw
+                    val frame = audioProcessor.processTx(
+                        pcm = denoised,
+                        enabled = cur.denoiseEnabled,
+                        strongAntiHowling = cur.antiHowlingEnabled,
+                        nowMs = now,
+                    )
+                    val level = computeRmsLevel(frame)
+                    // 远端正在播放或刚播完尾音时自动抬高 VOX 门槛，彻底阻止外放回灌触发啸叫
+                    val threshold = if (cur.antiHowlingEnabled) {
+                        audioProcessor.effectiveVoxThreshold(VOX_THRESHOLD, now)
+                    } else VOX_THRESHOLD
+                    val activeSpeech = level >= threshold
                     if (!speaking) {
                         preRoll.push(frame)
                         if (activeSpeech) {
                             speaking = true
                             lastVoiceAt = now
+                            rxAudioQueue.clear()
                             _state.update { it.copy(transmitting = true, tailHolding = false, txLevel = level) }
                             // 把开口前 320ms 的真实预录帧一并补发，杜绝吞头字
                             preRoll.drain().forEach { emitAudioFrame(it) }
@@ -970,8 +1087,10 @@ class WalkieTalkieEngine(private val context: Context) {
                 }
             }
             if (speaking) emitAudioEnd()
+            runCatching { rnSession?.close() }
             runCatching { rec.stop() }
             runCatching { rec.release() }
+            releaseAudioEffects(effects)
             _state.update { it.copy(transmitting = false, tailHolding = false, txLevel = 0f) }
         }
     }
@@ -1100,11 +1219,13 @@ class WalkieTalkieEngine(private val context: Context) {
         }.getOrNull()
     }
 
-    /** 接收线程仅入队，不阻塞网络线程；队列满时丢最老帧保低延迟 */
+    /** 接收线程仅入队，不阻塞网络线程；队列满时丢最老帧保低延迟，并记录远端播放时间戳防回声 */
     private fun playPcmFrame(pcm: ByteArray) {
-        if (!rxAudioQueue.offer(pcm)) {
+        val processed = audioProcessor.processRx(pcm, enabled = _state.value.denoiseEnabled)
+        audioProcessor.markRemotePlayback(processed)
+        if (!rxAudioQueue.offer(processed)) {
             rxAudioQueue.poll()
-            rxAudioQueue.offer(pcm)
+            rxAudioQueue.offer(processed)
         }
     }
 

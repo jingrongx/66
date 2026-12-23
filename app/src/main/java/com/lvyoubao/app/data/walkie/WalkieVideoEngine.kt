@@ -1,0 +1,904 @@
+package com.lvyoubao.app.data.walkie
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.ImageFormat
+import android.graphics.Matrix
+import android.graphics.Rect
+import android.graphics.YuvImage
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureRequest
+import android.media.Image
+import android.media.ImageReader
+import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.util.Base64
+import android.util.Size
+import com.lvyoubao.app.data.LogStore
+import com.lvyoubao.app.data.walkie.WalkieVideoProtocol.BusyStatus
+import com.lvyoubao.app.data.walkie.WalkieVideoProtocol.FrameAssembler
+import com.lvyoubao.app.data.walkie.WalkieVideoProtocol.MODE_GROUP
+import com.lvyoubao.app.data.walkie.WalkieVideoProtocol.MODE_MULTI
+import com.lvyoubao.app.data.walkie.WalkieVideoProtocol.MODE_SINGLE
+import com.lvyoubao.app.data.walkie.WalkieVideoProtocol.PeerVideoPresence
+import com.lvyoubao.app.data.walkie.WalkieVideoProtocol.SIG_BUSY
+import com.lvyoubao.app.data.walkie.WalkieVideoProtocol.SIG_INVITE
+import com.lvyoubao.app.data.walkie.WalkieVideoProtocol.SIG_JOIN
+import com.lvyoubao.app.data.walkie.WalkieVideoProtocol.SIG_LEAVE
+import com.lvyoubao.app.data.walkie.WalkieVideoProtocol.SIG_STATE
+import com.lvyoubao.app.data.walkie.WalkieVideoProtocol.VIDEO_SIG_PORT
+import com.lvyoubao.app.data.walkie.WalkieVideoProtocol.VIDEO_UDP_PORT
+import com.lvyoubao.app.data.walkie.WalkieVideoProtocol.VideoRoomInfo
+import com.lvyoubao.app.ui.spark.CameraSnapshotHelper
+import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+
+/**
+ * Wi-Fi / 公网中转 多人视频通话引擎（低延迟、防卡顿、持久房间模型）。
+ *
+ * 核心能力：
+ * - 单呼 / 多呼 / 群呼统一基于 roomId；
+ * - 占线识别：准确判断目标节点空闲、同房间、或正在其他房间通话；
+ * - 永久房间 / 常开值守：成员可随时加入、随时退出，退出不影响他人继续视频；
+ * - 双通道智能选路：局域网 Wi-Fi（UDP 49824 + TCP 49825）优先，自动协同互联网中转；
+ * - 严格背压（Latest-Frame Conflated Buffer）：丢弃过期帧，全流程低延迟不卡顿；
+ * - 多画面宫格：维护每位远端成员的实时 Bitmap、通道标签与帧率。
+ */
+class WalkieVideoEngine(
+    private val context: Context,
+    private val localBroadcastsProvider: () -> List<InetAddress>,
+    private val peerIpsProvider: () -> List<String>,
+    private val internetRelay: WalkieInternetRelay,
+) {
+    /** 单路远端视频流状态 */
+    data class RemoteStream(
+        val senderId: String,
+        val senderName: String,
+        val bitmap: Bitmap,
+        val channel: String,      // "Wi-Fi" / "公网中转"
+        val fps: Int,
+        val updatedAt: Long,
+    )
+
+    /** 收到的视频来电邀请 */
+    data class IncomingCall(
+        val roomId: String,
+        val roomName: String,
+        val mode: String,
+        val callerId: String,
+        val callerName: String,
+        val permanent: Boolean,
+        val ts: Long,
+    )
+
+    /** 引擎对外 UI 状态 */
+    data class UiState(
+        val inCall: Boolean = false,
+        val roomId: String = "",
+        val roomName: String = "",
+        val mode: String = MODE_GROUP,
+        val cameraEnabled: Boolean = true,
+        val useFrontCamera: Boolean = true,
+        val permanentMode: Boolean = false,       // 常开值守：屏幕常亮，可随时加入退出
+        val localFrame: Bitmap? = null,
+        val localFps: Int = 0,
+        val remoteStreams: Map<String, RemoteStream> = emptyMap(),
+        val activeRooms: List<VideoRoomInfo> = emptyList(),
+        val peerPresences: Map<String, PeerVideoPresence> = emptyMap(),
+        val incomingCall: IncomingCall? = null,
+        val busyNotice: String? = null,
+        val busyTargetRoomId: String? = null,
+        val busyTargetRoomName: String? = null,
+        val transportHint: String = "Wi-Fi 优先",
+        val error: String? = null,
+    )
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val json = Json { ignoreUnknownKeys = true }
+    private val assembler = FrameAssembler()
+    private val frameIdGen = AtomicInteger(1)
+    private val seenSigIds = ConcurrentHashMap.newKeySet<String>()
+
+    /** 最新待发送 JPEG 帧覆盖槽（绝不排队堆积） */
+    private val latestTxJpeg = AtomicReference<ByteArray?>(null)
+
+    /** senderHash -> (senderId, senderName) 映射，便于 UDP 分片极速归属 */
+    private val senderHashMap = ConcurrentHashMap<Int, Pair<String, String>>()
+    private val peerPresences = ConcurrentHashMap<String, PeerVideoPresence>()
+    private val roomsMap = ConcurrentHashMap<String, VideoRoomInfo>()
+    private val streamFpsCounters = ConcurrentHashMap<String, Pair<Long, Int>>() // id -> (windowStart, count)
+
+    private val _state = MutableStateFlow(UiState())
+    val state: StateFlow<UiState> = _state.asStateFlow()
+
+    @Volatile private var running = false
+    @Volatile private var groupId = ""
+    @Volatile private var groupToken = ""
+    @Volatile private var nodeId = ""
+    @Volatile private var displayName = ""
+
+    @Volatile private var udpSocket: DatagramSocket? = null
+    @Volatile private var sigServer: ServerSocket? = null
+    private var udpRxJob: Job? = null
+    private var sigAcceptJob: Job? = null
+    private var stateBroadcastJob: Job? = null
+    private var txLoopJob: Job? = null
+
+    // Camera2 相关
+    private var camThread: HandlerThread? = null
+    private var camHandler: Handler? = null
+    private var cameraDevice: CameraDevice? = null
+    private var captureSession: CameraCaptureSession? = null
+    private var imageReader: ImageReader? = null
+    @Volatile private var lastCaptureAtMs = 0L
+    @Volatile private var txFrameCount = 0
+    @Volatile private var txFpsWindowStart = 0L
+
+    private val flippedModels = setOf("visbot")
+
+    fun startService(groupId: String, groupToken: String, nodeId: String, displayName: String) {
+        this.groupId = groupId
+        this.groupToken = groupToken
+        this.nodeId = nodeId
+        this.displayName = displayName
+        if (running) return
+        running = true
+        seenSigIds.clear()
+        peerPresences.clear()
+        roomsMap.clear()
+        assembler.clear()
+        startSockets()
+        startStateBroadcast()
+        LogStore.log("walkie_video", "视频通话服务已启动 node=$displayName")
+    }
+
+    fun stopService() {
+        if (!running) return
+        leaveRoom()
+        running = false
+        udpRxJob?.cancel(); udpRxJob = null
+        sigAcceptJob?.cancel(); sigAcceptJob = null
+        stateBroadcastJob?.cancel(); stateBroadcastJob = null
+        txLoopJob?.cancel(); txLoopJob = null
+        runCatching { udpSocket?.close() }; udpSocket = null
+        runCatching { sigServer?.close() }; sigServer = null
+        peerPresences.clear()
+        roomsMap.clear()
+        assembler.clear()
+        _state.value = UiState()
+    }
+
+    /**
+     * 发起视频呼叫（单呼 / 多呼 / 群呼）。
+     * 自动进行占线识别：单呼时若对方已在另一个视频房间中，弹出提示并支持一键「加入对方通话」。
+     */
+    fun startCall(
+        mode: String,
+        targetPeerIds: Set<String> = emptySet(),
+        permanent: Boolean = false,
+        customRoomName: String = "",
+    ) {
+        if (!running) {
+            _state.update { it.copy(error = "请先开启对讲机服务") }
+            return
+        }
+        val st = _state.value
+        val curRoomId = st.roomId
+        val now = System.currentTimeMillis()
+
+        // 单呼占线识别
+        if (mode == MODE_SINGLE && targetPeerIds.size == 1) {
+            val tid = targetPeerIds.first()
+            val presence = peerPresences[tid]
+            when (val busy = WalkieVideoProtocol.checkBusyStatus(curRoomId, presence, now)) {
+                is BusyStatus.BusyOtherRoom -> {
+                    val peerName = presence?.displayName ?: "对方"
+                    _state.update {
+                        it.copy(
+                            busyNotice = "$peerName 正在「${busy.roomName.ifBlank { "视频通话" }}」中（占线），可直接加入对方通话",
+                            busyTargetRoomId = busy.roomId,
+                            busyTargetRoomName = busy.roomName,
+                        )
+                    }
+                    return
+                }
+                is BusyStatus.SameRoom -> {
+                    _state.update { it.copy(busyNotice = "对方已经在当前视频房间中") }
+                    return
+                }
+                BusyStatus.Available -> Unit
+            }
+        }
+
+        val roomId = "v_${UUID.randomUUID().toString().replace("-", "").take(8)}"
+        val roomName = customRoomName.ifBlank {
+            when (mode) {
+                MODE_SINGLE -> "${displayName}的私密视频"
+                MODE_MULTI -> "${displayName}的多人视频"
+                else -> if (permanent) "${displayName}的常开直播" else "${displayName}的群视频"
+            }
+        }
+
+        enterRoom(roomId = roomId, roomName = roomName, mode = mode, permanent = permanent)
+
+        // 发送邀请信令
+        val targetsStr = targetPeerIds.joinToString(",")
+        broadcastSignal(
+            type = SIG_INVITE,
+            roomId = roomId,
+            roomName = roomName,
+            mode = mode,
+            permanent = permanent,
+            targetIds = targetsStr,
+        )
+    }
+
+    /** 加入指定视频房间（随时加入，也用于点击「加入对方通话」或常开房间） */
+    fun joinRoom(roomId: String, roomName: String = "视频房间", mode: String = MODE_GROUP) {
+        if (!running || roomId.isBlank()) return
+        clearBusyNotice()
+        dismissIncomingCall()
+        val known = roomsMap[roomId]
+        enterRoom(
+            roomId = roomId,
+            roomName = known?.roomName?.ifBlank { roomName } ?: roomName,
+            mode = known?.mode ?: mode,
+            permanent = known?.permanent ?: false,
+        )
+        broadcastSignal(
+            type = SIG_JOIN,
+            roomId = roomId,
+            roomName = _state.value.roomName,
+            mode = _state.value.mode,
+            permanent = _state.value.permanentMode,
+        )
+    }
+
+    /** 退出当前视频房间（仅本人离开，房间对其他成员保持开放） */
+    fun leaveRoom() {
+        val st = _state.value
+        if (!st.inCall) return
+        val oldRoom = st.roomId
+        val oldName = st.roomName
+        val oldMode = st.mode
+        stopCamera()
+        txLoopJob?.cancel(); txLoopJob = null
+        latestTxJpeg.set(null)
+        assembler.clear()
+        broadcastSignal(type = SIG_LEAVE, roomId = oldRoom, roomName = oldName, mode = oldMode, permanent = false)
+        _state.update {
+            it.copy(
+                inCall = false,
+                roomId = "",
+                roomName = "",
+                localFrame = null,
+                localFps = 0,
+                remoteStreams = emptyMap(),
+                error = null,
+            )
+        }
+    }
+
+    fun toggleCamera() {
+        val next = !_state.value.cameraEnabled
+        _state.update { it.copy(cameraEnabled = next, localFrame = if (next) it.localFrame else null, localFps = if (next) it.localFps else 0) }
+        if (_state.value.inCall) {
+            if (next) startCamera() else stopCamera()
+        }
+    }
+
+    fun switchCamera() {
+        val nextFront = !_state.value.useFrontCamera
+        _state.update { it.copy(useFrontCamera = nextFront) }
+        if (_state.value.inCall && _state.value.cameraEnabled) {
+            stopCamera()
+            startCamera()
+        }
+    }
+
+    fun setPermanentMode(enabled: Boolean) {
+        _state.update { it.copy(permanentMode = enabled) }
+        val st = _state.value
+        if (st.inCall) {
+            broadcastSignal(SIG_STATE, st.roomId, st.roomName, st.mode, enabled)
+        }
+    }
+
+    fun dismissIncomingCall() {
+        _state.update { it.copy(incomingCall = null) }
+    }
+
+    fun clearBusyNotice() {
+        _state.update { it.copy(busyNotice = null, busyTargetRoomId = null, busyTargetRoomName = null) }
+    }
+
+    private fun enterRoom(roomId: String, roomName: String, mode: String, permanent: Boolean) {
+        _state.update {
+            it.copy(
+                inCall = true,
+                roomId = roomId,
+                roomName = roomName,
+                mode = mode,
+                permanentMode = permanent,
+                remoteStreams = emptyMap(),
+                incomingCall = null,
+                busyNotice = null,
+                error = null,
+            )
+        }
+        startTxLoop()
+        if (_state.value.cameraEnabled) startCamera()
+    }
+
+    // ==================== 网络监听与信令 ====================
+
+    private fun startSockets() {
+        udpRxJob = scope.launch {
+            runCatching {
+                val sock = DatagramSocket(null).apply {
+                    reuseAddress = true
+                    broadcast = true
+                    bind(InetSocketAddress(VIDEO_UDP_PORT))
+                }
+                udpSocket = sock
+                val buf = ByteArray(2048)
+                while (isActive && running && !sock.isClosed) {
+                    val dp = DatagramPacket(buf, buf.size)
+                    sock.receive(dp)
+                    val chunk = WalkieVideoProtocol.decodeChunk(dp.data, dp.length, groupId) ?: continue
+                    val cur = _state.value
+                    if (!cur.inCall) continue
+                    val myRoomHash = WalkieTalkieProtocol.shortHash4("vr:${cur.roomId}")
+                    val mySenderHash = WalkieTalkieProtocol.shortHash4(nodeId)
+                    if (chunk.roomHash != myRoomHash || chunk.senderHash == mySenderHash) continue
+                    val jpeg = assembler.addChunk(chunk) ?: continue
+                    val pair = senderHashMap[chunk.senderHash]
+                    val sId = pair?.first ?: "u_${chunk.senderHash.toUInt().toString(16)}"
+                    val sName = pair?.second ?: "队友-${sId.takeLast(4).uppercase()}"
+                    onRemoteJpegFrame(sId, sName, jpeg, channel = "Wi-Fi")
+                }
+            }.onFailure { e ->
+                if (running) LogStore.log("walkie_video", "UDP 视频接收异常：${e.message}")
+            }
+        }
+
+        sigAcceptJob = scope.launch {
+            runCatching {
+                val srv = ServerSocket().apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(VIDEO_SIG_PORT))
+                }
+                sigServer = srv
+                while (isActive && running && !srv.isClosed) {
+                    val client = srv.accept()
+                    scope.launch {
+                        runCatching {
+                            client.soTimeout = 4000
+                            val dis = DataInputStream(client.getInputStream())
+                            val len = dis.readInt()
+                            if (len in 2..16384) {
+                                val raw = ByteArray(len)
+                                dis.readFully(raw)
+                                val obj = json.parseToJsonElement(String(raw, Charsets.UTF_8)).jsonObject
+                                handleSignalObject(obj)
+                            }
+                        }
+                        runCatching { client.close() }
+                    }
+                }
+            }.onFailure { e ->
+                if (running) LogStore.log("walkie_video", "视频信令端口异常：${e.message}")
+            }
+        }
+    }
+
+    /** 由 WalkieTalkieEngine 转发互联网中转收到的 video_sig / video_frame 事件 */
+    fun onInternetEvent(kind: String, obj: JsonObject) {
+        if (!running) return
+        when (kind) {
+            "video_sig" -> {
+                val payload = obj["payload"]?.jsonPrimitive?.content.orEmpty()
+                runCatching {
+                    val sig = json.parseToJsonElement(payload).jsonObject
+                    handleSignalObject(sig)
+                }
+            }
+            "video_frame" -> {
+                val cur = _state.value
+                if (!cur.inCall) return
+                val senderId = obj["senderId"]?.jsonPrimitive?.content.orEmpty()
+                val senderName = obj["senderName"]?.jsonPrimitive?.content.orEmpty().ifBlank { "远端队友" }
+                val roomId = obj["roomId"]?.jsonPrimitive?.content.orEmpty()
+                val b64 = obj["payload"]?.jsonPrimitive?.content.orEmpty()
+                if (senderId.isBlank() || senderId == nodeId || roomId != cur.roomId || b64.isBlank()) return
+                val jpeg = runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull() ?: return
+                onRemoteJpegFrame(senderId, senderName, jpeg, channel = "公网中转")
+            }
+        }
+    }
+
+    private fun handleSignalObject(obj: JsonObject) {
+        val g = obj["g"]?.jsonPrimitive?.content.orEmpty()
+        val sigId = obj["sigId"]?.jsonPrimitive?.content.orEmpty()
+        val type = obj["type"]?.jsonPrimitive?.content.orEmpty()
+        val senderId = obj["senderId"]?.jsonPrimitive?.content.orEmpty()
+        val senderName = obj["senderName"]?.jsonPrimitive?.content.orEmpty().ifBlank { "队友" }
+        val roomId = obj["roomId"]?.jsonPrimitive?.content.orEmpty()
+        val roomName = obj["roomName"]?.jsonPrimitive?.content.orEmpty().ifBlank { "视频通话" }
+        val mode = obj["mode"]?.jsonPrimitive?.content.orEmpty().ifBlank { MODE_GROUP }
+        val permanent = obj["permanent"]?.jsonPrimitive?.content == "true"
+        val targets = obj["targets"]?.jsonPrimitive?.content.orEmpty()
+        if (g != groupId || senderId.isBlank() || senderId == nodeId) return
+        if (sigId.isNotBlank() && !seenSigIds.add(sigId)) return
+        if (seenSigIds.size > 500) seenSigIds.clear()
+
+        // 注册 hash -> 名称映射
+        senderHashMap[WalkieTalkieProtocol.shortHash4(senderId)] = senderId to senderName
+        val now = System.currentTimeMillis()
+        val cur = _state.value
+
+        when (type) {
+            SIG_STATE, SIG_JOIN -> {
+                if (roomId.isNotBlank()) {
+                    peerPresences[senderId] = PeerVideoPresence(
+                        nodeId = senderId,
+                        displayName = senderName,
+                        activeRoomId = roomId,
+                        roomName = roomName,
+                        permanent = permanent,
+                        lastSeenAt = now,
+                    )
+                    updateRoomMember(roomId, roomName, mode, permanent, senderId, senderName, joined = true)
+                }
+            }
+            SIG_LEAVE -> {
+                peerPresences.remove(senderId)
+                if (roomId.isNotBlank()) {
+                    updateRoomMember(roomId, roomName, mode, permanent, senderId, senderName, joined = false)
+                }
+                _state.update { it.copy(remoteStreams = it.remoteStreams - senderId) }
+            }
+            SIG_INVITE -> {
+                if (roomId.isNotBlank()) {
+                    peerPresences[senderId] = PeerVideoPresence(senderId, senderName, roomId, roomName, permanent, now)
+                    updateRoomMember(roomId, roomName, mode, permanent, senderId, senderName, joined = true)
+                }
+                val targetSet = targets.split(',').filter { it.isNotBlank() }.toSet()
+                val isForMe = mode == MODE_GROUP || targetSet.isEmpty() || nodeId in targetSet
+                if (!isForMe) return
+                // 如果本机已在其他房间占线，自动回复 busy
+                if (cur.inCall && cur.roomId != roomId) {
+                    broadcastSignal(
+                        type = SIG_BUSY,
+                        roomId = cur.roomId,
+                        roomName = cur.roomName,
+                        mode = cur.mode,
+                        permanent = cur.permanentMode,
+                        targetIds = senderId,
+                    )
+                    return
+                }
+                if (!cur.inCall) {
+                    _state.update {
+                        it.copy(
+                            incomingCall = IncomingCall(
+                                roomId = roomId,
+                                roomName = roomName,
+                                mode = mode,
+                                callerId = senderId,
+                                callerName = senderName,
+                                permanent = permanent,
+                                ts = now,
+                            )
+                        )
+                    }
+                }
+            }
+            SIG_BUSY -> {
+                if (targets == nodeId && cur.inCall && roomId != cur.roomId) {
+                    _state.update {
+                        it.copy(
+                            busyNotice = "$senderName 正在「${roomName}」中（占线）",
+                            busyTargetRoomId = roomId,
+                            busyTargetRoomName = roomName,
+                        )
+                    }
+                }
+            }
+        }
+        refreshRoomsAndPresences(now)
+    }
+
+    private fun updateRoomMember(
+        roomId: String,
+        roomName: String,
+        mode: String,
+        permanent: Boolean,
+        memberId: String,
+        memberName: String,
+        joined: Boolean,
+    ) {
+        val old = roomsMap[roomId]
+        val now = System.currentTimeMillis()
+        if (joined) {
+            val ids = (old?.memberIds ?: emptySet()) + memberId
+            val names = (old?.memberNames ?: emptyMap()) + (memberId to memberName)
+            roomsMap[roomId] = VideoRoomInfo(
+                roomId = roomId,
+                roomName = roomName.ifBlank { old?.roomName ?: "视频房间" },
+                mode = mode,
+                permanent = permanent || (old?.permanent == true),
+                memberIds = ids,
+                memberNames = names,
+                updatedAt = now,
+            )
+        } else if (old != null) {
+            val ids = old.memberIds - memberId
+            val names = old.memberNames - memberId
+            if (ids.isEmpty() && !old.permanent) {
+                roomsMap.remove(roomId)
+            } else {
+                roomsMap[roomId] = old.copy(memberIds = ids, memberNames = names, updatedAt = now)
+            }
+        }
+    }
+
+    private fun startStateBroadcast() {
+        stateBroadcastJob?.cancel()
+        stateBroadcastJob = scope.launch {
+            while (isActive && running) {
+                val cur = _state.value
+                if (cur.inCall && cur.roomId.isNotBlank()) {
+                    broadcastSignal(
+                        type = SIG_STATE,
+                        roomId = cur.roomId,
+                        roomName = cur.roomName,
+                        mode = cur.mode,
+                        permanent = cur.permanentMode,
+                    )
+                }
+                refreshRoomsAndPresences(System.currentTimeMillis())
+                delay(3000L)
+            }
+        }
+    }
+
+    private fun refreshRoomsAndPresences(now: Long) {
+        peerPresences.entries.removeIf { now - it.value.lastSeenAt > 12_000L }
+        roomsMap.entries.removeIf { now - it.value.updatedAt > 15_000L }
+        // 清理超过 5 秒未更新画面的远端视频流
+        val curStreams = _state.value.remoteStreams
+        val aliveStreams = curStreams.filterValues { now - it.updatedAt <= 5_000L }
+        val hint = when {
+            aliveStreams.values.any { it.channel == "Wi-Fi" } && aliveStreams.values.any { it.channel == "公网中转" } -> "Wi-Fi + 公网混合"
+            aliveStreams.values.any { it.channel == "公网中转" } -> "公网中转"
+            internetRelay.status.value.connected -> "Wi-Fi 优先 · 公网就绪"
+            else -> "Wi-Fi 直连"
+        }
+        _state.update {
+            it.copy(
+                activeRooms = roomsMap.values.sortedByDescending { r -> r.memberIds.size },
+                peerPresences = peerPresences.toMap(),
+                remoteStreams = aliveStreams,
+                transportHint = hint,
+            )
+        }
+    }
+
+    private fun broadcastSignal(
+        type: String,
+        roomId: String,
+        roomName: String,
+        mode: String,
+        permanent: Boolean,
+        targetIds: String = "",
+    ) {
+        val obj = buildJsonObject {
+            put("g", groupId)
+            put("sigId", UUID.randomUUID().toString().take(12))
+            put("type", type)
+            put("senderId", nodeId)
+            put("senderName", displayName)
+            put("roomId", roomId)
+            put("roomName", roomName)
+            put("mode", mode)
+            put("permanent", permanent.toString())
+            put("targets", targetIds)
+        }.toString()
+
+        // 1. 局域网 TCP 直连发送给已知邻居
+        val bytes = obj.toByteArray(Charsets.UTF_8)
+        val ips = peerIpsProvider().filter { it.isNotBlank() && !it.startsWith("BLE") && it != "公网中转" }.distinct()
+        scope.launch {
+            ips.forEach { ip ->
+                runCatching {
+                    Socket().use { s ->
+                        s.connect(InetSocketAddress(ip, VIDEO_SIG_PORT), 1200)
+                        val dos = DataOutputStream(s.getOutputStream())
+                        dos.writeInt(bytes.size)
+                        dos.write(bytes)
+                        dos.flush()
+                    }
+                }
+            }
+        }
+
+        // 2. 互联网公网中转同步信令
+        if (internetRelay.status.value.connected) {
+            internetRelay.pushEvent("video_sig", UUID.randomUUID().toString().take(12), obj)
+        }
+    }
+
+    // ==================== 视频发送节流与背压 ====================
+
+    private fun startTxLoop() {
+        txLoopJob?.cancel()
+        txFpsWindowStart = System.currentTimeMillis()
+        txFrameCount = 0
+        txLoopJob = scope.launch {
+            while (isActive && running && _state.value.inCall) {
+                val jpeg = latestTxJpeg.getAndSet(null)
+                if (jpeg == null) {
+                    delay(25L)
+                    continue
+                }
+                sendVideoFrame(jpeg)
+                val peerCount = _state.value.remoteStreams.size
+                val minIntervalMs = when {
+                    internetRelay.status.value.connected && peerIpsProvider().none { it.isNotBlank() && !it.startsWith("BLE") && it != "公网中转" } -> 200L // 纯公网 5fps
+                    peerCount >= 3 -> 165L // 4+ 路宫格 6fps
+                    peerCount >= 1 -> 125L // 2~3 路 8fps
+                    else -> 100L           // 单路 10fps
+                }
+                delay(minIntervalMs)
+            }
+        }
+    }
+
+    private fun sendVideoFrame(jpeg: ByteArray) {
+        val cur = _state.value
+        val frameId = frameIdGen.incrementAndGet()
+        val sock = udpSocket
+        // 1. 局域网 Wi-Fi UDP 分片直发
+        if (sock != null && !sock.isClosed) {
+            val chunks = WalkieVideoProtocol.splitFrame(groupId, cur.roomId, nodeId, frameId, jpeg)
+            val bcasts = localBroadcastsProvider()
+            val directIps = peerIpsProvider().filter { it.isNotBlank() && !it.startsWith("BLE") && it != "公网中转" }.distinct()
+            for (c in chunks) {
+                if (directIps.isNotEmpty()) {
+                    for (ip in directIps) {
+                        runCatching { sock.send(DatagramPacket(c, c.size, InetAddress.getByName(ip), VIDEO_UDP_PORT)) }
+                    }
+                } else {
+                    for (addr in bcasts) {
+                        runCatching { sock.send(DatagramPacket(c, c.size, addr, VIDEO_UDP_PORT)) }
+                    }
+                }
+            }
+        }
+        // 2. 公网中转：当有公网中转连接且存在远端或无局域网直连时推送最新帧
+        if (internetRelay.status.value.connected) {
+            val b64 = Base64.encodeToString(jpeg, Base64.NO_WRAP)
+            internetRelay.pushEvent(
+                kind = "video_frame",
+                msgId = frameId.toString(),
+                payloadText = b64,
+                extra = mapOf("roomId" to cur.roomId),
+            )
+        }
+    }
+
+    private fun onRemoteJpegFrame(senderId: String, senderName: String, jpeg: ByteArray, channel: String) {
+        val bmp = runCatching { BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) }.getOrNull() ?: return
+        val now = System.currentTimeMillis()
+        val counter = streamFpsCounters[senderId]
+        val (winStart, cnt) = if (counter == null || now - counter.first >= 1000L) {
+            now to 1
+        } else {
+            counter.first to (counter.second + 1)
+        }
+        streamFpsCounters[senderId] = winStart to cnt
+        val oldFps = _state.value.remoteStreams[senderId]?.fps ?: cnt
+        val displayFps = if (now - winStart >= 900L || oldFps == 0) cnt else oldFps
+
+        _state.update { st ->
+            val updated = st.remoteStreams.toMutableMap()
+            updated[senderId] = RemoteStream(
+                senderId = senderId,
+                senderName = senderName,
+                bitmap = bmp,
+                channel = channel,
+                fps = displayFps,
+                updatedAt = now,
+            )
+            st.copy(remoteStreams = updated)
+        }
+    }
+
+    // ==================== Camera2 实时低分辨率采集 ====================
+
+    @SuppressLint("MissingPermission")
+    private fun startCamera() {
+        if (!CameraSnapshotHelper.hasCameraPermission(context)) {
+            _state.update { it.copy(error = "缺少相机权限，无法开启视频画面") }
+            return
+        }
+        stopCamera()
+        val cm = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager ?: return
+        val thread = HandlerThread("WalkieVideoCam").apply { start() }
+        val handler = Handler(thread.looper)
+        camThread = thread
+        camHandler = handler
+
+        runCatching {
+            val ids = cm.cameraIdList
+            if (ids.isEmpty()) {
+                _state.update { it.copy(error = "未检测到可用摄像头") }
+                return@runCatching
+            }
+            val wantFacing = if (_state.value.useFrontCamera) {
+                CameraCharacteristics.LENS_FACING_FRONT
+            } else {
+                CameraCharacteristics.LENS_FACING_BACK
+            }
+            val cameraId = ids.firstOrNull { id ->
+                cm.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING) == wantFacing
+            } ?: ids.first()
+
+            val chars = cm.getCameraCharacteristics(cameraId)
+            val sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
+            val isFront = chars.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT
+            val isFlipped = flippedModels.any { Build.MODEL.contains(it, ignoreCase = true) }
+            val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            val sizes = map?.getOutputSizes(ImageFormat.YUV_420_888) ?: emptyArray()
+            // 选用低分辨率 320x240 或最接近 360px 宽的尺寸，保证多路流畅不卡顿
+            val targetSize = sizes.filter { it.width in 240..480 && it.height in 180..360 }
+                .minByOrNull { kotlin.math.abs(it.width - 320) }
+                ?: sizes.minByOrNull { it.width * it.height }
+                ?: Size(320, 240)
+
+            val reader = ImageReader.newInstance(targetSize.width, targetSize.height, ImageFormat.YUV_420_888, 2)
+            imageReader = reader
+            reader.setOnImageAvailableListener({ ir ->
+                val img = runCatching { ir.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
+                try {
+                    val now = System.currentTimeMillis()
+                    if (now - lastCaptureAtMs < 95L) return@setOnImageAvailableListener
+                    lastCaptureAtMs = now
+                    val rawJpeg = yuv420ToJpeg(img, quality = 52) ?: return@setOnImageAvailableListener
+                    val rotated = rotateBitmapIfNeeded(rawJpeg, sensorOrientation, isFront, isFlipped)
+                    if (rotated != null) {
+                        txFrameCount++
+                        val fpsNow = if (now - txFpsWindowStart >= 1000L) {
+                            val v = txFrameCount
+                            txFrameCount = 0
+                            txFpsWindowStart = now
+                            v
+                        } else _state.value.localFps
+                        _state.update { it.copy(localFrame = rotated.first, localFps = fpsNow) }
+                        // 仅覆盖最新待发帧，绝不堆积
+                        latestTxJpeg.set(rotated.second)
+                    }
+                } finally {
+                    runCatching { img.close() }
+                }
+            }, handler)
+
+            cm.openCamera(cameraId, object : CameraDevice.StateCallback() {
+                override fun onOpened(camera: CameraDevice) {
+                    cameraDevice = camera
+                    runCatching {
+                        val req = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                            addTarget(reader.surface)
+                            set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                        }
+                        @Suppress("DEPRECATION")
+                        camera.createCaptureSession(listOf(reader.surface), object : CameraCaptureSession.StateCallback() {
+                            override fun onConfigured(session: CameraCaptureSession) {
+                                captureSession = session
+                                runCatching { session.setRepeatingRequest(req.build(), null, handler) }
+                            }
+                            override fun onConfigureFailed(session: CameraCaptureSession) {
+                                _state.update { it.copy(error = "视频预览配置失败") }
+                            }
+                        }, handler)
+                    }
+                }
+                override fun onDisconnected(camera: CameraDevice) {
+                    runCatching { camera.close() }
+                    cameraDevice = null
+                }
+                override fun onError(camera: CameraDevice, error: Int) {
+                    runCatching { camera.close() }
+                    cameraDevice = null
+                    _state.update { it.copy(error = "摄像头启动失败（错误码 $error）") }
+                }
+            }, handler)
+        }.onFailure { e ->
+            _state.update { it.copy(error = "打开摄像头异常：${e.message}") }
+        }
+    }
+
+    private fun stopCamera() {
+        runCatching { captureSession?.close() }; captureSession = null
+        runCatching { cameraDevice?.close() }; cameraDevice = null
+        runCatching { imageReader?.close() }; imageReader = null
+        runCatching { camThread?.quitSafely() }; camThread = null
+        camHandler = null
+    }
+
+    private fun yuv420ToJpeg(image: Image, quality: Int): ByteArray? = runCatching {
+        val yBuffer = image.planes[0].buffer
+        val uBuffer = image.planes[1].buffer
+        val vBuffer = image.planes[2].buffer
+        val ySize = yBuffer.remaining()
+        val uSize = uBuffer.remaining()
+        val vSize = vBuffer.remaining()
+        val nv21 = ByteArray(ySize + uSize + vSize)
+        yBuffer.get(nv21, 0, ySize)
+        vBuffer.get(nv21, ySize, vSize)
+        uBuffer.get(nv21, ySize + vSize, uSize)
+        val out = ByteArrayOutputStream()
+        YuvImage(nv21, ImageFormat.NV21, image.width, image.height, null)
+            .compressToJpeg(Rect(0, 0, image.width, image.height), quality, out)
+        out.toByteArray()
+    }.getOrNull()
+
+    private fun rotateBitmapIfNeeded(
+        jpegBytes: ByteArray,
+        sensorOrientation: Int,
+        isFront: Boolean,
+        isFlippedModel: Boolean,
+    ): Pair<Bitmap, ByteArray>? = runCatching {
+        val src = BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size) ?: return@runCatching null
+        val extra = if (isFlippedModel) 180 else 0
+        val deg = ((sensorOrientation + extra) % 360 + 360) % 360
+        val bmp = if (deg == 0 && !isFront) {
+            src
+        } else {
+            val m = Matrix()
+            if (deg != 0) m.postRotate(deg.toFloat())
+            if (isFront) m.postScale(-1f, 1f)
+            Bitmap.createBitmap(src, 0, 0, src.width, src.height, m, true).also {
+                if (it !== src) src.recycle()
+            }
+        }
+        val out = ByteArrayOutputStream()
+        bmp.compress(Bitmap.CompressFormat.JPEG, 52, out)
+        bmp to out.toByteArray()
+    }.getOrNull()
+}
