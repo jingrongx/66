@@ -1,6 +1,8 @@
 package com.lvyoubao.app.data.walkie
 
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -21,6 +23,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
+import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -29,10 +32,13 @@ import okhttp3.RequestBody.Companion.toRequestBody
 /**
  * Wi-Fi 对讲机 —— 第 3 层：互联网公网中转通道（配合 `tools/walkie_relay_server.py`）。
  *
- * 设计原则：
- * - 近场 Wi-Fi / BLE 优先；当配置了公网中转服务器 URL 且设备有互联网时自动拉起长轮询通道；
- * - 默认地址为空，绝不偷连第三方未知服务器；
- * - 按 `groupId + token` 严格分房，支持语音帧/文字消息/位置心跳/ACK 回执远距离互通。
+ * 抗卡顿与稳定性架构：
+ * - **三通道发送隔离**：
+ *   1. 信令/文本/心跳：立即直发，绝不被音视频堵住；
+ *   2. 语音专用有界队列（上限 6 帧，满丢最老帧，单协程串行发送，杜绝并发雪崩）；
+ *   3. 视频最新单帧覆盖槽（永远只发最新一帧，上一帧未发完时自动淘汰旧帧，公网再抖也不堆积）。
+ * - **独立读写连接池**：pull 长轮询与 push 实时发送互不抢占连接。
+ * - 默认地址为空，绝不偷连第三方未知服务器；按 `groupId + token` 严格分房。
  */
 class WalkieInternetRelay(
     private val onRemoteEvent: (JsonObject) -> Unit,
@@ -46,14 +52,33 @@ class WalkieInternetRelay(
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val json = Json { ignoreUnknownKeys = true }
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(5, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
-        .writeTimeout(15, TimeUnit.SECONDS)
+
+    /** 长轮询专用客户端 */
+    private val pullClient = OkHttpClient.Builder()
+        .connectionPool(ConnectionPool(2, 30, TimeUnit.SECONDS))
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .readTimeout(18, TimeUnit.SECONDS)
+        .writeTimeout(6, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
+        .build()
+
+    /** 实时发送专用客户端（短超时快速失败，绝不拖死后续帧） */
+    private val pushClient = OkHttpClient.Builder()
+        .connectionPool(ConnectionPool(4, 30, TimeUnit.SECONDS))
+        .connectTimeout(3, TimeUnit.SECONDS)
+        .readTimeout(4, TimeUnit.SECONDS)
+        .writeTimeout(5, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
         .build()
 
     private val _status = MutableStateFlow(RelayStatus())
     val status: StateFlow<RelayStatus> = _status.asStateFlow()
+
+    /** 语音专用有界发送队列（上限 6 帧 = 240ms，杜绝并发 HTTP POST 堵死连接池） */
+    private val audioTxQueue = LinkedBlockingQueue<String>(6)
+
+    /** 视频最新单帧覆盖槽（永远只发最新一帧） */
+    private val videoTxLatest = AtomicReference<String?>(null)
 
     @Volatile private var baseUrl = ""
     @Volatile private var groupId = ""
@@ -62,6 +87,8 @@ class WalkieInternetRelay(
     @Volatile private var displayName = ""
     @Volatile private var lastSeq = 0L
     @Volatile private var pollJob: Job? = null
+    @Volatile private var audioSenderJob: Job? = null
+    @Volatile private var videoSenderJob: Job? = null
 
     fun start(
         serverUrl: String,
@@ -82,19 +109,46 @@ class WalkieInternetRelay(
         this.nodeId = nodeId
         this.displayName = displayName
         stop()
+        audioTxQueue.clear()
+        videoTxLatest.set(null)
+
         pollJob = scope.launch {
             while (isActive) {
                 val ok = pullOnce()
                 if (!ok) {
                     _status.value = RelayStatus(connected = false, serverUrl = cleanUrl, hint = "公网中转重连中…")
-                    delay(3000L)
+                    delay(1500L)
                 }
+            }
+        }
+        // 单协程串行发送语音帧（绝不堆积并发）
+        audioSenderJob = scope.launch {
+            while (isActive) {
+                val body = runCatching {
+                    audioTxQueue.poll(500, TimeUnit.MILLISECONDS)
+                }.getOrNull() ?: continue
+                postJsonBlocking(body)
+            }
+        }
+        // 单协程覆盖式发送最新视频帧（永远只发最新一帧）
+        videoSenderJob = scope.launch {
+            while (isActive) {
+                val body = videoTxLatest.getAndSet(null)
+                if (body == null) {
+                    delay(35L)
+                    continue
+                }
+                postJsonBlocking(body)
             }
         }
     }
 
     fun stop() {
         pollJob?.cancel(); pollJob = null
+        audioSenderJob?.cancel(); audioSenderJob = null
+        videoSenderJob?.cancel(); videoSenderJob = null
+        audioTxQueue.clear()
+        videoTxLatest.set(null)
         if (baseUrl.isNotBlank()) {
             _status.value = RelayStatus(connected = false, serverUrl = baseUrl, hint = "已断开")
         }
@@ -104,7 +158,7 @@ class WalkieInternetRelay(
         val enc = { s: String -> java.net.URLEncoder.encode(s, "UTF-8") }
         val url = "$baseUrl/api/pull?g=${enc(groupId)}&t=${enc(groupToken)}&node=${enc(nodeId)}&since=$lastSeq"
         val req = Request.Builder().url(url).get().build()
-        client.newCall(req).execute().use { resp ->
+        pullClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) return@runCatching false
             val bodyStr = resp.body?.string().orEmpty()
             val root = json.parseToJsonElement(bodyStr).jsonObject
@@ -119,32 +173,55 @@ class WalkieInternetRelay(
         }
     }.getOrDefault(false)
 
-    /** 推送一条事件至公网中转房间 */
+    private fun postJsonBlocking(jsonBody: String) {
+        val url = baseUrl
+        if (url.isBlank()) return
+        runCatching {
+            val req = Request.Builder()
+                .url("$url/api/push")
+                .post(jsonBody.toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+            pushClient.newCall(req).execute().close()
+        }
+    }
+
+    /** 推送一条事件至公网中转房间（按类型自动分流到独立车道，彻底防阻塞） */
     fun pushEvent(kind: String, msgId: String, payloadText: String = "", extra: Map<String, String> = emptyMap()) {
         val url = baseUrl
         if (url.isBlank() || groupId.isBlank() || groupToken.isBlank()) return
-        scope.launch {
-            runCatching {
-                val obj = buildJsonObject {
-                    put("g", groupId)
-                    put("t", groupToken)
-                    put("senderId", nodeId)
-                    put("senderName", displayName)
-                    put("kind", kind)
-                    put("msgId", msgId)
-                    put("payload", payloadText)
-                    extra.forEach { (k, v) -> put(k, JsonPrimitive(v)) }
+        val objStr = buildJsonObject {
+            put("g", groupId)
+            put("t", groupToken)
+            put("senderId", nodeId)
+            put("senderName", displayName)
+            put("kind", kind)
+            put("msgId", msgId)
+            put("payload", payloadText)
+            extra.forEach { (k, v) -> put(k, JsonPrimitive(v)) }
+        }.toString()
+
+        when (kind) {
+            "video_frame" -> {
+                // 最新单帧覆盖，公网再慢也绝不堆积
+                videoTxLatest.set(objStr)
+            }
+            "audio" -> {
+                // 语音有界队列：满时淘汰最老帧保证低延迟实时性
+                if (!audioTxQueue.offer(objStr)) {
+                    audioTxQueue.poll()
+                    audioTxQueue.offer(objStr)
                 }
-                val req = Request.Builder()
-                    .url("$url/api/push")
-                    .post(obj.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
-                    .build()
-                client.newCall(req).execute().close()
+            }
+            else -> {
+                // 信令/文字/心跳/ACK 立即直发
+                scope.launch { postJsonBlocking(objStr) }
             }
         }
     }
 
     companion object {
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
         fun normalizeUrl(raw: String): String {
             val trimmed = raw.trim().trimEnd('/')
             if (trimmed.isBlank()) return ""

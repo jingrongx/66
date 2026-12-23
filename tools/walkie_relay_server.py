@@ -54,6 +54,7 @@ def get_room(group_id: str, token: str) -> dict[str, Any]:
             room = {
                 "seq": 0,
                 "events": deque(maxlen=MAX_EVENTS_PER_ROOM),
+                "latest_video": {},  # (senderId, roomId) -> 最新视频帧事件（O(1)覆盖，绝不遍历阻塞）
                 "cond": threading.Condition(),
                 "files": {},  # fileId -> (path, name)
             }
@@ -100,11 +101,23 @@ class RelayHandler(BaseHTTPRequestHandler):
                 return
             room = get_room(g, t)
             cond: threading.Condition = room["cond"]
+
+            def collect_items() -> list[dict[str, Any]]:
+                out = [e for e in room["events"] if e["seq"] > since and e.get("senderId") != node]
+                # 视频帧独立 O(1) 槽位：每个发送者每次 pull 最多只返回 1 帧最新画面，公网零堆积
+                latest_map = room.get("latest_video", {})
+                for (sid, _rid), ve in list(latest_map.items()):
+                    if sid != node and ve["seq"] > since:
+                        out.append(ve)
+                if len(out) > 1:
+                    out.sort(key=lambda x: x["seq"])
+                return out
+
             with cond:
-                items = [e for e in room["events"] if e["seq"] > since and e.get("senderId") != node]
+                items = collect_items()
                 if not items:
                     cond.wait(timeout=12.0)
-                    items = [e for e in room["events"] if e["seq"] > since and e.get("senderId") != node]
+                    items = collect_items()
                 cur_seq = room["seq"]
             self._send_json(200, {"ok": True, "seq": cur_seq, "events": items})
             return
@@ -165,20 +178,16 @@ class RelayHandler(BaseHTTPRequestHandler):
             room = get_room(g, t)
             cond: threading.Condition = room["cond"]
             with cond:
-                # 若是高频视频帧，先清理同一发送者的未消费旧视频帧，保证公网中转绝不堆积卡顿
-                if body.get("kind") == "video_frame":
-                    sid = body.get("senderId")
-                    rid = body.get("roomId")
-                    kept = [
-                        e for e in room["events"]
-                        if not (e.get("kind") == "video_frame" and e.get("senderId") == sid and e.get("roomId") == rid)
-                    ]
-                    room["events"].clear()
-                    room["events"].extend(kept)
                 room["seq"] += 1
                 seq = room["seq"]
                 event = {**body, "seq": seq, "serverTs": int(time.time() * 1000)}
-                room["events"].append(event)
+                if body.get("kind") == "video_frame":
+                    # O(1) 最新帧覆盖：彻底消除全量遍历复制队列导致的锁争抢与延迟尖峰
+                    sid = str(body.get("senderId", ""))
+                    rid = str(body.get("roomId", ""))
+                    room["latest_video"][(sid, rid)] = event
+                else:
+                    room["events"].append(event)
                 cond.notify_all()
             self._send_json(200, {"ok": True, "seq": seq})
             return
