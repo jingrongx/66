@@ -1,5 +1,10 @@
 package com.lvyoubao.app.ui.walkie
 
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -69,6 +74,7 @@ private data class VideoTileData(
     val isLocal: Boolean,
     val batteryPct: Int = -1,
     val charging: Boolean = false,
+    val isSpeaking: Boolean = false,
 )
 
 /**
@@ -82,6 +88,7 @@ fun WalkieVideoRoomContent(
     videoState: WalkieVideoEngine.UiState,
     myName: String,
     transmittingAudio: Boolean,
+    activeSpeakerName: String? = null,
     onToggleCamera: () -> Unit,
     onSwitchCamera: () -> Unit,
     onRotateCamera: () -> Unit,
@@ -109,6 +116,8 @@ fun WalkieVideoRoomContent(
         videoState.remoteStreams,
         videoState.cameraEnabled,
         myName,
+        transmittingAudio,
+        activeSpeakerName,
     ) {
         buildList {
             add(
@@ -121,6 +130,7 @@ fun WalkieVideoRoomContent(
                     isLocal = true,
                     batteryPct = videoState.localBatteryPct,
                     charging = videoState.localCharging,
+                    isSpeaking = transmittingAudio,
                 )
             )
             videoState.remoteStreams.values.sortedBy { it.senderName }.forEach { s ->
@@ -134,6 +144,7 @@ fun WalkieVideoRoomContent(
                         isLocal = false,
                         batteryPct = s.batteryPct,
                         charging = s.charging,
+                        isSpeaking = !activeSpeakerName.isNullOrBlank() && s.senderName == activeSpeakerName,
                     )
                 )
             }
@@ -324,13 +335,32 @@ private fun VideoTileCard(
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
+    // 说话人高亮呼吸脉冲动效：仅在真实说话时激活，边框与发光柔和高亮
+    val pulseTransition = rememberInfiniteTransition(label = "speaking_pulse")
+    val pulse by pulseTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 520),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "pulse_alpha",
+    )
+    val borderColor = when {
+        tile.isSpeaking && tile.isLocal -> Color(0xFF38BDF8).copy(alpha = 0.65f + 0.35f * pulse)
+        tile.isSpeaking -> Color(0xFF4ADE80).copy(alpha = 0.65f + 0.35f * pulse)
+        tile.isLocal -> Color(0xFF38BDF8).copy(alpha = 0.55f)
+        else -> Color(0xFF22C55E).copy(alpha = 0.45f)
+    }
+    val borderWidth = if (tile.isSpeaking) (2.5f + 1.8f * pulse).dp else 1.5.dp
+
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(12.dp))
             .background(Color(0xFF0A0E13))
             .border(
-                width = 1.5.dp,
-                color = if (tile.isLocal) Color(0xFF38BDF8) else Color(0xFF22C55E),
+                width = borderWidth,
+                color = borderColor,
                 shape = RoundedCornerShape(12.dp),
             )
             .clickable { onClick() },
@@ -380,21 +410,48 @@ private fun VideoTileCard(
             )
         }
 
-        // 底部设备名条
-        Box(
+        // 底部设备名条（说话中显示醒目呼吸圆点与「正在说话」高亮徽章）
+        Row(
             modifier = Modifier
                 .align(Alignment.BottomStart)
                 .fillMaxWidth()
-                .background(Color(0x99000000))
+                .background(
+                    if (tile.isSpeaking) {
+                        (if (tile.isLocal) Color(0xCC0369A1) else Color(0xCC15803D))
+                    } else {
+                        Color(0x99000000)
+                    },
+                )
                 .padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
+            if (tile.isSpeaking) {
+                Box(
+                    modifier = Modifier
+                        .size((7f + 3f * pulse).dp)
+                        .clip(CircleShape)
+                        .background(Color(0xFFBBF7D0)),
+                )
+            }
             Text(
                 text = tile.title,
                 color = Color.White,
                 fontSize = 12.sp,
+                fontWeight = if (tile.isSpeaking) FontWeight.Bold else FontWeight.Normal,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
             )
+            if (tile.isSpeaking) {
+                Text(
+                    text = "说话中",
+                    color = Color(0xFFDCFCE7),
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                )
+            }
         }
     }
 }

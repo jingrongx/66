@@ -154,6 +154,8 @@ app/src/main/java/com/lvyoubao/app/
 
 ## 📜 更新日志
 
+**v0.9.142** · **多人视频画面新增说话人高亮呼吸动效（脉冲亮边 + 说话中徽章）**——`WalkieVideoScreen` 与 `WalkieTalkieScreen` 联动真实 `transmitting` / `activeSpeaker` 状态：当本机或某位队友正在说话时，对应视频画面自动亮起脉冲呼吸边框（本机亮蓝、队友亮绿，宽度 `2.5dp~4.3dp` 柔和呼吸）、底部名字条高亮变色并展示动态呼吸圆点与「说话中」徽章，一眼分辨当前发言者。`testDebugUnitTest` 全部通过。
+
 **v0.9.141** · **明亮通透人声再增强、视频画面显示真实电量/充电图标、修复全屏画幅裁切并提升视频清晰度**——① **人声更明亮清脆**：`WalkieAudioProcessor` 高通提升至 `140Hz` 彻底去闷，高频清晰度激励提升（发送 `0.52` / 接收 `0.28` + `1.22` 倍饱满响度补偿），声音更明亮透亮。② **各视频画面显示真实电量/充电状态**：`WalkieVideoEngine` 采集系统真实电量与充电状态随房间信令同步，`WalkieVideoScreen` 在每个画面右上角绘制电池图标（未充电显示内部百分比，充电中显示绿色 `⚡` 图标与百分比；旧版未上报不显示假数据）。③ **全画幅完整显示无裁切**：视频卡片与放大单看模式由 `ContentScale.Crop` 改为 `ContentScale.Fit`，彻底解决左右画面被剪切问题。④ **画面更清晰**：目标分辨率由 `320×240` 提升至 `480×360~640×480`，JPEG 质量由 `52` 提升至 `68`，单帧最大分片放宽至 `192`（约 210KB），在保持流畅背压前提下画质明显提升。全量 `testDebugUnitTest` 全部通过。
 
 **v0.9.140** · **超清晰 HD 人声增强、彻底根治重复播报与音频延迟、修复新加入设备视频不可见 Bug**——① **彻底根治重复播报与高延迟**：`WalkieTalkieEngine.onInternetEvent("audio")` 补齐 `seen.markIfNew(msgId)` 严格去重与 `2.5s` Wi-Fi 优先滞回锁定，消除局域网/公网双路重复播报；播放队列 `rxAudioQueue` 由 24 帧（960ms）收紧至 8 帧（320ms），`AudioTrack` 缓冲收紧至 160ms，大幅压低通话延迟。② **升级超清晰 HD 宽带人声链**：`WalkieAudioProcessor` 改为级联 `120Hz` 高通去闷 + `2kHz~6kHz` 人声清晰度增强（Presence Boost）+ 智能人声 AGC（仅说话期间平滑拉升偏小声设备，绝不放大底噪）；接收端同步增加去闷与清晰度提亮；若硬件 `NoiseSuppressor` 已启用，不再叠加 RNNoise 3x 线性重采样，杜绝双重降噪发糊。③ **根治新加入/重连设备其他设备看不到画面**：`WalkieVideoProtocol.FrameAssembler` 新增 `resetSender` 与 `2.5s` 会话超时自动重置（清除旧帧号与旧时间戳），`WalkieVideoEngine` 改用时间戳低位初始化 `frameIdGen` 并在收到 `SIG_JOIN/LEAVE` 时主动重置重组状态，无需退出 App 即可双向实时出画面。补充 AGC/清晰度与重连 `frameId` 归零单测，全部通过。

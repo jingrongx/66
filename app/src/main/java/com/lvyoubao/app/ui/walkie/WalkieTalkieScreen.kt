@@ -503,6 +503,7 @@ fun WalkieTalkieScreen(
                     videoState = videoState,
                     myName = myLabel,
                     transmittingAudio = state.transmitting,
+                    activeSpeakerName = state.activeSpeaker,
                     onToggleCamera = { engine.videoEngine.toggleCamera() },
                     onSwitchCamera = { engine.videoEngine.switchCamera() },
                     onRotateCamera = {
