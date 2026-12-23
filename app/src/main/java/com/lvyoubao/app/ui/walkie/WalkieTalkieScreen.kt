@@ -20,12 +20,14 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -301,11 +303,15 @@ fun WalkieTalkieScreen(
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
-            .windowInsetsPadding(WindowInsets.safeDrawing)
-            .padding(horizontal = 16.dp),
+            .windowInsetsPadding(WindowInsets.safeDrawing),
     ) {
         val isLandscape = maxWidth > maxHeight || maxHeight < 460.dp
-        Column(modifier = Modifier.fillMaxSize()) {
+        val isCompactLandscape = isLandscape && maxWidth < 560.dp
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = if (isCompactLandscape) 8.dp else 16.dp),
+        ) {
             // ---------- 统一顶栏 ----------
             Row(
                 modifier = Modifier
@@ -313,7 +319,10 @@ fun WalkieTalkieScreen(
                     .padding(top = if (isLandscape) 2.dp else 6.dp, bottom = if (isLandscape) 2.dp else 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                IconButton(onClick = { if (page != WalkiePage.CALL) page = WalkiePage.CALL else onClose() }) {
+                IconButton(
+                    onClick = { if (page != WalkiePage.CALL) page = WalkiePage.CALL else onClose() },
+                    modifier = if (isCompactLandscape) Modifier.size(38.dp) else Modifier,
+                ) {
                     Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
                 }
                 Column(Modifier.weight(1f)) {
@@ -340,13 +349,27 @@ fun WalkieTalkieScreen(
                     }
                 }
                 if (page == WalkiePage.CALL) {
-                    TextButton(onClick = { page = WalkiePage.CHAT }) {
-                        Text(if (chatMessages.isEmpty()) "消息" else "消息(${chatMessages.size})", fontWeight = FontWeight.Bold)
+                    TextButton(
+                        onClick = { page = WalkiePage.CHAT },
+                        contentPadding = if (isCompactLandscape) PaddingValues(horizontal = 8.dp, vertical = 0.dp) else ButtonDefaults.TextButtonContentPadding,
+                        modifier = if (isCompactLandscape) Modifier.heightIn(min = 32.dp) else Modifier,
+                    ) {
+                        Text(
+                            if (chatMessages.isEmpty()) "消息" else "消息(${chatMessages.size})",
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                        )
                     }
-                    IconButton(onClick = { page = WalkiePage.RADAR }) {
+                    IconButton(
+                        onClick = { page = WalkiePage.RADAR },
+                        modifier = if (isCompactLandscape) Modifier.size(36.dp) else Modifier,
+                    ) {
                         Icon(Icons.Default.LocationOn, contentDescription = "队友位置")
                     }
-                    IconButton(onClick = { page = WalkiePage.SETTINGS }) {
+                    IconButton(
+                        onClick = { page = WalkiePage.SETTINGS },
+                        modifier = if (isCompactLandscape) Modifier.size(36.dp) else Modifier,
+                    ) {
                         Icon(Icons.Default.Settings, contentDescription = "对讲机设置")
                     }
                 }
@@ -360,8 +383,16 @@ fun WalkieTalkieScreen(
                     if (isActiveVoice) {
                         val activeLevel = if (state.transmitting) state.txLevel else state.rxLevel
                         val ringColor = if (state.transmitting) Color(0xFFEF4444) else Color(0xFF10B981)
-                        val outerSize = if (isLandscape) 96.dp else 136.dp
-                        val innerSize = if (isLandscape) 74.dp else 100.dp
+                        val outerSize = when {
+                            isCompactLandscape -> 68.dp
+                            isLandscape -> 96.dp
+                            else -> 136.dp
+                        }
+                        val innerSize = when {
+                            isCompactLandscape -> 54.dp
+                            isLandscape -> 74.dp
+                            else -> 100.dp
+                        }
                         Box(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
@@ -446,18 +477,36 @@ fun WalkieTalkieScreen(
                         Column(
                             Modifier
                                 .fillMaxSize()
-                                .padding(horizontal = 12.dp, vertical = 10.dp)
+                                .padding(
+                                    horizontal = if (isCompactLandscape) 10.dp else 12.dp,
+                                    vertical = if (isCompactLandscape) 8.dp else 10.dp,
+                                )
                                 .verticalScroll(rememberScrollState()),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(if (isCompactLandscape) 6.dp else 8.dp),
                         ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
                                 Text(
-                                    "在线队友（${state.peers.size} 台）",
+                                    if (isCompactLandscape) "在线队友 (${state.peers.size})" else "在线队友（${state.peers.size} 台）",
                                     style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f),
                                 )
-                                TextButton(onClick = { page = WalkiePage.RADAR }) { Text("雷达/方位") }
+                                TextButton(
+                                    onClick = { page = WalkiePage.RADAR },
+                                    contentPadding = if (isCompactLandscape) PaddingValues(horizontal = 6.dp, vertical = 0.dp) else ButtonDefaults.TextButtonContentPadding,
+                                    modifier = if (isCompactLandscape) Modifier.heightIn(min = 28.dp) else Modifier,
+                                ) {
+                                    Text(
+                                        if (isCompactLandscape) "雷达" else "雷达/方位",
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                }
                             }
                             if (state.peers.isEmpty()) {
                                 Text(
@@ -492,7 +541,10 @@ fun WalkieTalkieScreen(
                                             },
                                     ) {
                                         Row(
-                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                            modifier = Modifier.padding(
+                                                horizontal = if (isCompactLandscape) 10.dp else 12.dp,
+                                                vertical = if (isCompactLandscape) 8.dp else 10.dp,
+                                            ),
                                             verticalAlignment = Alignment.CenterVertically,
                                         ) {
                                             Box(
@@ -531,16 +583,18 @@ fun WalkieTalkieScreen(
                 }
 
                 val pttControlsRow: @Composable () -> Unit = {
-                    val sideSize = if (isLandscape) 48.dp else 58.dp
-                    val pttSize = if (isLandscape) 94.dp else 116.dp
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = if (isLandscape) 6.dp else 16.dp),
-                        horizontalArrangement = Arrangement.SpaceEvenly,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        // 左：静音
+                    val sideSize = when {
+                        isCompactLandscape -> if (isActiveVoice) 40.dp else 44.dp
+                        isLandscape -> 48.dp
+                        else -> 58.dp
+                    }
+                    val pttSize = when {
+                        isCompactLandscape -> if (isActiveVoice) 84.dp else 96.dp
+                        isLandscape -> 94.dp
+                        else -> 116.dp
+                    }
+
+                    val muteControl: @Composable () -> Unit = {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             Surface(
                                 shape = CircleShape,
@@ -551,14 +605,23 @@ fun WalkieTalkieScreen(
                                     .clickable { engine.setMuted(!state.muted) },
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
-                                    Text(if (state.muted) "🔇" else "🔊", fontSize = if (isLandscape) 18.sp else 22.sp)
+                                    Text(
+                                        if (state.muted) "🔇" else "🔊",
+                                        fontSize = if (isLandscape) 18.sp else 22.sp,
+                                    )
                                 }
                             }
                             Spacer(Modifier.height(4.dp))
-                            Text(if (state.muted) "已静音" else "静音", style = MaterialTheme.typography.labelSmall)
+                            Text(
+                                if (state.muted) "已静音" else "静音",
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
                         }
+                    }
 
-                        // 中：大号按住说话（PTT）
+                    val pttButton: @Composable () -> Unit = {
                         Box(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
@@ -601,10 +664,12 @@ fun WalkieTalkieScreen(
                                 fontSize = if (isLandscape) 15.sp else 17.sp,
                                 fontWeight = FontWeight.Bold,
                                 textAlign = TextAlign.Center,
+                                maxLines = 1,
                             )
                         }
+                    }
 
-                        // 右：停止/开启监听
+                    val listenControl: @Composable () -> Unit = {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             Surface(
                                 shape = CircleShape,
@@ -626,11 +691,49 @@ fun WalkieTalkieScreen(
                                         fontSize = if (isLandscape) 16.sp else 18.sp,
                                         fontWeight = FontWeight.Bold,
                                         color = if (state.running) Color(0xFFEF4444) else MaterialTheme.colorScheme.primary,
+                                        maxLines = 1,
                                     )
                                 }
                             }
                             Spacer(Modifier.height(4.dp))
-                            Text(if (state.running) "停监听" else "开监听", style = MaterialTheme.typography.labelSmall)
+                            Text(
+                                if (state.running) "停监听" else "开监听",
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
+
+                    if (isCompactLandscape) {
+                        // 超紧凑横屏：主按键居中在上，辅助按钮并排在下，避免横向挤压与文字截断
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 4.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(if (isActiveVoice) 10.dp else 16.dp),
+                        ) {
+                            pttButton()
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(24.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                muteControl()
+                                listenControl()
+                            }
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = if (isLandscape) 6.dp else 16.dp),
+                            horizontalArrangement = Arrangement.SpaceEvenly,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            muteControl()
+                            pttButton()
+                            listenControl()
                         }
                     }
                 }
@@ -642,24 +745,24 @@ fun WalkieTalkieScreen(
                             .weight(1f)
                             .fillMaxWidth()
                             .padding(top = 4.dp, bottom = 8.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(if (isCompactLandscape) 8.dp else 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         peerListCard(
                             Modifier
-                                .weight(1.15f)
+                                .weight(if (isCompactLandscape) 1.12f else 1.15f)
                                 .fillMaxSize(),
                         )
                         Column(
                             modifier = Modifier
-                                .weight(0.85f)
+                                .weight(if (isCompactLandscape) 0.88f else 0.85f)
                                 .fillMaxSize(),
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.Center,
                         ) {
                             voiceStatusSection()
                             if (isActiveVoice || state.muted || state.voxEnabled || !state.running || tipMessage != null || state.error != null) {
-                                Spacer(Modifier.height(8.dp))
+                                Spacer(Modifier.height(if (isCompactLandscape) 6.dp else 8.dp))
                             }
                             pttControlsRow()
                         }
