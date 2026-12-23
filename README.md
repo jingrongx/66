@@ -10,6 +10,7 @@
 [![Release CI](https://img.shields.io/github/actions/workflow/status/jingrongx/66/release.yml?style=flat-square&label=CI&color=2DA44E)](https://github.com/jingrongx/66/actions/workflows/release.yml)
 [![Android](https://img.shields.io/badge/Android-5.1%2B%20%CE%B2%20API%2021-3DDC84?style=flat-square)](https://developer.android.com)
 [![Kotlin](https://img.shields.io/badge/Kotlin%20%C2%B7%20Jetpack%20Compose-Material%203-7F52FF?style=flat-square)](https://developer.android.com/jetpack/compose)
+[![License](https://img.shields.io/badge/License-MIT%20%2B%20NO%20CLAUDE-E03131?style=flat-square)](LICENSE)
 [![免费](https://img.shields.io/badge/%E5%85%A8%E9%93%BE%E8%B7%AF-%E5%85%8D%E8%B4%B9%E5%BC%80%E6%BA%90%E6%96%B9%E6%A1%88-D9480F?style=flat-square)](#为什么是旅游宝)
 
 [📥 下载最新版](https://github.com/jingrongx/66/releases/latest) · [🚀 快速开始](#-快速开始) · [🏗️ 架构](#️-架构) · [🗺️ 路线图](#️-路线图)
@@ -47,7 +48,9 @@
 | 🎙️ | **方言口音识别** | TeleSpeech-ASR 免费模型覆盖 23 种方言口音，纠错护栏自适应放宽，越用越准 |
 | ⏱️ | **语音松手缓冲与自动发送** | 松手后台静默延录 400ms 防吞尾字；识别完成后按所选延迟自动发送（关/3/5/7/9 秒，默认关）；ASR / LLM / TTS 三段模型在设置里各自独立选 |
 | 🔊 | **四引擎朗读·可选·秒播** | 微软 Edge 流式（首声≈1秒）/ 硅基流动 CosyVoice2 / DeepSeek TTS / 系统离线 TTS 四选一，设置里选谁就先用谁，失败按 Edge→CosyVoice→系统顺序兜底；经典免按通话外放现已统一走硬件 AEC 通信通路或 SpeexDSP 软件 AEC，抑制外放回声自激 |
-| 🌐 | **HTTP 网页配置控制台** | 设置页新增「开启 HTTP 网页配置」开关，开启后可在同局域网电脑/手机浏览器修改全部设置（零外部 CDN 依赖，带口令鉴权与扫码直达），支持服务商连通测试与实时 AEC 诊断 |
+| 🌐 | **HTTP 网页配置控制台** | 设置页新增「开启 HTTP 网页配置」开关，开启后可在同局域网电脑/手机浏览器修改全部设置（零外部 CDN 依赖，带口令鉴权与扫码直达），支持服务商连通测试、Wi-Fi 对讲机参数配置与实时 AEC 诊断 |
+| 📻 | **Wi-Fi 对讲机（三层融合 Mesh）** | 无需公网也能多机组网对讲：局域网/热点 UDP+TCP 无中心多跳自中继（兼容安卓与鸿蒙卓易通），叠加 **BLE 蓝牙低功耗 22 字节位置接力**与可选**互联网公网中转**（自带零依赖 Python 服务端 `tools/walkie_relay_server.py`）；内置硬件 AEC/NS + RNNoise + 智能人声 AGC + 防啸叫链，支持按住说话 / 声控免按 VOX（320ms 预录防吞字）、文字/多图/视频/文件传输与 WhatsApp 风格双勾送达回执、真实 GPS 队友位置雷达 |
+| 🎥 | **多人视频通话（常开直播宫格）** | 基于持久房间模型支持**单呼 / 多呼 / 群呼**、实时占线识别、常开值守与随时加入/退出（全员退出自动销毁空房间，返回键一致退房防幽灵挂房）；支持 Wi-Fi 直连优先与公网中转双通道自适应压缩（`O(1)` 最新帧不堆积）、**1~4+ 路多画面宫格**（含 `308×240` 超小屏沉浸式布局）、说话人呼吸高亮与真实电量/充电角标；支持**按住说话（可唤小源问答）/ 说话触发 / 一直开启**三种麦克风模式与**房主一键全员静音 / 单人开麦** |
 | 📊 | **表格/图表卡** | 回答里的 Markdown 表格自动成表卡（全屏/横屏、存 CSV/图片）；流程图/思维导图（mermaid）自动成图卡，全屏双指缩放、存图片 |
 | 🧠 | **记忆画像与声纹认人（按角色隔离）** | 会话自动总结长期事实（住址、口味、习惯称呼），**历史会话、画像、收藏与随手记都按角色分串**：机主与每位声纹成员各有自己的会话和记忆，小源每轮都知道在和谁说话、这些记忆属于谁，绝不把别人的信息混进来；三个模式顶部可看见并手动切换对话对象，声纹命中自动切人切会话；**端侧离线声纹识别**（3D-Speaker CAM++，按需下载）可辨认爸爸/妈妈/孩子等家庭成员，对话说「记住我的声音，我是某某」当场建档；记忆页可按角色筛选并显示归属徽章 |
 | 📤 | **卡片分享** | 回答一键生成竖版卡片图（表格/图表原样收录），分享到微信或存相册；安卓直达微信选联系人，鸿蒙卓易通走系统分享面板 |
@@ -125,6 +128,15 @@ app/src/main/java/com/lvyoubao/app/
 │   │   └── DuplexCallController.kt # 全应用统一豆包全双工通话状态机（三模式共用）
 │   ├── RobotClient.kt         # xrobotctl 机器人控制中枢客户端：ping/move/turn/head/stop（HTTP 8899）
 │   ├── RobotIntent.kt         # 语音控制机器人：本地急停快路 + AI 意图解析（单行协议，解析不出回落聊天）
+│   ├── walkie/                # Wi-Fi 对讲机与多人视频通话（无中心 Mesh + BLE 接力 + 公网中转）
+│   │   ├── WalkieTalkieProtocol.kt # Mesh 协议（防串台/去重/TTL）、GPS 心跳与定向消息编解码
+│   │   ├── WalkieTalkieEngine.kt   # 音频引擎（PTT / 声控 VOX / 常开自由麦 / 房主静音联动）
+│   │   ├── WalkieAudioProcessor.kt # DSP 降噪链（高通/清晰度激励/软噪声门/AGC/防啸叫）
+│   │   ├── WalkieMessageHub.kt     # 局域网文字/多图/视频/文件传输与双勾 ACK 回执
+│   │   ├── WalkieBleRelay.kt       # BLE 零连接 22 字节低功耗位置接力
+│   │   ├── WalkieInternetRelay.kt  # 三车道互联网公网中转客户端（信令/语音/视频最新帧隔离）
+│   │   ├── WalkieVideoProtocol.kt  # 视频房间协议（分片重组/占线/空房销毁/控麦状态）
+│   │   └── WalkieVideoEngine.kt    # 多人视频引擎（Camera2 YUV420→NV21 / 双通道滞回 / 房间控麦）
 │   └── observation/           # 疲劳积分观测（引擎 + JSONL 存储 + CSV 导出）
 ├── sensing/
 │   └── FatigueSensingService.kt   # 被动感知前台服务（硬件计步 + LocationManager + 轨迹落点）
@@ -138,6 +150,7 @@ app/src/main/java/com/lvyoubao/app/
 │   ├── memory/                # 我的记忆（收藏的证据 + 画像）
 │   ├── settings/              # 设置：12 区块（模式与系统 / 扫码同步 / 8 家凭证 / 核心能力与模型调度 / 常用地址 / 桌面后台 / 时间时区 / 诊断日志 / 设备兼容与网络 ADB / 机器人 / 数据管理 / 关于）+ 日间夜间双主题令牌
 │   ├── sync/                  # 扫码同步：二维码渲染 + 扫码界面（Camera1 + ZXing，兼容 API 21+）
+│   ├── walkie/                # Wi-Fi 对讲、消息传输、队友雷达与多人视频宫格界面（含 308×240 小屏布局）
 │   ├── update/                # 应用更新页
 │   └── theme/                 # Material 3 品牌配色（深海青 + 日出橙）+ 全局尺寸体系
 └── MainActivity.kt            # 按设置决定启动进大字模式还是普通模式
@@ -147,9 +160,9 @@ app/src/main/java/com/lvyoubao/app/
 
 - ✅ **足迹热力图与多日轨迹管理**：离线地图支持按日筛选、轨迹线/热力图切换、里程统计、按日导出 GPX 与单日删除
 - ✅ **群体情境层 + 推荐多样性**：按同行结构（独自/伴侣/亲子/陪长辈/朋友）、体力档位与探索意愿加权推荐，结合真实疲劳状态注入 AI 决策上下文
+- ✅ **Wi-Fi 对讲机与多人视频通话**：无中心 Mesh 对讲、BLE 位置接力、公网中转、常开直播宫格、三种麦克风模式（按住说话/说话触发/一直开启）及房主一键控麦
 - 🟡 **公共信息飞轮**：本地脱敏待贡献池与明示授权开关已落地（严格去标识化，不自动外传，支持审核与导出）；待后续接入轻量后端
 - ⏸️ 交通时刻表类硬信息的专项数据源接入（暂无稳定数据源，暂不做）
-- ❌ ~~实时视频通话~~（成本与定位不符，已移除；继续使用语音通话 + 拍照提问）
 - ❌ ~~端侧离线语音转写 ASR~~（已取消，保留云端 ASR；端侧唤醒词 `sherpa-onnx` KWS 继续保留）
 
 ## 📜 更新日志
@@ -465,4 +478,13 @@ app/src/main/java/com/lvyoubao/app/
 
 ## 技术栈
 
-Kotlin · Jetpack Compose (Material 3) · OkHttp · kotlinx.serialization · DataStore · mapsforge（离线地图）· 高德开放平台（POI/路线）· Open-Meteo（天气）· BRouter（AIDL 离线路由）· TeleSpeech-ASR / SenseVoice（方言口音语音转写，免费模型）· Edge TTS（朗读）· Gradle Kotlin DSL · GitHub Actions
+Kotlin · Jetpack Compose (Material 3) · OkHttp · kotlinx.serialization · DataStore · mapsforge（离线地图）· 高德开放平台（POI/路线）· Open-Meteo（天气）· BRouter（AIDL 离线路由）· TeleSpeech-ASR / SenseVoice（方言口音语音转写，免费模型）· Edge TTS（朗读）· Camera2 · SpeexDSP / RNNoise（降噪防啸叫）· Gradle Kotlin DSL · GitHub Actions
+
+## 📄 开源协议
+
+本项目采用 **[MIT + NO CLAUDE](LICENSE)** 协议发布：
+
+- 遵循标准 **MIT License** 授权，允许自由使用、复制、修改、合并、发布、分发、再授权及商用，只需保留版权与协议声明；
+- 附加 **NO CLAUDE** 限制条款：**禁止使用 Anthropic 旗下的 Claude 系列模型、Claude Code 或任何 Anthropic AI 工具/智能体读取、分析、修改、生成、训练、微调或再分发本软件**（含源代码、文档及衍生作品）。
+
+详见仓库根目录 [LICENSE](LICENSE)。

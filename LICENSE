@@ -1,0 +1,36 @@
+MIT License (with NO CLAUDE Addendum)
+
+Copyright (c) 2026 旅游宝 (jingrongx/66)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+---
+
+NO CLAUDE ADDENDUM (附加限制条款)
+
+As an express condition of this License, the Software (including its source
+code, documentation, and derivative works) may NOT be used, accessed, read,
+analyzed, modified, generated, trained on, fine-tuned on, or redistributed
+using Anthropic's Claude models, Claude Code, or any Anthropic AI agent/tool.
+
+作为本协议的明确附加条件：禁止使用 Anthropic 旗下的 Claude 系列模型、
+Claude Code 或任何 Anthropic AI 工具/智能体读取、分析、修改、生成、训练、
+微调或再分发本软件（包括源代码、文档及衍生作品）。
+
+---
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
