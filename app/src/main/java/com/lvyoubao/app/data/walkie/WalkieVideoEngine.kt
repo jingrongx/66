@@ -145,6 +145,8 @@ class WalkieVideoEngine(
 
     /** senderHash -> (senderId, senderName) 映射，便于 UDP 分片极速归属 */
     private val senderHashMap = ConcurrentHashMap<Int, Pair<String, String>>()
+    /** 通过局域网 TCP 信令或 UDP 包直接学习到的队友真实局域网 IP（避免 peersMap 被“公网中转”覆盖后错失 Wi-Fi 直连） */
+    private val peerLanIps = ConcurrentHashMap<String, String>()
     private val peerPresences = ConcurrentHashMap<String, PeerVideoPresence>()
     private val roomsMap = ConcurrentHashMap<String, VideoRoomInfo>()
     private val streamFpsCounters = ConcurrentHashMap<String, Pair<Long, Int>>() // id -> (windowStart, count)
@@ -190,6 +192,7 @@ class WalkieVideoEngine(
         running = true
         seenSigIds.clear()
         peerPresences.clear()
+        peerLanIps.clear()
         roomsMap.clear()
         assembler.clear()
         startSockets()
@@ -208,6 +211,7 @@ class WalkieVideoEngine(
         runCatching { udpSocket?.close() }; udpSocket = null
         runCatching { sigServer?.close() }; sigServer = null
         peerPresences.clear()
+        peerLanIps.clear()
         roomsMap.clear()
         lastWifiFrameAt.clear()
         assembler.clear()
@@ -412,13 +416,17 @@ class WalkieVideoEngine(
                     val dp = DatagramPacket(buf, buf.size)
                     sock.receive(dp)
                     val chunk = WalkieVideoProtocol.decodeChunk(dp.data, dp.length, groupId) ?: continue
+                    val srcLanIp = dp.address?.hostAddress.orEmpty()
                     val cur = _state.value
                     if (!cur.inCall) continue
                     val myRoomHash = WalkieTalkieProtocol.shortHash4("vr:${cur.roomId}")
                     val mySenderHash = WalkieTalkieProtocol.shortHash4(nodeId)
                     if (chunk.roomHash != myRoomHash || chunk.senderHash == mySenderHash) continue
-                    val jpeg = assembler.addChunk(chunk) ?: continue
                     val pair = senderHashMap[chunk.senderHash]
+                    if (pair != null && srcLanIp.isNotBlank() && !srcLanIp.startsWith("127.")) {
+                        peerLanIps[pair.first] = srcLanIp
+                    }
+                    val jpeg = assembler.addChunk(chunk) ?: continue
                     val sId = pair?.first ?: "u_${chunk.senderHash.toUInt().toString(16)}"
                     val sName = pair?.second ?: "队友-${sId.takeLast(4).uppercase()}"
                     onRemoteJpegFrame(sId, sName, jpeg, channel = "Wi-Fi")
@@ -445,8 +453,9 @@ class WalkieVideoEngine(
                             if (len in 2..16384) {
                                 val raw = ByteArray(len)
                                 dis.readFully(raw)
+                                val srcIp = client.inetAddress?.hostAddress.orEmpty()
                                 val obj = json.parseToJsonElement(String(raw, Charsets.UTF_8)).jsonObject
-                                handleSignalObject(obj)
+                                handleSignalObject(obj, srcLanIp = srcIp)
                             }
                         }
                         runCatching { client.close() }
@@ -483,7 +492,7 @@ class WalkieVideoEngine(
         }
     }
 
-    private fun handleSignalObject(obj: JsonObject) {
+    private fun handleSignalObject(obj: JsonObject, srcLanIp: String = "") {
         val g = obj["g"]?.jsonPrimitive?.content.orEmpty()
         val sigId = obj["sigId"]?.jsonPrimitive?.content.orEmpty()
         val type = obj["type"]?.jsonPrimitive?.content.orEmpty()
@@ -497,6 +506,9 @@ class WalkieVideoEngine(
         val batPct = obj["batteryPct"]?.jsonPrimitive?.content?.toIntOrNull() ?: -1
         val isCharging = obj["charging"]?.jsonPrimitive?.content == "true"
         if (g != groupId || senderId.isBlank() || senderId == nodeId) return
+        if (srcLanIp.isNotBlank() && !srcLanIp.startsWith("127.")) {
+            peerLanIps[senderId] = srcLanIp
+        }
         if (batPct in 0..100) {
             peerBatteryMap[senderId] = batPct to isCharging
         }
@@ -768,17 +780,20 @@ class WalkieVideoEngine(
         val cur = _state.value
         val frameId = frameIdGen.incrementAndGet()
         val sock = udpSocket
-        // 1. 局域网 Wi-Fi UDP 分片直发
+        // 1. 局域网 Wi-Fi UDP 分片直发：合并对讲机已知 IP 与视频信令直连学习到的真实局域网 IP
         if (sock != null && !sock.isClosed) {
             val chunks = WalkieVideoProtocol.splitFrame(groupId, cur.roomId, nodeId, frameId, jpeg)
             val bcasts = localBroadcastsProvider()
-            val directIps = peerIpsProvider().filter { it.isNotBlank() && !it.startsWith("BLE") && it != "公网中转" }.distinct()
+            val directIps = (peerIpsProvider() + peerLanIps.values)
+                .filter { it.isNotBlank() && !it.startsWith("BLE") && it != "公网中转" && !it.startsWith("127.") }
+                .distinct()
             for (c in chunks) {
-                if (directIps.isNotEmpty()) {
-                    for (ip in directIps) {
-                        runCatching { sock.send(DatagramPacket(c, c.size, InetAddress.getByName(ip), VIDEO_UDP_PORT)) }
-                    }
-                } else {
+                for (ip in directIps) {
+                    runCatching { sock.send(DatagramPacket(c, c.size, InetAddress.getByName(ip), VIDEO_UDP_PORT)) }
+                }
+                // 当直连 IP 列表为空时广播发现；否则若存在未学习过 LAN IP 的房间成员也补一次子网广播
+                val hasUnknownMember = roomsMap[cur.roomId]?.memberIds?.any { it != nodeId && !peerLanIps.containsKey(it) } == true
+                if (directIps.isEmpty() || hasUnknownMember) {
                     for (addr in bcasts) {
                         runCatching { sock.send(DatagramPacket(c, c.size, addr, VIDEO_UDP_PORT)) }
                     }
@@ -984,20 +999,58 @@ class WalkieVideoEngine(
         camHandler = null
     }
 
+    /**
+     * 严格遵循 rowStride 与 pixelStride 的 YUV_420_888 -> NV21 转换。
+     * 彻底修复 480x360 / 640x480 等分辨率下部分机型带行填充或 UV 交错导致的斜条纹/绿紫花屏！
+     */
     private fun yuv420ToJpeg(image: Image, quality: Int): ByteArray? = runCatching {
-        val yBuffer = image.planes[0].buffer
-        val uBuffer = image.planes[1].buffer
-        val vBuffer = image.planes[2].buffer
-        val ySize = yBuffer.remaining()
-        val uSize = uBuffer.remaining()
-        val vSize = vBuffer.remaining()
-        val nv21 = ByteArray(ySize + uSize + vSize)
-        yBuffer.get(nv21, 0, ySize)
-        vBuffer.get(nv21, ySize, vSize)
-        uBuffer.get(nv21, ySize + vSize, uSize)
+        val width = image.width
+        val height = image.height
+        val yPlane = image.planes[0]
+        val uPlane = image.planes[1]
+        val vPlane = image.planes[2]
+
+        val nv21 = ByteArray(width * height + (width * height / 2))
+
+        // 1. 逐行拷贝 Y 分量（正确跳过 rowStride 尾部填充字节）
+        val yBuf = yPlane.buffer
+        val yRowStride = yPlane.rowStride
+        val yPixelStride = yPlane.pixelStride
+        var dstPos = 0
+        for (row in 0 until height) {
+            val rowStart = row * yRowStride
+            if (yPixelStride == 1) {
+                yBuf.position(rowStart)
+                yBuf.get(nv21, dstPos, width)
+                dstPos += width
+            } else {
+                for (col in 0 until width) {
+                    nv21[dstPos++] = yBuf.get(rowStart + col * yPixelStride)
+                }
+            }
+        }
+
+        // 2. 逐行逐像素交错写入 VU（NV21 标准布局：V, U, V, U...）
+        val uBuf = uPlane.buffer
+        val vBuf = vPlane.buffer
+        val uRowStride = uPlane.rowStride
+        val vRowStride = vPlane.rowStride
+        val uPixelStride = uPlane.pixelStride
+        val vPixelStride = vPlane.pixelStride
+        val chromaHeight = height / 2
+        val chromaWidth = width / 2
+        for (row in 0 until chromaHeight) {
+            val uRowStart = row * uRowStride
+            val vRowStart = row * vRowStride
+            for (col in 0 until chromaWidth) {
+                nv21[dstPos++] = vBuf.get(vRowStart + col * vPixelStride)
+                nv21[dstPos++] = uBuf.get(uRowStart + col * uPixelStride)
+            }
+        }
+
         val out = ByteArrayOutputStream()
-        YuvImage(nv21, ImageFormat.NV21, image.width, image.height, null)
-            .compressToJpeg(Rect(0, 0, image.width, image.height), quality, out)
+        YuvImage(nv21, ImageFormat.NV21, width, height, null)
+            .compressToJpeg(Rect(0, 0, width, height), quality, out)
         out.toByteArray()
     }.getOrNull()
 

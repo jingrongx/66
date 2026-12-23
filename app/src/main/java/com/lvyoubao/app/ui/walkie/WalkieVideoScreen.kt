@@ -14,6 +14,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -155,13 +156,112 @@ fun WalkieVideoRoomContent(
 
     val focusedTile = tiles.firstOrNull { it.id == focusedTileId }
 
-    Column(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(0xFF0F1419))
-            .padding(10.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+            .background(Color(0xFF0F1419)),
     ) {
+        val isTinyScreen = maxHeight < 420.dp
+        if (isTinyScreen) {
+            // ==================== 超矮小屏（如 Visbot 308×240）沉浸式视频布局 ====================
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(4.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                // 极简视频墙：占满约 85% 屏幕高度
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                ) {
+                    if (focusedTile != null) {
+                        VideoTileCard(
+                            tile = focusedTile,
+                            modifier = Modifier.fillMaxSize(),
+                            onClick = { focusedTileId = null },
+                        )
+                    } else if (tiles.size == 1) {
+                        VideoTileCard(
+                            tile = tiles[0],
+                            modifier = Modifier.fillMaxSize(),
+                            onClick = { },
+                        )
+                    } else {
+                        val cols = if (tiles.size <= 2) tiles.size else 2
+                        LazyVerticalGrid(
+                            columns = GridCells.Fixed(cols),
+                            modifier = Modifier.fillMaxSize(),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            items(tiles, key = { it.id }) { tile ->
+                                VideoTileCard(
+                                    tile = tile,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .aspectRatio(4f / 3f),
+                                    onClick = { focusedTileId = tile.id },
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 单行超紧凑悬浮控制栏（高 34dp，全功能不裁切）
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(34.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1.6f)
+                            .height(34.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (transmittingAudio) Color(0xFF2E7D32) else Color(0xFF0B7285))
+                            .pointerInput(Unit) {
+                                awaitEachGesture {
+                                    awaitFirstDown()
+                                    onStartAudioTalk()
+                                    waitForUpOrCancellation()
+                                    onStopAudioTalk()
+                                }
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = if (transmittingAudio) "松开结束" else "按住说话",
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                        )
+                    }
+                    TinyVideoChip(if (videoState.cameraEnabled) "关镜" else "开镜", onClick = onToggleCamera)
+                    TinyVideoChip("转${videoState.manualRotationDeg}°", onClick = onRotateCamera)
+                    TinyVideoChip(if (videoState.manualMirror) "已翻" else "镜像", onClick = onToggleMirror)
+                    TinyVideoChip(
+                        if (videoState.permanentMode) "常开" else "普通",
+                        bgColor = if (videoState.permanentMode) Color(0xFF0E7490) else Color(0xFF26323E),
+                        onClick = { onTogglePermanent(!videoState.permanentMode) },
+                    )
+                    TinyVideoChip("退出", bgColor = Color(0xFFD32F2F), onClick = onLeaveRoom)
+                }
+            }
+            return@BoxWithConstraints
+        }
+
+        // ==================== 常规手机/平板舒适卡片布局 ====================
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
         // 顶部房间信息条
         Surface(
             color = Color(0xFF1A232D),
@@ -328,6 +428,32 @@ fun WalkieVideoRoomContent(
                 }
             }
         }
+        }
+    }
+}
+
+@Composable
+private fun TinyVideoChip(
+    label: String,
+    bgColor: Color = Color(0xFF26323E),
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .height(34.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(bgColor)
+            .clickable { onClick() }
+            .padding(horizontal = 7.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            color = Color.White,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+        )
     }
 }
 

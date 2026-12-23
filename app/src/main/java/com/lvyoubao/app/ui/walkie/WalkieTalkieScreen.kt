@@ -324,13 +324,14 @@ fun WalkieTalkieScreen(
     ) {
         val isLandscape = maxWidth > maxHeight || maxHeight < 460.dp
         val isCompactLandscape = isLandscape && maxWidth < 560.dp
+        val hideHeaderForTinyVideo = page == WalkiePage.VIDEO && isCompactLandscape
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = if (isCompactLandscape) 8.dp else 16.dp),
+                .padding(horizontal = if (hideHeaderForTinyVideo) 0.dp else if (isCompactLandscape) 8.dp else 16.dp),
         ) {
-            // ---------- 统一顶栏 ----------
-            Row(
+            // ---------- 统一顶栏（超小屏视频通话时隐藏，把整屏还给画面） ----------
+            if (!hideHeaderForTinyVideo) Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(top = if (isLandscape) 2.dp else 6.dp, bottom = if (isLandscape) 2.dp else 4.dp),

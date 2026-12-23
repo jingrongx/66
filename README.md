@@ -154,6 +154,8 @@ app/src/main/java/com/lvyoubao/app/
 
 ## 📜 更新日志
 
+**v0.9.145** · **彻底修复 YUV420 行对齐花屏、补齐局域网 IP 学习保 Wi-Fi 直连、新增 308×240 超小屏沉浸式视频布局**——① **彻底根治升级高清后部分设备视频花屏**：`WalkieVideoEngine.yuv420ToJpeg()` 重写为严格遵循 `rowStride` 与 `pixelStride` 逐行逐像素转 `NV21`，完美兼容带行填充与 UV 交错的所有 `YUV_420_888` 设备。② **确保同局域网优先走 Wi-Fi 直连**：`WalkieVideoEngine` 新增 `peerLanIps`，直接从局域网 TCP 信令与 UDP 分片学习队友真实 LAN IP（不受 `peersMap` 被公网中转覆盖影响），发送端合并学习到的 LAN IP 并对未知 IP 的房间成员补发子网广播兜底。③ **适配 `308×240`（`Visbot` 小方头）超矮横屏视频画面**：`WalkieTalkieScreen` 与 `WalkieVideoScreen` 在 `maxHeight < 420.dp` 时自动启用沉浸式视频布局——隐藏大顶栏与房间信息卡，视频画面占满约 `85%` 屏幕高度，底部仅留单行 `34dp` 紧凑控制条（`按住说话 / 关镜 / 转X° / 镜像 / 常开 / 退出`）。`testDebugUnitTest` 全部通过。
+
 **v0.9.144** · **修复互联网设备加入视频直播卡顿/掉线 + 修复电池图标内闪电与百分比偏下裁切**——① **公网视频自适应轻量压缩与保活防掉线**：`WalkieVideoEngine` 发送至公网中转且帧体积 `> 22KB` 时自动生成轻量清晰副本（最大宽 `420`、质量 `48`，局域网继续保留满分高清帧），防止弱网上行被打爆；公网视频流掉线超时放宽至 `15s`（Wi-Fi `6s`）且收到公网视频帧同步刷新活跃时间；`WalkieInternetRelay` 写超时放宽至 `8s`，纯公网发送间隔 `220ms`。② **电池图标居中精修**：`BatteryBadge` 关闭 `includeFontPadding` 并显式设置 `lineHeight = fontSize = 9.sp`，容器尺寸调整为 `34×16dp`，彻底解决闪电与百分比偏下裁切问题。`testDebugUnitTest` 全部通过。
 
 **v0.9.143** · **公网中转稳定性架构升级：三通道发送隔离 + 服务端 O(1) 视频最新帧分流，彻底解决时断时续与卡顿**——① **客户端 `WalkieInternetRelay` 重构**：分离长轮询与实时发送双连接池（短超时快速失败）；发送端拆分为三条独立车道——信令/文本立即直发、语音专用 6 帧有界串行队列（满丢最老帧保低延迟，杜绝并发雪崩）、视频单帧最新覆盖槽（永远只发最新一帧），彻底消除视频大包堵死语音和心跳。② **服务端 `walkie_relay_server.py` 优化并已部署重启**：视频帧从普通 `events` 队列拆出至独立 `O(1)` 字典 `latest_video`，彻底告别全量遍历复制 600 个大对象的锁争抢尖峰；`/api/pull` 对每个发送者最多只返回 1 帧最新画面，公网更流畅稳定。`testDebugUnitTest` 全部通过。
