@@ -351,6 +351,7 @@
       <button class="nav-btn" data-sec="wake" onclick="switchSection('wake')">唤醒与提醒偏好</button>
       <button class="nav-btn" data-sec="kid" onclick="switchSection('kid')">边聊边学</button>
       <button class="nav-btn" data-sec="sys" onclick="switchSection('sys')">后台·校时·机器人</button>
+      <button class="nav-btn" data-sec="walkie" onclick="switchSection('walkie')">Wi-Fi 对讲机</button>
       <button class="nav-btn" data-sec="history" onclick="switchSection('history')">历史对话管理</button>
       <button class="nav-btn" data-sec="memory" onclick="switchSection('memory')">记忆管理</button>
       <button class="nav-btn" data-sec="voiceprint" onclick="switchSection('voiceprint')">声纹档案</button>
@@ -904,6 +905,44 @@
       </div>
     </section>
 
+    <!-- 7.5 Wi-Fi 对讲机（三层融合通信：BLE / Wi-Fi Mesh / 公网中转） -->
+    <section class="card cfg-block" data-sec="walkie" data-kw="对讲机 wifi walkie 群组 口令 中继 编号 公网 服务器">
+      <div class="card-title">Wi-Fi 对讲机配置</div>
+      <div class="card-sub">多机同组需使用相同的「群组 ID」与「配对口令」；留空公网中转地址则仅用局域网 Mesh 与 BLE 接力</div>
+      <div class="grid2">
+        <div class="field">
+          <label>设备名称</label>
+          <input type="text" id="f_walkieName" maxlength="12" placeholder="如：青松 / 山岚" oninput="markDirty()">
+        </div>
+        <div class="field">
+          <label>设备编号（1~999）</label>
+          <input type="number" id="f_walkieNumber" min="1" max="999" placeholder="1" oninput="markDirty()">
+        </div>
+      </div>
+      <div class="grid2" style="margin-top:8px;">
+        <div class="field">
+          <label>群组 ID</label>
+          <input type="text" id="f_walkieGroupId" class="mono" placeholder="如：325296" oninput="markDirty()">
+        </div>
+        <div class="field">
+          <label>配对口令</label>
+          <input type="text" id="f_walkieGroupToken" class="mono" placeholder="如：ABCD1234" oninput="markDirty()">
+        </div>
+      </div>
+      <div class="switch-row" style="margin-top:10px;">
+        <div><div class="title">本机作为中继节点（多跳接力）</div><div class="desc">允许帮同组队友自动转发语音、消息、文件与位置包</div></div>
+        <input type="checkbox" class="toggle" id="f_walkieRelayEnabled" onchange="markDirty()">
+      </div>
+      <div class="switch-row">
+        <div><div class="title">共享 GPS 位置给同组队友</div><div class="desc">在心跳包中附带本机真实定位坐标与精度，用于队友位置雷达</div></div>
+        <input type="checkbox" class="toggle" id="f_walkieShareLocation" onchange="markDirty()">
+      </div>
+      <div class="field" style="margin-top:8px;">
+        <label>互联网公网中转服务器地址（远场永不断线，可选）</label>
+        <input type="text" id="f_walkieRelayServerUrl" class="mono" placeholder="http://114.215.205.75:49830" oninput="markDirty()">
+      </div>
+    </section>
+
     <!-- 8. 诊断、日志与导入导出 -->
     <section class="card cfg-block" data-sec="diag" data-kw="诊断 日志 导入 导出 JSON 备份">
       <div class="card-title">设备诊断、实时日志与配置备份</div>
@@ -1184,6 +1223,13 @@ function renderAll() {
   el("f_mapMirrorUrl").value = s.mapMirrorUrl || "";
   el("f_robotEnabled").checked = !!s.robotEnabled;
   el("f_robotHost").value = s.robotHost || "";
+  el("f_walkieName").value = s.walkieName || "";
+  el("f_walkieNumber").value = String(s.walkieNumber || 1);
+  el("f_walkieGroupId").value = s.walkieGroupId || "";
+  el("f_walkieGroupToken").value = s.walkieGroupToken || "";
+  el("f_walkieRelayEnabled").checked = s.walkieRelayEnabled !== false;
+  el("f_walkieShareLocation").checked = s.walkieShareLocation !== false;
+  el("f_walkieRelayServerUrl").value = s.walkieRelayServerUrl || "";
 
   renderCredTabs();
   renderCredBody();
@@ -1395,6 +1441,13 @@ function collectSettingsPayload() {
   s.mapMirrorUrl = el("f_mapMirrorUrl").value.trim();
   s.robotEnabled = el("f_robotEnabled").checked;
   s.robotHost = el("f_robotHost").value.trim();
+  s.walkieName = el("f_walkieName").value.trim();
+  s.walkieNumber = Math.max(1, Math.min(999, parseInt(el("f_walkieNumber").value, 10) || 1));
+  s.walkieGroupId = el("f_walkieGroupId").value.trim();
+  s.walkieGroupToken = el("f_walkieGroupToken").value.trim();
+  s.walkieRelayEnabled = el("f_walkieRelayEnabled").checked;
+  s.walkieShareLocation = el("f_walkieShareLocation").checked;
+  s.walkieRelayServerUrl = el("f_walkieRelayServerUrl").value.trim();
   return s;
 }
 

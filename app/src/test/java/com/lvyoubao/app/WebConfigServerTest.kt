@@ -605,4 +605,30 @@ class WebConfigServerTest {
             srv.stop()
         }
     }
+
+    @Test
+    fun `网页配置支持读写 Wi-Fi 对讲机字段并钳制编号范围`() {
+        val patch = kotlinx.serialization.json.buildJsonObject {
+            put("walkieName", kotlinx.serialization.json.JsonPrimitive(" 青松 "))
+            put("walkieNumber", kotlinx.serialization.json.JsonPrimitive(1200))
+            put("walkieGroupId", kotlinx.serialization.json.JsonPrimitive("325296"))
+            put("walkieGroupToken", kotlinx.serialization.json.JsonPrimitive("ABCD1234"))
+            put("walkieRelayEnabled", kotlinx.serialization.json.JsonPrimitive(false))
+            put("walkieShareLocation", kotlinx.serialization.json.JsonPrimitive(true))
+            put("walkieRelayServerUrl", kotlinx.serialization.json.JsonPrimitive(" http://114.215.205.75:49830 "))
+        }
+        val updated = WebConfigCodec.applyPatch(AiSettings(), patch)
+        assertEquals("青松", updated.walkieName)
+        assertEquals(999, updated.walkieNumber)
+        assertEquals("325296", updated.walkieGroupId)
+        assertEquals("ABCD1234", updated.walkieGroupToken)
+        assertEquals(false, updated.walkieRelayEnabled)
+        assertEquals(true, updated.walkieShareLocation)
+        assertEquals("http://114.215.205.75:49830", updated.walkieRelayServerUrl)
+
+        val fields = WebConfigFields.fromSettings(updated)
+        assertEquals("青松", fields.walkieName)
+        assertEquals(999, fields.walkieNumber)
+        assertEquals("http://114.215.205.75:49830", fields.walkieRelayServerUrl)
+    }
 }

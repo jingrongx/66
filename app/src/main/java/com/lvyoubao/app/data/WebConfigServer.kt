@@ -130,6 +130,13 @@ data class WebConfigFields(
     val updateSource: String = "gitee",
     val speakerIdEnabled: Boolean = false,
     val aecMode: String = "auto",
+    val walkieName: String = "",
+    val walkieNumber: Int = 1,
+    val walkieGroupId: String = "",
+    val walkieGroupToken: String = "",
+    val walkieRelayEnabled: Boolean = true,
+    val walkieShareLocation: Boolean = true,
+    val walkieRelayServerUrl: String = "",
 ) {
     companion object {
         fun fromSettings(s: AiSettings): WebConfigFields {
@@ -205,6 +212,13 @@ data class WebConfigFields(
                 updateSource = s.updateSource,
                 speakerIdEnabled = s.speakerIdEnabled,
                 aecMode = s.aecMode,
+                walkieName = s.walkieName,
+                walkieNumber = s.walkieNumber,
+                walkieGroupId = s.walkieGroupId,
+                walkieGroupToken = s.walkieGroupToken,
+                walkieRelayEnabled = s.walkieRelayEnabled,
+                walkieShareLocation = s.walkieShareLocation,
+                walkieRelayServerUrl = s.walkieRelayServerUrl,
             )
         }
     }
@@ -494,6 +508,13 @@ object WebConfigCodec {
             },
             speakerIdEnabled = bool("speakerIdEnabled", current.speakerIdEnabled),
             aecMode = AecManager.normalizeMode(str("aecMode", current.aecMode)),
+            walkieName = str("walkieName", current.walkieName).trim().take(12),
+            walkieNumber = int("walkieNumber", current.walkieNumber).coerceIn(1, 999),
+            walkieGroupId = str("walkieGroupId", current.walkieGroupId).trim(),
+            walkieGroupToken = str("walkieGroupToken", current.walkieGroupToken).trim(),
+            walkieRelayEnabled = bool("walkieRelayEnabled", current.walkieRelayEnabled),
+            walkieShareLocation = bool("walkieShareLocation", current.walkieShareLocation),
+            walkieRelayServerUrl = str("walkieRelayServerUrl", current.walkieRelayServerUrl).trim(),
         )
     }
 }
