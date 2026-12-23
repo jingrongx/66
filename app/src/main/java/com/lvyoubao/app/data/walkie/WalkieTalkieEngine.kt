@@ -115,7 +115,10 @@ class WalkieTalkieEngine(private val context: Context) {
     private val msgIdBase = AtomicLong(System.currentTimeMillis() shl 16)
     private val peersMap = ConcurrentHashMap<String, PeerInfo>()
     private val tcpNeighbors = ConcurrentHashMap<String, Socket>()
-    private val rxAudioQueue = java.util.concurrent.LinkedBlockingQueue<ByteArray>(24)
+    /** 低延迟音频播放队列：上限 8 帧（320ms），满时丢最老帧保低延迟不堆积 */
+    private val rxAudioQueue = java.util.concurrent.LinkedBlockingQueue<ByteArray>(8)
+    /** 每个远端发送者最近一次收到 Wi-Fi 局域网语音帧的时间戳（用于屏蔽滞后的公网中转重复帧） */
+    private val lastWifiAudioAt = ConcurrentHashMap<String, Long>()
     private val audioProcessor = WalkieAudioProcessor(SAMPLE_RATE)
 
     private val _state = MutableStateFlow(UiState())
@@ -284,6 +287,7 @@ class WalkieTalkieEngine(private val context: Context) {
         tcpNeighbors.clear()
         releaseAudioTrack()
         peersMap.clear()
+        lastWifiAudioAt.clear()
         _state.update {
             it.copy(
                 running = false,
@@ -402,6 +406,12 @@ class WalkieTalkieEngine(private val context: Context) {
                 _state.update { it.copy(peers = peersMap.values.sortedBy { p -> p.displayName }) }
             }
             "audio" -> {
+                // 1. 严格去重：同一 msgId 已通过 Wi-Fi 局域网收到过则直接丢弃，根治重复播报
+                val msgIdLong = obj["msgId"]?.toString()?.trim('"')?.toLongOrNull()
+                if (msgIdLong != null && !seen.markIfNew(msgIdLong)) return
+                // 2. Wi-Fi 优先滞回锁定：2.5s 内收到过该队友的 Wi-Fi 局域网语音帧时，屏蔽滞后的公网中转重复帧
+                val lastWifi = lastWifiAudioAt[senderId] ?: 0L
+                if (lastWifi > 0L && (now - lastWifi) <= WIFI_AUDIO_HOLD_MS) return
                 val pcm = runCatching { android.util.Base64.decode(payload, android.util.Base64.DEFAULT) }.getOrNull() ?: return
                 lastSpeakerAt = now
                 val rxLvl = computeRmsLevel(pcm)
@@ -758,6 +768,7 @@ class WalkieTalkieEngine(private val context: Context) {
             }
             TYPE_AUDIO -> {
                 lastSpeakerAt = now
+                lastWifiAudioAt[pkt.senderId] = now
                 val old = peersMap[pkt.senderId]
                 val rxLvl = if (pkt.payload.isNotEmpty()) computeRmsLevel(pkt.payload) else 0f
                 peersMap[pkt.senderId] = PeerInfo(
@@ -965,7 +976,9 @@ class WalkieTalkieEngine(private val context: Context) {
             }
             val (rec, effects) = created
             audioRecord = rec
-            val rnSession = if (_state.value.denoiseEnabled) RnNoise.createSession() else null
+            // 若设备已启用硬件 NoiseSuppressor，不再叠加 RNNoise 的 3x 线性重采样，防止双重降噪导致声音发闷发糊
+            val hasHwNs = effects.second?.enabled == true
+            val rnSession = if (_state.value.denoiseEnabled && !hasHwNs) RnNoise.createSession() else null
             runCatching {
                 rec.startRecording()
                 // 麦克风真正开始采集后发出短「嘀」，提示用户现在开口不会切头字
@@ -1030,7 +1043,8 @@ class WalkieTalkieEngine(private val context: Context) {
                 return@launch
             }
             val (rec, effects) = created
-            val rnSession = if (_state.value.denoiseEnabled) RnNoise.createSession() else null
+            val hasHwNs = effects.second?.enabled == true
+            val rnSession = if (_state.value.denoiseEnabled && !hasHwNs) RnNoise.createSession() else null
             val preRoll = PreRollBuffer(maxFrames = 8) // 8 × 40ms = 320ms 预录缓冲
             val buf = ByteArray(FRAME_BYTES)
             var speaking = false
@@ -1173,6 +1187,8 @@ class WalkieTalkieEngine(private val context: Context) {
         const val DEFAULT_POST_ROLL_MS = 500
         const val VOX_THRESHOLD = 0.18f
         const val VOX_HANGOVER_MS = 720L
+        /** Wi-Fi 音频通道锁定保持时间（ms）：在此期间忽略滞后的公网中转重复语音帧 */
+        const val WIFI_AUDIO_HOLD_MS = 2_500L
     }
 
     private fun computeRmsLevel(pcm: ByteArray): Float {
@@ -1202,7 +1218,7 @@ class WalkieTalkieEngine(private val context: Context) {
                 SAMPLE_RATE,
                 AudioFormat.CHANNEL_OUT_MONO,
                 AudioFormat.ENCODING_PCM_16BIT,
-            ).coerceAtLeast(FRAME_BYTES * 8) // 扩大至 320ms 抗 Wi-Fi 省电抖动
+            ).coerceAtLeast(FRAME_BYTES * 4) // 160ms 低延迟缓冲，兼顾抗抖动与实时性
             val attrs = AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_MEDIA) // 兼容鸿蒙卓易通外放与原生安卓
                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)

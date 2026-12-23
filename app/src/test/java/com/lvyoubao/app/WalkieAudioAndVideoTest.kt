@@ -155,4 +155,67 @@ class WalkieAudioAndVideoTest {
         // Wi-Fi 帧始终无条件接受
         assertTrue(WalkieVideoProtocol.shouldAcceptVideoFrame("Wi-Fi", lastWifiFrameAtMs = 10_000L, nowMs = 10_100L))
     }
+
+    @Test
+    fun `智能人声AGC拉升小声人声且清晰度增强保留通透中高频`() {
+        val proc = WalkieAudioProcessor()
+        // 偏小声的 1kHz 人声（amp=0.06）
+        val quietSpeech = sineWave(freqHz = 1000.0, amp = 0.06f)
+        val origRms = WalkieAudioProcessor.computeRms(quietSpeech)
+        var outRms = 0f
+        repeat(8) {
+            val out = proc.processTx(quietSpeech, enabled = true, strongAntiHowling = true, nowMs = 1000L + it * 40L)
+            outRms = WalkieAudioProcessor.computeRms(out)
+        }
+        assertTrue("智能人声 AGC 应明显拉升偏小声人声 orig=$origRms out=$outRms", outRms > origRms * 1.6f)
+        assertTrue("AGC 增益应大于 1.5 gain=${proc.currentAgcGain()}", proc.currentAgcGain() > 1.5f)
+
+        // 对比 60Hz 低频轰鸣与 2500Hz 人声辅音清晰度
+        val proc2 = WalkieAudioProcessor()
+        val lowRumble = sineWave(freqHz = 60.0, amp = 0.25f)
+        val crispConsonant = sineWave(freqHz = 2500.0, amp = 0.25f)
+        var lowOut = 0f
+        var highOut = 0f
+        repeat(3) {
+            lowOut = WalkieAudioProcessor.computeRms(proc2.processRx(lowRumble, enabled = true))
+        }
+        val proc3 = WalkieAudioProcessor()
+        repeat(3) {
+            highOut = WalkieAudioProcessor.computeRms(proc3.processRx(crispConsonant, enabled = true))
+        }
+        assertTrue("低频轰鸣应明显弱于中高频人声清晰度 low=$lowOut high=$highOut", highOut > lowOut * 1.4f)
+    }
+
+    @Test
+    fun `新加入或重启设备frameId归零时老设备能立刻正常出画面`() {
+        val assembler = FrameAssembler()
+        val highFrame = ByteArray(1500) { 9 }
+        val highChunks = WalkieVideoProtocol.splitFrame("668899", "room1", "nodeNew", frameId = 500, jpegBytes = highFrame)
+        assertNull(assembler.addChunk(WalkieVideoProtocol.decodeChunk(highChunks[0], expectedGroupId = "668899")!!, nowMs = 10_000L))
+        assertNotNull(assembler.addChunk(WalkieVideoProtocol.decodeChunk(highChunks[1], expectedGroupId = "668899")!!, nowMs = 10_010L))
+
+        // 模拟设备重启/新加入房间，frameId 从 1 重新开始
+        val newFrame = ByteArray(1500) { 7 }
+        val newChunks = WalkieVideoProtocol.splitFrame("668899", "room1", "nodeNew", frameId = 1, jpegBytes = newFrame)
+
+        // 1) 未收到 join 重置且在活跃期内（<2.5s），防乱序丢弃旧帧
+        assertNull(assembler.addChunk(WalkieVideoProtocol.decodeChunk(newChunks[0], expectedGroupId = "668899")!!, nowMs = 10_500L))
+
+        // 2) 收到 SIG_JOIN 主动 resetSender 后，frameId=1 立刻正常重组出画面
+        assembler.resetSender(
+            WalkieTalkieProtocol.shortHash4("vr:room1"),
+            WalkieTalkieProtocol.shortHash4("nodeNew"),
+        )
+        assertNull(assembler.addChunk(WalkieVideoProtocol.decodeChunk(newChunks[0], expectedGroupId = "668899")!!, nowMs = 10_600L))
+        val afterJoin = assembler.addChunk(WalkieVideoProtocol.decodeChunk(newChunks[1], expectedGroupId = "668899")!!, nowMs = 10_610L)
+        assertNotNull("SIG_JOIN 重置后新设备画面必须立刻可见", afterJoin)
+        assertArrayEquals(newFrame, afterJoin)
+
+        // 3) 即使没有收到 SIG_JOIN，超过 2.5s 无帧后再次出现 frameId=1 也会自动作为新会话接受
+        val reconnectChunks = WalkieVideoProtocol.splitFrame("668899", "room1", "nodeNew", frameId = 1, jpegBytes = newFrame)
+        assertNull(assembler.addChunk(WalkieVideoProtocol.decodeChunk(reconnectChunks[0], expectedGroupId = "668899")!!, nowMs = 14_000L))
+        val afterTimeout = assembler.addChunk(WalkieVideoProtocol.decodeChunk(reconnectChunks[1], expectedGroupId = "668899")!!, nowMs = 14_010L)
+        assertNotNull("超时重连后新设备画面必须自动恢复", afterTimeout)
+        assertArrayEquals(newFrame, afterTimeout)
+    }
 }

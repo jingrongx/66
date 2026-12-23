@@ -132,7 +132,8 @@ class WalkieVideoEngine(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val json = Json { ignoreUnknownKeys = true }
     private val assembler = FrameAssembler()
-    private val frameIdGen = AtomicInteger(1)
+    // 使用时间戳低位作为初始 frameId，避免重开 App/重新加入房间时 frameId 从 1 开始被老设备误丢弃
+    private val frameIdGen = AtomicInteger(((System.currentTimeMillis() / 100L) and 0x3FFFFFFFL).toInt())
     private val seenSigIds = ConcurrentHashMap.newKeySet<String>()
 
     /** 最新待发送 JPEG 帧覆盖槽（绝不排队堆积） */
@@ -499,6 +500,14 @@ class WalkieVideoEngine(
         when (type) {
             SIG_STATE, SIG_JOIN -> {
                 if (roomId.isNotBlank()) {
+                    if (type == SIG_JOIN) {
+                        // 新加入/重连成员到达时主动重置其帧重组状态与通道锁，确保老设备立刻能看到新画面
+                        assembler.resetSender(
+                            WalkieTalkieProtocol.shortHash4("vr:$roomId"),
+                            WalkieTalkieProtocol.shortHash4(senderId),
+                        )
+                        lastWifiFrameAt.remove(senderId)
+                    }
                     peerPresences[senderId] = PeerVideoPresence(
                         nodeId = senderId,
                         displayName = senderName,
@@ -512,7 +521,12 @@ class WalkieVideoEngine(
             }
             SIG_LEAVE -> {
                 peerPresences.remove(senderId)
+                lastWifiFrameAt.remove(senderId)
                 if (roomId.isNotBlank()) {
+                    assembler.resetSender(
+                        WalkieTalkieProtocol.shortHash4("vr:$roomId"),
+                        WalkieTalkieProtocol.shortHash4(senderId),
+                    )
                     updateRoomMember(roomId, roomName, mode, permanent, senderId, senderName, joined = false)
                 }
                 _state.update { it.copy(remoteStreams = it.remoteStreams - senderId) }

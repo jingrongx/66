@@ -205,20 +205,45 @@ object WalkieVideoProtocol {
 
         private val pendingBySender = ConcurrentHashMap<Long, PendingFrame>()
         private val lastCompletedFrameId = ConcurrentHashMap<Long, Int>()
+        private val lastCompletedAtMs = ConcurrentHashMap<Long, Long>()
+
+        /** 主动重置指定发送者在某房间的重组与帧号状态（新加入/重连/退出时调用） */
+        fun resetSender(roomHash: Int, senderHash: Int) {
+            val key = (roomHash.toLong() shl 32) or (senderHash.toLong() and 0xFFFFFFFFL)
+            synchronized(this) {
+                pendingBySender.remove(key)
+                lastCompletedFrameId.remove(key)
+                lastCompletedAtMs.remove(key)
+            }
+        }
 
         /**
          * 喂入一个分片。若本分片正好收齐一整帧，返回完整 JPEG 字节数组；否则返回 null。
+         * 支持重连/重启设备后 frameId 归零自动恢复（超过 2.5s 无帧视为新会话）。
          */
-        fun addChunk(chunk: VideoChunk): ByteArray? {
+        fun addChunk(chunk: VideoChunk, nowMs: Long = System.currentTimeMillis()): ByteArray? {
             val key = (chunk.roomHash.toLong() shl 32) or (chunk.senderHash.toLong() and 0xFFFFFFFFL)
             synchronized(this) {
+                val lastTime = lastCompletedAtMs[key] ?: 0L
+                val isStaleSession = lastTime > 0L && (nowMs - lastTime) > SESSION_RESET_MS
+                if (isStaleSession) {
+                    // 超过 2.5s 无新帧，视为新加入/重连会话：立刻清空旧帧号与旧时间戳，防止后续分片重复重建 PendingFrame
+                    lastCompletedFrameId.remove(key)
+                    lastCompletedAtMs.remove(key)
+                }
                 val lastDone = lastCompletedFrameId[key]
                 if (lastDone != null && chunk.frameId <= lastDone && (lastDone - chunk.frameId) < 10000) {
-                    return null // 过时分片直接丢弃
+                    return null // 活跃会话内的过时分片才丢弃
                 }
                 val cur = pendingBySender[key]
-                val pf = if (cur == null || chunk.frameId > cur.frameId || (cur.frameId - chunk.frameId) > 10000) {
-                    PendingFrame(frameId = chunk.frameId, totalChunks = chunk.totalChunks).also {
+                val pf = if (
+                    cur == null ||
+                    isStaleSession ||
+                    (nowMs - cur.createdAt) > SESSION_RESET_MS ||
+                    chunk.frameId > cur.frameId ||
+                    (cur.frameId - chunk.frameId) > 10000
+                ) {
+                    PendingFrame(frameId = chunk.frameId, totalChunks = chunk.totalChunks, createdAt = nowMs).also {
                         pendingBySender[key] = it
                     }
                 } else if (cur.frameId == chunk.frameId) {
@@ -234,6 +259,7 @@ object WalkieVideoProtocol {
                 if (pf.received >= pf.totalChunks) {
                     pendingBySender.remove(key)
                     lastCompletedFrameId[key] = pf.frameId
+                    lastCompletedAtMs[key] = nowMs
                     var totalSize = 0
                     for (c in pf.chunks) totalSize += c?.size ?: 0
                     val full = ByteArray(totalSize)
@@ -254,7 +280,13 @@ object WalkieVideoProtocol {
             synchronized(this) {
                 pendingBySender.clear()
                 lastCompletedFrameId.clear()
+                lastCompletedAtMs.clear()
             }
+        }
+
+        companion object {
+            /** 超过 2.5 秒无新帧视为新加入/重连会话，允许 frameId 重新计数 */
+            const val SESSION_RESET_MS = 2_500L
         }
     }
 }
