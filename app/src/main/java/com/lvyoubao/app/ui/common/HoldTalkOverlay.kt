@@ -184,6 +184,8 @@ fun rememberLongPressHoldTalkModifier(
                     val event = awaitPointerEvent(pass = PointerEventPass.Initial)
                     val change = event.changes.firstOrNull { it.id == down.id } ?: event.changes.firstOrNull()
                     if (change == null || !change.pressed) {
+                        // 必须同步消费松手 UP 事件，避免底层 BasicTextField/OutlinedTextField 误判为点击而弹起软键盘
+                        change?.consume()
                         break
                     }
                     change.consume()

@@ -36,6 +36,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
@@ -45,11 +46,11 @@ import androidx.compose.material.icons.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Phone
-import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilterChip
@@ -85,6 +86,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
 import com.lvyoubao.app.R
 import androidx.compose.ui.text.font.FontWeight
@@ -116,6 +118,7 @@ import com.lvyoubao.app.ui.common.HandsFreeUi
 import com.lvyoubao.app.ui.common.VoiceCallOverlay
 import com.lvyoubao.app.ui.common.WakeHub
 import com.lvyoubao.app.ui.common.rememberHoldTalkGestureModifier
+import com.lvyoubao.app.ui.common.rememberLongPressHoldTalkModifier
 import com.lvyoubao.app.ui.common.CardShareDialog
 import com.lvyoubao.app.ui.common.CardShareTipDialog
 import com.lvyoubao.app.ui.common.rememberCardShareState
@@ -162,6 +165,7 @@ fun AskScreen(
     val savedEvidenceTitles by vm.savedEvidenceTitles.collectAsState()
     val autoSendIn by vm.autoSendCountdown.collectAsState()
     val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
     val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
@@ -302,6 +306,26 @@ fun AskScreen(
     fun holdTalkModifier(autoSend: Boolean): Modifier = rememberHoldTalkGestureModifier(
         key = "ask-hold-$autoSend",
         onBegin = {
+            holdTalkAutoSend = autoSend
+            vm.beginHoldTalk(
+                context = context,
+                settings = settings,
+                autoSend = autoSend,
+                prompt = if (classicKidQuiz != null) "说出你的答案（或点选卡片）" else "说出来，我帮你问",
+            ) {
+                recordPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
+        },
+        onCancelStateChange = { vm.setHoldTalkCancelling(it) },
+        onRelease = { vm.endHoldTalk(context, settings, autoSend = autoSend) },
+        onCancel = { vm.cancelHoldTalk() },
+    )
+    @Composable
+    fun longPressHoldTalkModifier(autoSend: Boolean): Modifier = rememberLongPressHoldTalkModifier(
+        key = "ask-lp-hold-$autoSend",
+        onBegin = {
+            focusManager.clearFocus(force = true)
+            keyboard?.hide()
             holdTalkAutoSend = autoSend
             vm.beginHoldTalk(
                 context = context,
@@ -728,24 +752,35 @@ fun AskScreen(
                 ),
             ) {
                 Column(Modifier.padding(horizontal = 12.dp)) {
+                    val isVoiceActive = holdState.isRecording || holdState.listening || wakeOneShot
+                    val canSend = (state.question.isNotBlank() || state.attachments.isNotEmpty()) && !state.sending
                     // 已选附件直接显示在输入框上方（选中后立刻可见，避免"感觉没加上"）
                     if (state.attachments.isNotEmpty()) {
                         FlowRow(
                             modifier = Modifier.padding(top = 8.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             state.attachments.forEach { a ->
                                 Surface(
-                                    shape = RoundedCornerShape(20.dp),
+                                    shape = RoundedCornerShape(12.dp),
                                     color = MaterialTheme.colorScheme.surfaceVariant,
                                 ) {
                                     Row(
-                                        modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+                                        modifier = Modifier.padding(start = 10.dp, end = 2.dp, top = 2.dp, bottom = 2.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
+                                        Icon(
+                                            painter = painterResource(
+                                                if (a.isImage) R.drawable.ic_spark_gallery else R.drawable.ic_spark_chat,
+                                            ),
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Spacer(Modifier.width(6.dp))
                                         Text(
-                                            (if (a.isImage) "🖼 " else "📄 ") + a.name.take(16),
+                                            a.name.take(16),
                                             style = MaterialTheme.typography.labelMedium,
                                         )
                                         IconButton(onClick = { vm.removeAttachment(a) }, modifier = Modifier.size(28.dp)) {
@@ -759,57 +794,76 @@ fun AskScreen(
                     // 光标交给 TextFieldValue 托管：语音从外面追加文字时把光标放到末尾，
                     // 不然识别结果停在原光标处，看着像「跑到最前面」
                     if (state.polishing) {
-                        Text(
-                            "⏳ 正在智能纠错… 可以直接点发送，用当前文字发出",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.secondary,
-                            modifier = Modifier.padding(start = 8.dp, bottom = 4.dp),
-                        )
+                        Row(
+                            modifier = Modifier.padding(start = 8.dp, top = 6.dp, bottom = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(12.dp),
+                                strokeWidth = 1.8.dp,
+                                color = MaterialTheme.colorScheme.secondary,
+                            )
+                            Text(
+                                "正在智能纠错… 可以直接点发送，用当前文字发出",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.secondary,
+                            )
+                        }
                     }
                     // 语音自动发送倒计时（设置里开启后才出现）：点输入框/再说话/手动编辑都会取消
                     autoSendIn?.let { sec ->
                         Text(
-                            "⏳ $sec 秒后自动发送，点一下输入框可取消",
+                            "$sec 秒后自动发送，点一下输入框可取消",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.tertiary,
-                            modifier = Modifier.padding(start = 8.dp, bottom = 4.dp),
+                            modifier = Modifier.padding(start = 8.dp, top = 4.dp, bottom = 2.dp),
                         )
                     }
                     val draftValue = rememberDraftValue(state.question)
-                    OutlinedTextField(
-                        value = draftValue.value,
-                        onValueChange = {
-                            draftValue.value = it
-                            vm.updateQuestion(it.text)
-                        },
-                        // 点输入框（获得焦点）= 用户要自己接管，取消语音自动发送
+                    Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .onFocusChanged { if (it.isFocused) vm.cancelAutoSend() },
-                        placeholder = {
-                            Text(
-                                when {
-                                    holdState.isRecording -> "正在听你说…（${holdState.recordTick}s）"
-                                    wakeOneShot -> "唤醒聆听中…"
-                                    else -> "发消息，或说说你想去哪…"
-                                },
-                            )
-                        },
-                        maxLines = 4,
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                        keyboardActions = KeyboardActions(onSend = {
-                            keyboard?.hide()
-                            vm.send(context)
-                        }),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedContainerColor = Color.Transparent,
-                            unfocusedContainerColor = Color.Transparent,
-                            focusedBorderColor = Color.Transparent,
-                            unfocusedBorderColor = Color.Transparent,
-                            disabledContainerColor = Color.Transparent,
-                            disabledBorderColor = Color.Transparent,
-                        ),
-                    )
+                            .then(longPressHoldTalkModifier(autoSend = false)),
+                    ) {
+                        OutlinedTextField(
+                            value = draftValue.value,
+                            onValueChange = {
+                                draftValue.value = it
+                                vm.updateQuestion(it.text)
+                            },
+                            // 点输入框（获得焦点）= 用户要自己接管，取消语音自动发送
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onFocusChanged { if (it.isFocused) vm.cancelAutoSend() },
+                            readOnly = isVoiceActive,
+                            placeholder = {
+                                Text(
+                                    when {
+                                        holdState.cancelling -> "松手取消本次说话"
+                                        holdState.isRecording -> "正在听你说…（${holdState.recordTick}s）"
+                                        wakeOneShot -> "唤醒聆听中…"
+                                        holdState.listening -> "正在把声音整理成文字…"
+                                        else -> "发消息，或长按说话…"
+                                    },
+                                )
+                            },
+                            maxLines = 4,
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                            keyboardActions = KeyboardActions(onSend = {
+                                keyboard?.hide()
+                                vm.send(context)
+                            }),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedContainerColor = Color.Transparent,
+                                unfocusedContainerColor = Color.Transparent,
+                                focusedBorderColor = Color.Transparent,
+                                unfocusedBorderColor = Color.Transparent,
+                                disabledContainerColor = Color.Transparent,
+                                disabledBorderColor = Color.Transparent,
+                            ),
+                        )
+                    }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -830,8 +884,24 @@ fun AskScreen(
                         Spacer(Modifier.weight(1f))
                         var menuOpen by remember { mutableStateOf(false) }
                         Box {
-                            IconButton(onClick = { menuOpen = true }) {
-                                Icon(Icons.Default.Add, contentDescription = "添加附件")
+                            Surface(
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .clip(CircleShape)
+                                    .clickable(enabled = !isVoiceActive) { menuOpen = !menuOpen },
+                                shape = CircleShape,
+                                color = if (menuOpen) MaterialTheme.colorScheme.primaryContainer
+                                else MaterialTheme.colorScheme.surfaceVariant,
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        if (menuOpen) Icons.Default.Close else Icons.Default.Add,
+                                        contentDescription = "添加附件",
+                                        tint = if (menuOpen) MaterialTheme.colorScheme.onPrimaryContainer
+                                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
                             }
                             androidx.compose.material3.DropdownMenu(
                                 expanded = menuOpen,
@@ -839,6 +909,14 @@ fun AskScreen(
                             ) {
                                 androidx.compose.material3.DropdownMenuItem(
                                     text = { Text("拍照") },
+                                    leadingIcon = {
+                                        Icon(
+                                            painter = painterResource(R.drawable.ic_spark_camera),
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    },
                                     onClick = {
                                         menuOpen = false
                                         val uri = newCameraImageUri(context)
@@ -848,6 +926,14 @@ fun AskScreen(
                                 )
                                 androidx.compose.material3.DropdownMenuItem(
                                     text = { Text("相册") },
+                                    leadingIcon = {
+                                        Icon(
+                                            painter = painterResource(R.drawable.ic_spark_gallery),
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    },
                                     onClick = {
                                         menuOpen = false
                                         galleryLauncher.launch(
@@ -857,6 +943,14 @@ fun AskScreen(
                                 )
                                 androidx.compose.material3.DropdownMenuItem(
                                     text = { Text("文件") },
+                                    leadingIcon = {
+                                        Icon(
+                                            painter = painterResource(R.drawable.ic_spark_chat),
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    },
                                     onClick = {
                                         menuOpen = false
                                         fileLauncher.launch(arrayOf("*/*"))
@@ -864,41 +958,70 @@ fun AskScreen(
                                 )
                             }
                         }
-                        // 按住说话：按住录音、松手转文字追加进输入框；连说几段再点发送
-                        // 尺寸与同排的添加附件/发送（48dp IconButton）对齐，三个控件一样高
-                        Box(
+                        Spacer(Modifier.width(8.dp))
+                        // 按住说话：与大字模式统一矢量话筒图标与柔和圆底视觉
+                        val micBg = when {
+                            holdState.cancelling -> MaterialTheme.colorScheme.error
+                            holdState.isRecording -> MaterialTheme.colorScheme.primary
+                            else -> MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                        }
+                        val micTint = if (holdState.isRecording || holdState.cancelling) {
+                            MaterialTheme.colorScheme.onPrimary
+                        } else {
+                            MaterialTheme.colorScheme.primary
+                        }
+                        Surface(
                             modifier = Modifier
-                                .size(48.dp)
+                                .size(40.dp)
                                 .clip(CircleShape)
-                                .background(
-                                    if (holdState.isRecording) MaterialTheme.colorScheme.error
-                                    else MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
-                                )
                                 .then(holdTalkModifier(autoSend = false)),
-                            contentAlignment = Alignment.Center,
+                            shape = CircleShape,
+                            color = micBg,
                         ) {
-                            Text(
-                                when {
-                                    holdState.isRecording -> "🎙"
-                                    holdState.listening -> "…"
-                                    else -> "🎤"
-                                },
-                                fontSize = 20.sp,
-                            )
+                            Box(contentAlignment = Alignment.Center) {
+                                if (holdState.listening && !holdState.isRecording) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(18.dp),
+                                        strokeWidth = 2.dp,
+                                        color = micTint,
+                                    )
+                                } else {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_spark_mic),
+                                        contentDescription = "按住说话",
+                                        tint = micTint,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
+                            }
                         }
                         if (state.question.isNotBlank() || state.attachments.isNotEmpty()) {
-                            IconButton(
-                                onClick = {
-                                    keyboard?.hide()
-                                    vm.send(context)
-                                },
-                                enabled = !state.sending,
+                            Spacer(Modifier.width(8.dp))
+                            Surface(
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .clip(CircleShape)
+                                    .then(
+                                        if (canSend && !isVoiceActive) {
+                                            Modifier.clickable {
+                                                keyboard?.hide()
+                                                vm.send(context)
+                                            }
+                                        } else Modifier,
+                                    ),
+                                shape = CircleShape,
+                                color = if (canSend && !isVoiceActive) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.surfaceVariant,
                             ) {
-                                Icon(
-                                    Icons.Default.Send,
-                                    contentDescription = "发送",
-                                    tint = MaterialTheme.colorScheme.primary,
-                                )
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        Icons.AutoMirrored.Filled.Send,
+                                        contentDescription = "发送",
+                                        tint = if (canSend && !isVoiceActive) MaterialTheme.colorScheme.onPrimary
+                                        else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
                             }
                         }
                     }

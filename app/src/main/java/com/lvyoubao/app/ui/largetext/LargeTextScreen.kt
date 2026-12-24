@@ -97,6 +97,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
@@ -336,6 +337,7 @@ fun LargeTextScreen(
     val voiceProfiles by app.voiceprintStore.profiles.collectAsState()
 
     val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
@@ -416,6 +418,7 @@ fun LargeTextScreen(
     fun longPressHoldToTalkModifier(autoSend: Boolean): Modifier = rememberLongPressHoldTalkModifier(
         key = "lp_hold_$autoSend",
         onBegin = {
+            focusManager.clearFocus(force = true)
             keyboard?.hide()
             holdTalkAutoSend = autoSend
             vm.beginHoldTalk(
@@ -2157,6 +2160,7 @@ private fun LargeTextBottomDock(
                                     cursorBrush = SolidColor(palette.primary),
                                     singleLine = false,
                                     maxLines = 4,
+                                    readOnly = isVoiceActive,
                                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                                     keyboardActions = KeyboardActions(onSend = { if (canSend) onSend() }),
                                     decorationBox = { innerTextField ->
@@ -2228,6 +2232,7 @@ private fun LargeTextBottomDock(
                                 ),
                                 cursorBrush = SolidColor(palette.primary),
                                 maxLines = 5,
+                                readOnly = isVoiceActive,
                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                                 keyboardActions = KeyboardActions(onSend = { if (canSend) onSend() }),
                                 decorationBox = { innerTextField ->
