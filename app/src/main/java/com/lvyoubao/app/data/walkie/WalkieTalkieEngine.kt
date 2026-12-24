@@ -575,8 +575,12 @@ class WalkieTalkieEngine(private val context: Context) {
         if (muted) {
             pttHeld = false
             tailUntilMs = 0L
+            txJob?.cancel(); txJob = null
             voxJob?.cancel(); voxJob = null
             openMicJob?.cancel(); openMicJob = null
+            runCatching { audioRecord?.stop() }
+            runCatching { audioRecord?.release() }
+            audioRecord = null
             _state.update { it.copy(transmitting = false, tailHolding = false, txLevel = 0f) }
             // 被房主静音后释放麦克风，允许继续呼唤小源问答
             runCatching { WakeHub.setStandbyAllowed(true) }
@@ -1101,6 +1105,7 @@ class WalkieTalkieEngine(private val context: Context) {
                 return@launch
             }
             val (rec, effects) = created
+            audioRecord = rec
             val hasHwNs = effects.second?.enabled == true
             val rnSession = if (_state.value.denoiseEnabled && !hasHwNs) RnNoise.createSession() else null
             val preRoll = PreRollBuffer(maxFrames = 8) // 8 × 40ms = 320ms 预录缓冲
@@ -1163,6 +1168,7 @@ class WalkieTalkieEngine(private val context: Context) {
             runCatching { rec.stop() }
             runCatching { rec.release() }
             releaseAudioEffects(effects)
+            if (audioRecord === rec) audioRecord = null
             _state.update { it.copy(transmitting = false, tailHolding = false, txLevel = 0f) }
         }
     }
@@ -1180,6 +1186,7 @@ class WalkieTalkieEngine(private val context: Context) {
                 return@launch
             }
             val (rec, effects) = created
+            audioRecord = rec
             val hasHwNs = effects.second?.enabled == true
             val rnSession = if (_state.value.denoiseEnabled && !hasHwNs) RnNoise.createSession() else null
             val buf = ByteArray(FRAME_BYTES)
@@ -1211,6 +1218,7 @@ class WalkieTalkieEngine(private val context: Context) {
             runCatching { rec.stop() }
             runCatching { rec.release() }
             releaseAudioEffects(effects)
+            if (audioRecord === rec) audioRecord = null
             if (!pttHeld) {
                 _state.update { it.copy(transmitting = false, tailHolding = false, txLevel = 0f) }
             }

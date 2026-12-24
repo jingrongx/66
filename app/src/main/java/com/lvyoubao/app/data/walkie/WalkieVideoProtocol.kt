@@ -62,6 +62,7 @@ object WalkieVideoProtocol {
         val allMuted: Boolean = false,
         val mutedIds: Set<String> = emptySet(),
         val unmutedIds: Set<String> = emptySet(),
+        val version: Long = 0L,
     )
 
     /** 活跃视频房间信息 */
@@ -70,10 +71,12 @@ object WalkieVideoProtocol {
         val roomName: String,
         val mode: String,
         val permanent: Boolean = false,
+        val creatorId: String = "",
         val hostId: String = "",
         val allMuted: Boolean = false,
         val mutedIds: Set<String> = emptySet(),
         val unmutedIds: Set<String> = emptySet(),
+        val micVersion: Long = 0L,
         val memberIds: Set<String> = emptySet(),
         val memberNames: Map<String, String> = emptyMap(),
         val updatedAt: Long = System.currentTimeMillis(),
@@ -90,12 +93,32 @@ object WalkieVideoProtocol {
     fun shouldRemoveRoom(memberIds: Set<String>): Boolean = memberIds.isEmpty()
 
     /**
-     * 确定房间房主 ID：原房主仍在房间内则保留；否则按成员 ID 字典序选举接任房主，
-     * 保证多端在无中心情况下得到完全一致的房主结果。
+     * 确定房间房主 ID：
+     * 1. 若创建房间设备（creatorId）仍在房间内，始终优先保留/恢复其房主权限；
+     * 2. 否则原临时房主仍在房间内则保留；
+     * 3. 否则按成员 ID 字典序选举临时接任房主，保证多端无中心结果一致。
      */
-    fun resolveHostId(currentHostId: String, memberIds: Set<String>): String {
+    fun resolveHostId(
+        currentHostId: String,
+        memberIds: Set<String>,
+        creatorId: String = "",
+    ): String {
+        if (creatorId.isNotBlank() && creatorId in memberIds) return creatorId
         if (currentHostId.isNotBlank() && currentHostId in memberIds) return currentHostId
         return memberIds.minOrNull().orEmpty()
+    }
+
+    /**
+     * 判定是否接受远端传来的控麦状态快照（防旧包/乱序包导致静音与非静音疯狂切换）。
+     */
+    fun shouldAcceptMicControl(
+        currentVersion: Long,
+        incomingVersion: Long,
+        isFromHost: Boolean,
+    ): Boolean {
+        if (!isFromHost) return false
+        if (currentVersion <= 0L) return true
+        return incomingVersion >= currentVersion
     }
 
     /**
@@ -119,31 +142,39 @@ object WalkieVideoProtocol {
         return allMuted
     }
 
-    /** 应用一次房主控麦操作，返回新的控麦状态快照 */
+    /** 应用一次房主控麦操作，返回新的控麦状态快照（附带单调递增版本号防回退） */
     fun applyMicControl(
         current: MicControlState,
         action: String,
         targetId: String = "",
-    ): MicControlState = when (action) {
-        MIC_ACTION_MUTE_ALL -> MicControlState(
-            allMuted = true,
-            mutedIds = emptySet(),
-            unmutedIds = emptySet(),
-        )
-        MIC_ACTION_UNMUTE_ALL -> MicControlState(
-            allMuted = false,
-            mutedIds = emptySet(),
-            unmutedIds = emptySet(),
-        )
-        MIC_ACTION_MUTE_ONE -> if (targetId.isBlank()) current else current.copy(
-            mutedIds = current.mutedIds + targetId,
-            unmutedIds = current.unmutedIds - targetId,
-        )
-        MIC_ACTION_UNMUTE_ONE -> if (targetId.isBlank()) current else current.copy(
-            mutedIds = current.mutedIds - targetId,
-            unmutedIds = current.unmutedIds + targetId,
-        )
-        else -> current
+        nowMs: Long = System.currentTimeMillis(),
+    ): MicControlState {
+        val nextVer = maxOf(current.version + 1L, nowMs)
+        return when (action) {
+            MIC_ACTION_MUTE_ALL -> MicControlState(
+                allMuted = true,
+                mutedIds = emptySet(),
+                unmutedIds = emptySet(),
+                version = nextVer,
+            )
+            MIC_ACTION_UNMUTE_ALL -> MicControlState(
+                allMuted = false,
+                mutedIds = emptySet(),
+                unmutedIds = emptySet(),
+                version = nextVer,
+            )
+            MIC_ACTION_MUTE_ONE -> if (targetId.isBlank()) current else current.copy(
+                mutedIds = current.mutedIds + targetId,
+                unmutedIds = current.unmutedIds - targetId,
+                version = nextVer,
+            )
+            MIC_ACTION_UNMUTE_ONE -> if (targetId.isBlank()) current else current.copy(
+                mutedIds = current.mutedIds - targetId,
+                unmutedIds = current.unmutedIds + targetId,
+                version = nextVer,
+            )
+            else -> current
+        }
     }
 
     /** 远端节点视频状态（用于占线识别与列表展示） */

@@ -123,6 +123,8 @@ fun WalkieVideoRoomContent(
         videoState.localCharging,
         videoState.remoteStreams,
         videoState.cameraEnabled,
+        videoState.hostMutedMe,
+        videoState.isHost,
         myName,
         transmittingAudio,
         activeSpeakerName,

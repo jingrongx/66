@@ -267,4 +267,38 @@ class WalkieAudioAndVideoTest {
         assertEquals(WalkieVideoProtocol.MIC_MODE_OPEN, WalkieVideoProtocol.normalizeMicMode("open"))
         assertEquals(WalkieVideoProtocol.MIC_MODE_PTT, WalkieVideoProtocol.normalizeMicMode("unknown"))
     }
+
+    @Test
+    fun `创建房间的设备退出再进入后自动恢复房主权限且拒绝旧控麦版本覆盖`() {
+        val creator = "creator_1"
+        val p1 = "peer_1"
+        val p2 = "peer_2"
+
+        // 1. 创建者在场时，创建者是房主
+        assertEquals(creator, WalkieVideoProtocol.resolveHostId(creator, setOf(creator, p1, p2), creatorId = creator))
+
+        // 2. 创建者临时退出房间，按字典序选举 p1 临时接任房主
+        val tempHost = WalkieVideoProtocol.resolveHostId(creator, setOf(p1, p2), creatorId = creator)
+        assertEquals(p1, tempHost)
+
+        // 3. 创建者再次进入房间，必须立刻恢复为房主权限
+        assertEquals(creator, WalkieVideoProtocol.resolveHostId(tempHost, setOf(creator, p1, p2), creatorId = creator))
+
+        // 4. 控麦版本单调递增且严格拒绝过期/非房主包（彻底防静音与非静音疯狂切换）
+        var ctrl = WalkieVideoProtocol.MicControlState()
+        ctrl = WalkieVideoProtocol.applyMicControl(ctrl, WalkieVideoProtocol.MIC_ACTION_MUTE_ONE, p1, nowMs = 1000L)
+        assertEquals(1000L, ctrl.version)
+        val v1 = ctrl.version
+        ctrl = WalkieVideoProtocol.applyMicControl(ctrl, WalkieVideoProtocol.MIC_ACTION_UNMUTE_ONE, p1, nowMs = 1000L)
+        assertTrue("同毫秒操作版本仍必须严格递增", ctrl.version > v1)
+
+        // 旧版本 / 无版本号旧包不得覆盖新状态
+        assertEquals(false, WalkieVideoProtocol.shouldAcceptMicControl(ctrl.version, 0L, isFromHost = true))
+        assertEquals(false, WalkieVideoProtocol.shouldAcceptMicControl(ctrl.version, v1, isFromHost = true))
+        // 非房主不得覆盖房主控麦状态
+        assertEquals(false, WalkieVideoProtocol.shouldAcceptMicControl(ctrl.version, ctrl.version + 10L, isFromHost = false))
+        // 房主发来的同版本或新版本可以接受
+        assertTrue(WalkieVideoProtocol.shouldAcceptMicControl(ctrl.version, ctrl.version, isFromHost = true))
+        assertTrue(WalkieVideoProtocol.shouldAcceptMicControl(ctrl.version, ctrl.version + 1L, isFromHost = true))
+    }
 }

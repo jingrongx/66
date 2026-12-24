@@ -127,11 +127,13 @@ class WalkieVideoEngine(
         val manualMirror: Boolean = false,        // 用户手动额外水平镜像
         val permanentMode: Boolean = false,       // 常开值守：屏幕常亮，可随时加入退出
         val micMode: String = MIC_MODE_PTT,       // 当前麦克风模式：ptt 按住说话 / vox 说话触发 / open 常开
+        val creatorId: String = "",               // 创建该房间的设备 ID（退出重进仍自动恢复房主权限）
         val hostId: String = "",                  // 当前房间房主 ID
         val isHost: Boolean = false,              // 本机是否为房主
         val allMuted: Boolean = false,            // 房主是否开启全员静音
         val hostMutedIds: Set<String> = emptySet(),
         val hostUnmutedIds: Set<String> = emptySet(),
+        val micVersion: Long = 0L,                // 控麦状态单调递增版本号（防乱序回退/疯狂切换）
         val hostMutedMe: Boolean = false,         // 本机当前是否被房主静音
         val localFrame: Bitmap? = null,
         val localFps: Int = 0,
@@ -167,6 +169,8 @@ class WalkieVideoEngine(
     private val streamFpsCounters = ConcurrentHashMap<String, Pair<Long, Int>>() // id -> (windowStart, count)
     /** 远端成员近期离开时间（防迟到 SIG_STATE / video_frame 让已退出房间复活） */
     private val recentlyLeftAt = ConcurrentHashMap<String, Long>()
+    /** 本机创建过的房间 ID 集合（退出房间后再次进入仍自动恢复房主权限） */
+    private val createdRoomIds = ConcurrentHashMap.newKeySet<String>()
     /** 本机被房主静音状态变化回调，由 WalkieTalkieEngine 联动阻断/恢复采集 */
     var onHostMutedChanged: ((Boolean) -> Unit)? = null
     @Volatile private var lastNotifiedHostMuted = false
@@ -234,6 +238,7 @@ class WalkieVideoEngine(
         peerLanIps.clear()
         roomsMap.clear()
         recentlyLeftAt.clear()
+        createdRoomIds.clear()
         lastWifiFrameAt.clear()
         assembler.clear()
         notifyHostMutedIfChanged(false)
@@ -291,11 +296,13 @@ class WalkieVideoEngine(
             }
         }
 
+        createdRoomIds.add(roomId)
         enterRoom(
             roomId = roomId,
             roomName = roomName,
             mode = mode,
             permanent = permanent,
+            initialCreatorId = nodeId,
             initialHostId = nodeId,
             initialMicCtrl = MicControlState(),
         )
@@ -309,6 +316,7 @@ class WalkieVideoEngine(
             mode = mode,
             permanent = permanent,
             targetIds = targetsStr,
+            creatorId = nodeId,
             hostId = nodeId,
             micCtrl = MicControlState(),
         )
@@ -320,9 +328,14 @@ class WalkieVideoEngine(
         clearBusyNotice()
         dismissIncomingCall()
         val known = roomsMap[roomId]
-        val initHost = known?.hostId.orEmpty().ifBlank { nodeId }
+        val initCreator = when {
+            roomId in createdRoomIds -> nodeId
+            !known?.creatorId.isNullOrBlank() -> known!!.creatorId
+            else -> known?.hostId.orEmpty().ifBlank { nodeId }
+        }
+        val initHost = if (initCreator == nodeId) nodeId else known?.hostId.orEmpty().ifBlank { initCreator }
         val initCtrl = if (known != null) {
-            MicControlState(known.allMuted, known.mutedIds, known.unmutedIds)
+            MicControlState(known.allMuted, known.mutedIds, known.unmutedIds, known.micVersion)
         } else {
             MicControlState()
         }
@@ -331,6 +344,7 @@ class WalkieVideoEngine(
             roomName = known?.roomName?.ifBlank { roomName } ?: roomName,
             mode = known?.mode ?: mode,
             permanent = known?.permanent ?: false,
+            initialCreatorId = initCreator,
             initialHostId = initHost,
             initialMicCtrl = initCtrl,
         )
@@ -340,6 +354,7 @@ class WalkieVideoEngine(
             roomName = _state.value.roomName,
             mode = _state.value.mode,
             permanent = _state.value.permanentMode,
+            creatorId = _state.value.creatorId,
             hostId = _state.value.hostId,
             micCtrl = currentMicControlState(),
         )
@@ -375,11 +390,13 @@ class WalkieVideoEngine(
                 inCall = false,
                 roomId = "",
                 roomName = "",
+                creatorId = "",
                 hostId = "",
                 isHost = false,
                 allMuted = false,
                 hostMutedIds = emptySet(),
                 hostUnmutedIds = emptySet(),
+                micVersion = 0L,
                 hostMutedMe = false,
                 localFrame = null,
                 localFps = 0,
@@ -437,6 +454,7 @@ class WalkieVideoEngine(
                 st.roomName,
                 st.mode,
                 enabled,
+                creatorId = st.creatorId,
                 hostId = st.hostId,
                 micCtrl = currentMicControlState(),
             )
@@ -470,28 +488,46 @@ class WalkieVideoEngine(
             allMuted = st.allMuted,
             mutedIds = st.hostMutedIds,
             unmutedIds = st.hostUnmutedIds,
+            version = st.micVersion,
         )
     }
 
     private fun applyAndBroadcastMicControl(action: String, targetId: String = "") {
         val st = _state.value
         if (!st.inCall || !st.isHost || st.roomId.isBlank()) return
-        val next = WalkieVideoProtocol.applyMicControl(currentMicControlState(), action, targetId)
+        val now = System.currentTimeMillis()
+        val next = WalkieVideoProtocol.applyMicControl(currentMicControlState(), action, targetId, nowMs = now)
+        val effectiveCreator = st.creatorId.ifBlank { if (st.roomId in createdRoomIds) nodeId else nodeId }
         val room = roomsMap[st.roomId]
         if (room != null) {
             roomsMap[st.roomId] = room.copy(
+                creatorId = room.creatorId.ifBlank { effectiveCreator },
                 hostId = nodeId,
                 allMuted = next.allMuted,
                 mutedIds = next.mutedIds,
                 unmutedIds = next.unmutedIds,
-                updatedAt = System.currentTimeMillis(),
+                micVersion = next.version,
+                updatedAt = now,
             )
         }
-        _state.update {
-            it.copy(
+        _state.update { cur ->
+            val updatedStreams = cur.remoteStreams.mapValues { (sid, stream) ->
+                stream.copy(
+                    hostMuted = WalkieVideoProtocol.isMemberHostMuted(
+                        hostId = nodeId,
+                        memberId = sid,
+                        allMuted = next.allMuted,
+                        mutedIds = next.mutedIds,
+                        unmutedIds = next.unmutedIds,
+                    ),
+                )
+            }
+            cur.copy(
                 allMuted = next.allMuted,
                 hostMutedIds = next.mutedIds,
                 hostUnmutedIds = next.unmutedIds,
+                micVersion = next.version,
+                remoteStreams = updatedStreams,
             )
         }
         broadcastSignal(
@@ -501,11 +537,12 @@ class WalkieVideoEngine(
             mode = st.mode,
             permanent = st.permanentMode,
             targetIds = targetId,
+            creatorId = room?.creatorId?.ifBlank { effectiveCreator } ?: effectiveCreator,
             hostId = nodeId,
             micAction = action,
             micCtrl = next,
         )
-        refreshRoomsAndPresences(System.currentTimeMillis())
+        refreshRoomsAndPresences(now)
     }
 
     private fun notifyHostMutedIfChanged(muted: Boolean) {
@@ -527,12 +564,14 @@ class WalkieVideoEngine(
         roomName: String,
         mode: String,
         permanent: Boolean,
+        initialCreatorId: String,
         initialHostId: String,
         initialMicCtrl: MicControlState,
     ) {
         val now = System.currentTimeMillis()
         recentlyLeftAt.remove("$roomId|$nodeId")
-        val resolvedHost = initialHostId.ifBlank { nodeId }
+        val resolvedCreator = initialCreatorId.ifBlank { if (roomId in createdRoomIds) nodeId else initialHostId.ifBlank { nodeId } }
+        val resolvedHost = if (resolvedCreator == nodeId) nodeId else initialHostId.ifBlank { resolvedCreator }
         val hostMutedMe = WalkieVideoProtocol.isMemberHostMuted(
             hostId = resolvedHost,
             memberId = nodeId,
@@ -547,11 +586,13 @@ class WalkieVideoEngine(
                 roomName = roomName,
                 mode = mode,
                 permanentMode = permanent,
+                creatorId = resolvedCreator,
                 hostId = resolvedHost,
                 isHost = resolvedHost == nodeId,
                 allMuted = initialMicCtrl.allMuted,
                 hostMutedIds = initialMicCtrl.mutedIds,
                 hostUnmutedIds = initialMicCtrl.unmutedIds,
+                micVersion = initialMicCtrl.version,
                 hostMutedMe = hostMutedMe,
                 remoteStreams = emptyMap(),
                 incomingCall = null,
@@ -567,6 +608,7 @@ class WalkieVideoEngine(
             memberId = nodeId,
             memberName = displayName,
             joined = true,
+            creatorIdHint = resolvedCreator,
             hostIdHint = resolvedHost,
             micCtrlHint = initialMicCtrl,
         )
@@ -679,15 +721,22 @@ class WalkieVideoEngine(
         val mode = obj["mode"]?.jsonPrimitive?.content.orEmpty().ifBlank { MODE_GROUP }
         val permanent = obj["permanent"]?.jsonPrimitive?.content == "true"
         val targets = obj["targets"]?.jsonPrimitive?.content.orEmpty()
+        val sigCreatorId = obj["creatorId"]?.jsonPrimitive?.content.orEmpty()
         val sigHostId = obj["hostId"]?.jsonPrimitive?.content.orEmpty()
         val sigAllMuted = obj["allMuted"]?.jsonPrimitive?.content == "true"
         val sigMutedIds = obj["mutedIds"]?.jsonPrimitive?.content.orEmpty()
             .split(',').filter { it.isNotBlank() }.toSet()
         val sigUnmutedIds = obj["unmutedIds"]?.jsonPrimitive?.content.orEmpty()
             .split(',').filter { it.isNotBlank() }.toSet()
+        val sigMicVersion = obj["micVersion"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
         val sigHasMicState = obj.containsKey("allMuted") || obj.containsKey("mutedIds") || obj.containsKey("unmutedIds")
         val sigMicCtrl = if (sigHasMicState) {
-            MicControlState(allMuted = sigAllMuted, mutedIds = sigMutedIds, unmutedIds = sigUnmutedIds)
+            MicControlState(
+                allMuted = sigAllMuted,
+                mutedIds = sigMutedIds,
+                unmutedIds = sigUnmutedIds,
+                version = sigMicVersion,
+            )
         } else null
         val batPct = obj["batteryPct"]?.jsonPrimitive?.content?.toIntOrNull() ?: -1
         val isCharging = obj["charging"]?.jsonPrimitive?.content == "true"
@@ -732,6 +781,16 @@ class WalkieVideoEngine(
                         permanent = permanent,
                         lastSeenAt = now,
                     )
+                    val knownRoom = roomsMap[roomId]
+                    val knownCreator = knownRoom?.creatorId.orEmpty().ifBlank { sigCreatorId }.ifBlank { cur.creatorId }
+                    val trustedHost = knownRoom?.hostId.orEmpty().ifBlank { cur.hostId }
+                    val isStateFromHost = senderId == trustedHost ||
+                        (knownCreator.isNotBlank() && senderId == knownCreator) ||
+                        (trustedHost.isBlank() && sigHostId == senderId)
+                    val curMicVer = knownRoom?.micVersion ?: if (cur.inCall && cur.roomId == roomId) cur.micVersion else 0L
+                    val acceptMicFromState = type == SIG_STATE &&
+                        sigMicCtrl != null &&
+                        WalkieVideoProtocol.shouldAcceptMicControl(curMicVer, sigMicCtrl.version, isStateFromHost)
                     updateRoomMember(
                         roomId = roomId,
                         roomName = roomName,
@@ -740,8 +799,9 @@ class WalkieVideoEngine(
                         memberId = senderId,
                         memberName = senderName,
                         joined = true,
+                        creatorIdHint = sigCreatorId,
                         hostIdHint = sigHostId,
-                        micCtrlHint = if (type == SIG_STATE && (sigHostId == senderId || !cur.isHost)) sigMicCtrl else null,
+                        micCtrlHint = if (acceptMicFromState) sigMicCtrl else null,
                     )
                 }
             }
@@ -761,19 +821,61 @@ class WalkieVideoEngine(
             SIG_MIC_CTRL -> {
                 if (roomId.isNotBlank() && cur.inCall && cur.roomId == roomId) {
                     val room = roomsMap[roomId]
+                    val knownCreator = room?.creatorId.orEmpty().ifBlank { sigCreatorId }.ifBlank { cur.creatorId }
                     val trustedHost = room?.hostId.orEmpty().ifBlank { cur.hostId }
-                    // 仅接受当前房主（或尚无房主时信令携带的 hostId）发来的控麦指令
-                    if (trustedHost.isBlank() || senderId == trustedHost || sigHostId == trustedHost) {
-                        val applied = sigMicCtrl ?: currentMicControlState()
+                    // 接受当前房主或创建者发来的控麦指令，且严格校验单调递增版本防回退/乱序
+                    val isFromHost = trustedHost.isBlank() ||
+                        senderId == trustedHost ||
+                        (knownCreator.isNotBlank() && senderId == knownCreator) ||
+                        sigHostId == trustedHost
+                    val curMicVer = room?.micVersion ?: cur.micVersion
+                    val incoming = sigMicCtrl ?: return
+                    if (WalkieVideoProtocol.shouldAcceptMicControl(curMicVer, incoming.version, isFromHost)) {
+                        val nextHost = knownCreator.takeIf { it in (room?.memberIds ?: emptySet()) }
+                            ?: sigHostId.ifBlank { trustedHost.ifBlank { senderId } }
                         if (room != null) {
                             roomsMap[roomId] = room.copy(
-                                hostId = sigHostId.ifBlank { trustedHost },
-                                allMuted = applied.allMuted,
-                                mutedIds = applied.mutedIds,
-                                unmutedIds = applied.unmutedIds,
+                                creatorId = knownCreator,
+                                hostId = nextHost,
+                                allMuted = incoming.allMuted,
+                                mutedIds = incoming.mutedIds,
+                                unmutedIds = incoming.unmutedIds,
+                                micVersion = incoming.version,
                                 updatedAt = now,
                             )
                         }
+                        val hostMutedMe = WalkieVideoProtocol.isMemberHostMuted(
+                            hostId = nextHost,
+                            memberId = nodeId,
+                            allMuted = incoming.allMuted,
+                            mutedIds = incoming.mutedIds,
+                            unmutedIds = incoming.unmutedIds,
+                        )
+                        _state.update { st ->
+                            val updatedStreams = st.remoteStreams.mapValues { (sid, stream) ->
+                                stream.copy(
+                                    hostMuted = WalkieVideoProtocol.isMemberHostMuted(
+                                        hostId = nextHost,
+                                        memberId = sid,
+                                        allMuted = incoming.allMuted,
+                                        mutedIds = incoming.mutedIds,
+                                        unmutedIds = incoming.unmutedIds,
+                                    ),
+                                )
+                            }
+                            st.copy(
+                                creatorId = knownCreator,
+                                hostId = nextHost,
+                                isHost = nextHost == nodeId,
+                                allMuted = incoming.allMuted,
+                                hostMutedIds = incoming.mutedIds,
+                                hostUnmutedIds = incoming.unmutedIds,
+                                micVersion = incoming.version,
+                                hostMutedMe = hostMutedMe,
+                                remoteStreams = updatedStreams,
+                            )
+                        }
+                        notifyHostMutedIfChanged(hostMutedMe)
                     }
                 }
             }
@@ -789,6 +891,7 @@ class WalkieVideoEngine(
                         memberId = senderId,
                         memberName = senderName,
                         joined = true,
+                        creatorIdHint = sigCreatorId.ifBlank { senderId },
                         hostIdHint = sigHostId.ifBlank { senderId },
                         micCtrlHint = sigMicCtrl,
                     )
@@ -847,6 +950,7 @@ class WalkieVideoEngine(
         memberId: String,
         memberName: String,
         joined: Boolean,
+        creatorIdHint: String = "",
         hostIdHint: String = "",
         micCtrlHint: MicControlState? = null,
     ) {
@@ -855,19 +959,29 @@ class WalkieVideoEngine(
         if (joined) {
             val ids = (old?.memberIds ?: emptySet()) + memberId
             val names = (old?.memberNames ?: emptyMap()) + (memberId to memberName)
+            // 一旦确定创建者 ID，后续始终保留，保证创建者退出重进后立刻恢复房主权限
+            val resolvedCreator = old?.creatorId.orEmpty()
+                .ifBlank { if (roomId in createdRoomIds) nodeId else "" }
+                .ifBlank { creatorIdHint }
+                .ifBlank { hostIdHint }
+                .ifBlank { memberId }
             val resolvedHost = WalkieVideoProtocol.resolveHostId(
                 currentHostId = hostIdHint.ifBlank { old?.hostId.orEmpty() },
                 memberIds = ids,
+                creatorId = resolvedCreator,
             )
+            val applyHint = micCtrlHint != null && (old == null || micCtrlHint.version >= old.micVersion)
             roomsMap[roomId] = VideoRoomInfo(
                 roomId = roomId,
                 roomName = roomName.ifBlank { old?.roomName ?: "视频房间" },
                 mode = mode,
                 permanent = permanent || (old?.permanent == true),
+                creatorId = resolvedCreator,
                 hostId = resolvedHost,
-                allMuted = micCtrlHint?.allMuted ?: (old?.allMuted == true),
-                mutedIds = micCtrlHint?.mutedIds ?: (old?.mutedIds ?: emptySet()),
-                unmutedIds = micCtrlHint?.unmutedIds ?: (old?.unmutedIds ?: emptySet()),
+                allMuted = if (applyHint) micCtrlHint!!.allMuted else (old?.allMuted == true),
+                mutedIds = if (applyHint) micCtrlHint!!.mutedIds else (old?.mutedIds ?: emptySet()),
+                unmutedIds = if (applyHint) micCtrlHint!!.unmutedIds else (old?.unmutedIds ?: emptySet()),
+                micVersion = if (applyHint) micCtrlHint!!.version else (old?.micVersion ?: 0L),
                 memberIds = ids,
                 memberNames = names,
                 updatedAt = now,
@@ -879,7 +993,7 @@ class WalkieVideoEngine(
             if (WalkieVideoProtocol.shouldRemoveRoom(ids)) {
                 roomsMap.remove(roomId)
             } else {
-                val resolvedHost = WalkieVideoProtocol.resolveHostId(old.hostId, ids)
+                val resolvedHost = WalkieVideoProtocol.resolveHostId(old.hostId, ids, old.creatorId)
                 roomsMap[roomId] = old.copy(
                     hostId = resolvedHost,
                     memberIds = ids,
@@ -902,6 +1016,7 @@ class WalkieVideoEngine(
                         roomName = cur.roomName,
                         mode = cur.mode,
                         permanent = cur.permanentMode,
+                        creatorId = cur.creatorId,
                         hostId = cur.hostId,
                         micCtrl = currentMicControlState(),
                     )
@@ -944,7 +1059,7 @@ class WalkieVideoEngine(
             } else if (aliveIds.size != room.memberIds.size) {
                 val aliveNames = room.memberNames.filterKeys { it in aliveIds }
                 roomsMap[rid] = room.copy(
-                    hostId = WalkieVideoProtocol.resolveHostId(room.hostId, aliveIds),
+                    hostId = WalkieVideoProtocol.resolveHostId(room.hostId, aliveIds, room.creatorId),
                     memberIds = aliveIds,
                     memberNames = aliveNames,
                 )
@@ -953,10 +1068,14 @@ class WalkieVideoEngine(
         toRemove.forEach { roomsMap.remove(it) }
 
         val activeRoom = if (inCall && curRoomId.isNotBlank()) roomsMap[curRoomId] else null
+        val effectiveCreatorId = activeRoom?.creatorId.orEmpty()
+            .ifBlank { if (inCall) _state.value.creatorId else "" }
+            .ifBlank { if (inCall && curRoomId in createdRoomIds) nodeId else "" }
         val effectiveHostId = activeRoom?.hostId ?: if (inCall) _state.value.hostId.ifBlank { nodeId } else ""
         val effectiveAllMuted = activeRoom?.allMuted ?: if (inCall) _state.value.allMuted else false
         val effectiveMutedIds = activeRoom?.mutedIds ?: if (inCall) _state.value.hostMutedIds else emptySet()
         val effectiveUnmutedIds = activeRoom?.unmutedIds ?: if (inCall) _state.value.hostUnmutedIds else emptySet()
+        val effectiveMicVersion = activeRoom?.micVersion ?: if (inCall) _state.value.micVersion else 0L
         val effectiveHostMutedMe = if (inCall) {
             WalkieVideoProtocol.isMemberHostMuted(
                 hostId = effectiveHostId,
@@ -1000,11 +1119,13 @@ class WalkieVideoEngine(
             it.copy(
                 localBatteryPct = myBat,
                 localCharging = myCharging,
+                creatorId = effectiveCreatorId,
                 hostId = effectiveHostId,
                 isHost = inCall && effectiveHostId == nodeId,
                 allMuted = effectiveAllMuted,
                 hostMutedIds = effectiveMutedIds,
                 hostUnmutedIds = effectiveUnmutedIds,
+                micVersion = effectiveMicVersion,
                 hostMutedMe = effectiveHostMutedMe,
                 activeRooms = roomsMap.values.filter { r -> r.memberIds.isNotEmpty() }.sortedByDescending { r -> r.memberIds.size },
                 peerPresences = peerPresences.toMap(),
@@ -1021,6 +1142,7 @@ class WalkieVideoEngine(
         mode: String,
         permanent: Boolean,
         targetIds: String = "",
+        creatorId: String = "",
         hostId: String = "",
         micAction: String = "",
         micCtrl: MicControlState? = null,
@@ -1037,12 +1159,14 @@ class WalkieVideoEngine(
             put("mode", mode)
             put("permanent", permanent.toString())
             put("targets", targetIds)
+            if (creatorId.isNotBlank()) put("creatorId", creatorId)
             if (hostId.isNotBlank()) put("hostId", hostId)
             if (micAction.isNotBlank()) put("micAction", micAction)
             if (micCtrl != null) {
                 put("allMuted", micCtrl.allMuted.toString())
                 put("mutedIds", micCtrl.mutedIds.joinToString(","))
                 put("unmutedIds", micCtrl.unmutedIds.joinToString(","))
+                put("micVersion", micCtrl.version.toString())
             }
             put("batteryPct", myBat.toString())
             put("charging", myCharging.toString())
@@ -1194,6 +1318,16 @@ class WalkieVideoEngine(
         _state.update { st ->
             val updated = st.remoteStreams.toMutableMap()
             val bat = peerBatteryMap[senderId]
+            // 保留并实时计算该成员的静音状态，彻底修复收到新视频帧把 hostMuted 覆盖为 false 导致疯狂切换
+            val peerMuted = if (st.inCall) {
+                WalkieVideoProtocol.isMemberHostMuted(
+                    hostId = st.hostId,
+                    memberId = senderId,
+                    allMuted = st.allMuted,
+                    mutedIds = st.hostMutedIds,
+                    unmutedIds = st.hostUnmutedIds,
+                )
+            } else false
             updated[senderId] = RemoteStream(
                 senderId = senderId,
                 senderName = senderName,
@@ -1203,6 +1337,7 @@ class WalkieVideoEngine(
                 updatedAt = now,
                 batteryPct = bat?.first ?: -1,
                 charging = bat?.second ?: false,
+                hostMuted = peerMuted,
             )
             st.copy(remoteStreams = updated)
         }
