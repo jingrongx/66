@@ -167,6 +167,8 @@ app/src/main/java/com/lvyoubao/app/
 
 ## 📜 更新日志
 
+**v0.9.149** · **修复大字模式输入框长按说话与右侧话筒按住即被打断的 Bug**——`LargeTextBottomDock` 此前用 `if/else` 在 `isVoiceActive` 变为 `true` 的瞬间将正常输入栏从 Composition 中移除，导致其上的 `rememberLongPressHoldTalkModifier` 与 `rememberHoldTalkGestureModifier` 协程被取消并触发 `finally { onCancel() }`，表现为一长按说话就立刻取消。现改为将输入栏常驻保留在底层 `Box` 中（语音态仅 `alpha(0f)` 透明隐藏并禁用无关点击），上层叠放高亮声波状态胶囊，确保手势追踪从按下到上滑取消/松手转写全程不断。`testDebugUnitTest` 全部通过。
+
 **v0.9.148** · **彻底修复视频通话静音/非静音疯狂切换与静音无效、支持创建房间设备退出重进后自动恢复房主权限**——① **彻底根治静音/开麦疯狂切换**：`WalkieVideoEngine.onRemoteJpegFrame()` 更新画面时不再将 `RemoteStream.hostMuted` 重置为 `false`，改为实时按当前控麦状态计算；`MicControlState` / `VideoRoomInfo` 与信令新增单调递增 `micVersion`，仅接受房主/创建者发来的不低于当前版本的控麦快照，杜绝旧 `SIG_STATE` 与乱序信令反复覆盖；`SIG_MIC_CTRL` 与房主控麦操作改为即时刷新远端画面状态与本机静音回调（不再干等 3 秒心跳），且房间记录未就绪时不再丢弃控麦指令。② **修复静音/启用麦克风无效与 UI 刷新漏键**：`WalkieTalkieEngine.setHostMuted(true)` 同步取消 `txJob` 并释放 `AudioRecord`，防止按住说话时无法立即静音；`startVoxLoop()`/`startOpenMicLoop()` 正确登记并清理 `audioRecord` 引用，避免切换麦克风模式或解除静音时发生抢占冲突；`WalkieVideoScreen` 的 `tiles` 记忆键补齐 `videoState.hostMutedMe` 与 `videoState.isHost`，确保本机静音徽章与控麦按钮实时更新。③ **创建者退出重进自动恢复房主权限**：协议与信令新增 `creatorId`（房主创建者 ID），`WalkieVideoEngine` 维护 `createdRoomIds`；创建者临时退出时由其余成员临时接任房主，创建者再次进入房间后 `resolveHostId()` 无条件优先恢复其房主控麦权限。新增对应单元测试，`testDebugUnitTest` 全部通过。
 
 **v0.9.147** · **修复返回键离开视频页导致的后台幽灵挂房、增强局域网视频信令直达率**——① **彻底杜绝按返回键挂房**：`WalkieTalkieScreen` 抽取统一 `leaveVideoRoom()`，在系统返回键 `BackHandler`、顶栏返回箭头及底部「退出」按钮三处一致调用，离开视频页时同步关闭视频常开麦/声控、恢复可唤醒小源并立即发送 `SIG_LEAVE` 退房，彻底解决切回对讲页后后台仍持续每 3 秒广播房间存活的问题。② **增强视频信令局域网直达率**：`WalkieVideoEngine.broadcastSignal()` 合并从局域网学习到的 `peerLanIps`，防止 `peersMap` 被公网中转覆盖后导致退房/控麦信令在局域网丢失。`testDebugUnitTest` 全部通过。

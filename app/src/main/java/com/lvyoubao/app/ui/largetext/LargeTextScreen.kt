@@ -2024,79 +2024,22 @@ private fun LargeTextBottomDock(
         }
 
         // 4. 多态智能输入框本体
-        if (holdState.isRecording || holdState.listening || wakeOneShot) {
-            // 录音 / 转写 / 唤醒态：输入框原地变身为清爽高亮声波状态胶囊
-            val activeBg = when {
-                holdState.cancelling -> palette.danger
-                holdState.isRecording -> palette.primary
-                else -> palette.primarySoft
-            }
-            val activeFg = if (holdState.isRecording || holdState.cancelling) {
-                MaterialTheme.colorScheme.onPrimary
-            } else {
-                palette.primaryOnSoft
-            }
+        // 关键：正常输入栏（含长按说话与右侧话筒的 pointerInput 手势）必须始终留在 Composition 中。
+        // 以前用 if/else 在 isVoiceActive=true 的瞬间把输入栏移除，会导致正在进行的 pointerInput
+        // 协程被取消并触发 finally { onCancel() }，表现为一长按/一按住说话就立刻被打断。
+        Box(
+            modifier = Modifier.fillMaxWidth(),
+            contentAlignment = Alignment.BottomCenter,
+        ) {
+            // 默认 / 打字 / 有字可发送 / 带图提问 统一柔和白底圆角多态输入框（语音态仅透明隐藏，保持手势存活）
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .shadow(elevation = 4.dp, shape = RoundedCornerShape(28.dp)),
-                shape = RoundedCornerShape(28.dp),
-                color = activeBg,
-                border = if (!holdState.isRecording && !holdState.cancelling) {
-                    BorderStroke(1.5.dp, palette.primary)
-                } else null,
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 18.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.Center,
-                ) {
-                    if (holdState.isRecording || holdState.cancelling) {
-                        Box(
-                            modifier = Modifier
-                                .size(10.dp)
-                                .clip(CircleShape)
-                                .background(activeFg),
-                        )
-                        Spacer(Modifier.width(10.dp))
-                        Text(
-                            if (holdState.cancelling) {
-                                "松手取消本次说话"
-                            } else {
-                                "正在听您说… ${holdState.recordTick}秒 · 松手转文字"
-                            },
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = activeFg,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    } else {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(18.dp),
-                            strokeWidth = 2.dp,
-                            color = activeFg,
-                        )
-                        Spacer(Modifier.width(10.dp))
-                        Text(
-                            if (wakeOneShot) "已唤醒，请直接说出问题…" else "正在把声音整理成文字…",
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = activeFg,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-            }
-        } else {
-            // 默认 / 打字 / 有字可发送 / 带图提问 统一柔和白底圆角多态输入框
-            Surface(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .shadow(elevation = if (hasExpandedContent || inputFocused) 4.dp else 2.dp, shape = RoundedCornerShape(28.dp)),
+                    .alpha(if (isVoiceActive) 0f else 1f)
+                    .shadow(
+                        elevation = if (!isVoiceActive && (hasExpandedContent || inputFocused)) 4.dp else 2.dp,
+                        shape = RoundedCornerShape(28.dp),
+                    ),
                 shape = RoundedCornerShape(28.dp),
                 color = palette.chromeBg,
                 border = BorderStroke(
@@ -2169,7 +2112,7 @@ private fun LargeTextBottomDock(
                                 modifier = Modifier
                                     .size(44.dp)
                                     .clip(CircleShape)
-                                    .clickable { attachExpanded = !attachExpanded },
+                                    .clickable(enabled = !isVoiceActive) { attachExpanded = !attachExpanded },
                                 shape = CircleShape,
                                 color = if (attachExpanded) palette.primarySoft else palette.softSlotBg,
                             ) {
@@ -2317,7 +2260,7 @@ private fun LargeTextBottomDock(
                                     modifier = Modifier
                                         .size(40.dp)
                                         .clip(CircleShape)
-                                        .clickable { attachExpanded = !attachExpanded },
+                                        .clickable(enabled = !isVoiceActive) { attachExpanded = !attachExpanded },
                                     shape = CircleShape,
                                     color = if (attachExpanded) palette.primarySoft else palette.softSlotBg,
                                 ) {
@@ -2335,7 +2278,7 @@ private fun LargeTextBottomDock(
                                         modifier = Modifier
                                             .height(36.dp)
                                             .clip(CircleShape)
-                                            .clickable(onClick = onClearQuestion),
+                                            .clickable(enabled = !isVoiceActive, onClick = onClearQuestion),
                                         shape = CircleShape,
                                         color = palette.softSlotBg,
                                     ) {
@@ -2359,7 +2302,7 @@ private fun LargeTextBottomDock(
                                 modifier = Modifier
                                     .height(42.dp)
                                     .clip(CircleShape)
-                                    .then(if (canSend) Modifier.clickable(onClick = onSend) else Modifier),
+                                    .then(if (canSend && !isVoiceActive) Modifier.clickable(onClick = onSend) else Modifier),
                                 shape = CircleShape,
                                 color = if (canSend) palette.primary else palette.softSlotBg,
                             ) {
@@ -2387,6 +2330,75 @@ private fun LargeTextBottomDock(
                                     )
                                 }
                             }
+                        }
+                    }
+                }
+            }
+
+            // 录音 / 转写 / 唤醒态：叠加在底层输入栏之上显示清爽高亮声波状态胶囊，不消费触摸事件
+            if (isVoiceActive) {
+                val activeBg = when {
+                    holdState.cancelling -> palette.danger
+                    holdState.isRecording -> palette.primary
+                    else -> palette.primarySoft
+                }
+                val activeFg = if (holdState.isRecording || holdState.cancelling) {
+                    MaterialTheme.colorScheme.onPrimary
+                } else {
+                    palette.primaryOnSoft
+                }
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .shadow(elevation = 4.dp, shape = RoundedCornerShape(28.dp)),
+                    shape = RoundedCornerShape(28.dp),
+                    color = activeBg,
+                    border = if (!holdState.isRecording && !holdState.cancelling) {
+                        BorderStroke(1.5.dp, palette.primary)
+                    } else null,
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 18.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center,
+                    ) {
+                        if (holdState.isRecording || holdState.cancelling) {
+                            Box(
+                                modifier = Modifier
+                                    .size(10.dp)
+                                    .clip(CircleShape)
+                                    .background(activeFg),
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                if (holdState.cancelling) {
+                                    "松手取消本次说话"
+                                } else {
+                                    "正在听您说… ${holdState.recordTick}秒 · 松手转文字"
+                                },
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = activeFg,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        } else {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = activeFg,
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                if (wakeOneShot) "已唤醒，请直接说出问题…" else "正在把声音整理成文字…",
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = activeFg,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                     }
                 }
