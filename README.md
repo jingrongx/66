@@ -167,6 +167,8 @@ app/src/main/java/com/lvyoubao/app/
 
 ## 📜 更新日志
 
+**v0.9.151** · **修复大字模式输入首字键盘收回、顶栏按钮文字显示不全（含 v0.9.150 全部改动）**——① **彻底修复点击输入框打一个字键盘就收回**：`LargeTextBottomDock` 此前用 `if (!hasExpandedContent) ... else ...` 切换两个不同的 `BasicTextField` 实例，输入首字状态变非空时旧节点被销毁重建导致丢失焦点与 IME 连接。现改为自定义单棵 `Layout` 复用同一个 `BasicTextField` 实例，在紧凑单行态与展开双行态之间原地重排，键盘与输入法候选词全程不断。② **修复大字模式顶栏「新对话」「历史(N)」文字显示不全**：`TopActionPill` 由水平图文改为图标在上、文字在下的垂直居中布局（`14.sp`，高度 `56.dp`/小屏 `48.dp`），等分宽度全部留给文字，大字缩放下也能完整展示。`testDebugUnitTest` 全部通过。
+
 **v0.9.150** · **修复长按输入框说话误弹键盘、普通模式同步支持长按输入框说话并统一图标风格**——① **彻底杜绝长按说话时弹出软键盘**：`rememberLongPressHoldTalkModifier` 在长按结束后同步消费松手 `UP` 事件，防止底层 `BasicTextField`/`OutlinedTextField` 将长按松手误判为点击聚焦；大字与普通模式长按触发说话时同步执行 `focusManager.clearFocus(force = true)` + `keyboard?.hide()` 并将输入框设为 `readOnly = isVoiceActive`。② **普通模式支持长按输入框说话**：`AskScreen` 输入框外层接入 `rememberLongPressHoldTalkModifier`，轻点正常打字、长按直接说话且不销毁手势协程。③ **统一普通模式与大字模式输入栏图标风格**：普通模式麦克风、附件芯片与菜单项、添加按钮、发送按钮统一改用矢量图标（`ic_spark_mic`/`ic_spark_gallery`/`ic_spark_camera`/`ic_spark_chat`、`Icons.AutoMirrored.Filled.Send`）及 40dp 柔和圆底配色，移除旧版 emoji 图标与纠错提示 emoji。`testDebugUnitTest` 全部通过。
 
 **v0.9.149** · **修复大字模式输入框长按说话与右侧话筒按住即被打断的 Bug**——`LargeTextBottomDock` 此前用 `if/else` 在 `isVoiceActive` 变为 `true` 的瞬间将正常输入栏从 Composition 中移除，导致其上的 `rememberLongPressHoldTalkModifier` 与 `rememberHoldTalkGestureModifier` 协程被取消并触发 `finally { onCancel() }`，表现为一长按说话就立刻取消。现改为将输入栏常驻保留在底层 `Box` 中（语音态仅 `alpha(0f)` 透明隐藏并禁用无关点击），上层叠放高亮声波状态胶囊，确保手势追踪从按下到上滑取消/松手转写全程不断。`testDebugUnitTest` 全部通过。

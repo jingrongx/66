@@ -96,6 +96,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -1014,7 +1015,7 @@ private fun LargeTextTopBar(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                val pillHeight = if (compact) LtSpec.CompactHeight else 46.dp
+                val pillHeight = if (compact) 48.dp else 56.dp
                 TopActionPill(
                     modifier = Modifier.weight(1f),
                     height = pillHeight,
@@ -1024,7 +1025,7 @@ private fun LargeTextTopBar(
                     label = "新对话",
                     onClick = onNewChat,
                 ) {
-                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(19.dp))
                 }
                 TopActionPill(
                     modifier = Modifier.weight(1f),
@@ -1038,7 +1039,7 @@ private fun LargeTextTopBar(
                     Icon(
                         painter = painterResource(R.drawable.ic_lt_history),
                         contentDescription = null,
-                        modifier = Modifier.size(17.dp),
+                        modifier = Modifier.size(18.dp),
                     )
                 }
                 TopActionPill(
@@ -1053,7 +1054,7 @@ private fun LargeTextTopBar(
                     Icon(
                         painter = painterResource(R.drawable.ic_spark_phone),
                         contentDescription = null,
-                        modifier = Modifier.size(17.dp),
+                        modifier = Modifier.size(18.dp),
                     )
                 }
                 TopActionPill(
@@ -1068,7 +1069,7 @@ private fun LargeTextTopBar(
                     Icon(
                         painter = painterResource(R.drawable.ic_spark_mic),
                         contentDescription = null,
-                        modifier = Modifier.size(17.dp),
+                        modifier = Modifier.size(18.dp),
                     )
                 }
             }
@@ -1220,29 +1221,34 @@ private fun TopActionPill(
 ) {
     Surface(
         modifier = modifier
-            .height(height)
+            .defaultMinSize(minHeight = height)
             .clip(RoundedCornerShape(LtSpec.Corner))
             .clickable(onClick = onClick),
         shape = RoundedCornerShape(LtSpec.Corner),
         color = bgColor,
         border = BorderStroke(1.dp, borderColor),
     ) {
-        Row(
-            modifier = Modifier.fillMaxSize().padding(horizontal = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center,
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 4.dp, vertical = 6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
         ) {
             androidx.compose.runtime.CompositionLocalProvider(
                 androidx.compose.material3.LocalContentColor provides contentColor,
             ) {
                 icon()
-                Spacer(Modifier.width(5.dp))
+                Spacer(Modifier.height(2.dp))
                 Text(
                     label,
-                    fontSize = LtSpec.TextSize,
+                    fontSize = 14.sp,
+                    lineHeight = 17.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
+                    softWrap = false,
                     overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center,
                     color = contentColor,
                 )
             }
@@ -2104,38 +2110,19 @@ private fun LargeTextBottomDock(
                         }
                     }
 
-                    if (!hasExpandedContent) {
-                        // 紧凑单行态：左 [＋] | 中 [轻点打字 / 长按说话] | 右 [柔和话筒]
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Surface(
-                                modifier = Modifier
-                                    .size(44.dp)
-                                    .clip(CircleShape)
-                                    .clickable(enabled = !isVoiceActive) { attachExpanded = !attachExpanded },
-                                shape = CircleShape,
-                                color = if (attachExpanded) palette.primarySoft else palette.softSlotBg,
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(
-                                        if (attachExpanded) Icons.Default.Close else Icons.Default.Add,
-                                        contentDescription = "拍照或选照片",
-                                        tint = if (attachExpanded) palette.primaryOnSoft else MaterialTheme.colorScheme.onSurface,
-                                        modifier = Modifier.size(22.dp),
-                                    )
-                                }
-                            }
-
+                    // 单棵 Layout 树复用同一个 BasicTextField 节点：
+                    // 1. 紧凑单行态与展开双行态切换时，不销毁重建输入框，彻底解决输入首字键盘收回；
+                    // 2. 长按说话时，手势协程始终存活不断开。
+                    Layout(
+                        modifier = Modifier.fillMaxWidth(),
+                        content = {
+                            // 子节点 0：输入框（始终为同一 Compose 实例）
                             Box(
                                 modifier = Modifier
-                                    .weight(1f)
                                     .defaultMinSize(minHeight = 44.dp)
                                     .then(longPressHoldModifier)
-                                    .padding(horizontal = 4.dp),
-                                contentAlignment = Alignment.CenterStart,
+                                    .padding(horizontal = if (hasExpandedContent) 8.dp else 4.dp, vertical = if (hasExpandedContent) 4.dp else 0.dp),
+                                contentAlignment = if (hasExpandedContent) Alignment.TopStart else Alignment.CenterStart,
                             ) {
                                 BasicTextField(
                                     value = draftValue.value,
@@ -2153,27 +2140,27 @@ private fun LargeTextBottomDock(
                                             }
                                         },
                                     textStyle = TextStyle(
-                                        fontSize = 18.sp,
-                                        lineHeight = 25.sp,
+                                        fontSize = if (hasExpandedContent) 19.sp else 18.sp,
+                                        lineHeight = if (hasExpandedContent) 27.sp else 25.sp,
                                         color = MaterialTheme.colorScheme.onSurface,
                                     ),
                                     cursorBrush = SolidColor(palette.primary),
                                     singleLine = false,
-                                    maxLines = 4,
+                                    maxLines = if (hasExpandedContent) 5 else 4,
                                     readOnly = isVoiceActive,
                                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                                     keyboardActions = KeyboardActions(onSend = { if (canSend) onSend() }),
                                     decorationBox = { innerTextField ->
                                         Box(
                                             modifier = Modifier.fillMaxWidth(),
-                                            contentAlignment = Alignment.CenterStart,
+                                            contentAlignment = if (hasExpandedContent) Alignment.TopStart else Alignment.CenterStart,
                                         ) {
                                             if (state.question.isEmpty()) {
                                                 Text(
-                                                    "说点什么，或长按说话…",
+                                                    if (hasExpandedContent) "补充一句话，或长按说话…" else "说点什么，或长按说话…",
                                                     fontSize = 17.sp,
                                                     color = palette.mutedText,
-                                                    maxLines = 1,
+                                                    maxLines = if (hasExpandedContent) Int.MAX_VALUE else 1,
                                                     overflow = TextOverflow.Ellipsis,
                                                 )
                                             }
@@ -2183,87 +2170,14 @@ private fun LargeTextBottomDock(
                                 )
                             }
 
-                            // 右侧柔和话筒图标（按住即可说话，不抢视觉重心）
-                            Surface(
-                                modifier = Modifier
-                                    .size(44.dp)
-                                    .clip(CircleShape)
-                                    .then(holdModifier),
-                                shape = CircleShape,
-                                color = palette.primarySoft,
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(
-                                        painter = painterResource(R.drawable.ic_spark_mic),
-                                        contentDescription = "按住说话",
-                                        tint = palette.primaryOnSoft,
-                                        modifier = Modifier.size(21.dp),
-                                    )
-                                }
-                            }
-                        }
-                    } else {
-                        // 展开多行态（有字或有图片）：上方大字编辑区（仍支持长按说话）+ 下方 [＋][清空] ··· [深青发送]
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .then(longPressHoldModifier)
-                                .padding(horizontal = 8.dp, vertical = 4.dp),
-                        ) {
-                            BasicTextField(
-                                value = draftValue.value,
-                                onValueChange = {
-                                    draftValue.value = it
-                                    onQuestionChange(it.text)
-                                },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .onFocusChanged {
-                                        inputFocused = it.isFocused
-                                        if (it.isFocused) {
-                                            attachExpanded = false
-                                            onInputFocus()
-                                        }
-                                    },
-                                textStyle = TextStyle(
-                                    fontSize = 19.sp,
-                                    lineHeight = 27.sp,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                ),
-                                cursorBrush = SolidColor(palette.primary),
-                                maxLines = 5,
-                                readOnly = isVoiceActive,
-                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                                keyboardActions = KeyboardActions(onSend = { if (canSend) onSend() }),
-                                decorationBox = { innerTextField ->
-                                    Box(modifier = Modifier.fillMaxWidth()) {
-                                        if (state.question.isEmpty()) {
-                                            Text(
-                                                "补充一句话，或长按说话…",
-                                                fontSize = 17.sp,
-                                                color = palette.mutedText,
-                                            )
-                                        }
-                                        innerTextField()
-                                    }
-                                },
-                            )
-                        }
-
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 2.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
+                            // 子节点 1：左侧 [＋]（展开有字时附带 [清空]）
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 Surface(
                                     modifier = Modifier
-                                        .size(40.dp)
+                                        .size(if (hasExpandedContent) 40.dp else 44.dp)
                                         .clip(CircleShape)
                                         .clickable(enabled = !isVoiceActive) { attachExpanded = !attachExpanded },
                                     shape = CircleShape,
@@ -2274,11 +2188,11 @@ private fun LargeTextBottomDock(
                                             if (attachExpanded) Icons.Default.Close else Icons.Default.Add,
                                             contentDescription = "拍照或选照片",
                                             tint = if (attachExpanded) palette.primaryOnSoft else MaterialTheme.colorScheme.onSurface,
-                                            modifier = Modifier.size(20.dp),
+                                            modifier = Modifier.size(if (hasExpandedContent) 20.dp else 22.dp),
                                         )
                                     }
                                 }
-                                if (state.question.isNotBlank()) {
+                                if (hasExpandedContent && state.question.isNotBlank()) {
                                     Surface(
                                         modifier = Modifier
                                             .height(36.dp)
@@ -2302,38 +2216,86 @@ private fun LargeTextBottomDock(
                                 }
                             }
 
-                            // 内嵌高亮「发送」按钮
-                            Surface(
-                                modifier = Modifier
-                                    .height(42.dp)
-                                    .clip(CircleShape)
-                                    .then(if (canSend && !isVoiceActive) Modifier.clickable(onClick = onSend) else Modifier),
-                                shape = CircleShape,
-                                color = if (canSend) palette.primary else palette.softSlotBg,
-                            ) {
-                                val sendTint = if (canSend) {
-                                    MaterialTheme.colorScheme.onPrimary
-                                } else {
-                                    palette.mutedText.copy(alpha = 0.55f)
-                                }
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 18.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            // 子节点 2：右侧 [话筒]（紧凑态）或 [发送]（展开态）
+                            if (!hasExpandedContent) {
+                                Surface(
+                                    modifier = Modifier
+                                        .size(44.dp)
+                                        .clip(CircleShape)
+                                        .then(holdModifier),
+                                    shape = CircleShape,
+                                    color = palette.primarySoft,
                                 ) {
-                                    Text(
-                                        "发送",
-                                        fontSize = 16.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = sendTint,
-                                    )
-                                    Icon(
-                                        Icons.AutoMirrored.Filled.Send,
-                                        contentDescription = "发送",
-                                        tint = sendTint,
-                                        modifier = Modifier.size(17.dp),
-                                    )
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            painter = painterResource(R.drawable.ic_spark_mic),
+                                            contentDescription = "按住说话",
+                                            tint = palette.primaryOnSoft,
+                                            modifier = Modifier.size(21.dp),
+                                        )
+                                    }
                                 }
+                            } else {
+                                Surface(
+                                    modifier = Modifier
+                                        .height(42.dp)
+                                        .clip(CircleShape)
+                                        .then(if (canSend && !isVoiceActive) Modifier.clickable(onClick = onSend) else Modifier),
+                                    shape = CircleShape,
+                                    color = if (canSend) palette.primary else palette.softSlotBg,
+                                ) {
+                                    val sendTint = if (canSend) {
+                                        MaterialTheme.colorScheme.onPrimary
+                                    } else {
+                                        palette.mutedText.copy(alpha = 0.55f)
+                                    }
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 18.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    ) {
+                                        Text(
+                                            "发送",
+                                            fontSize = 16.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = sendTint,
+                                        )
+                                        Icon(
+                                            Icons.AutoMirrored.Filled.Send,
+                                            contentDescription = "发送",
+                                            tint = sendTint,
+                                            modifier = Modifier.size(17.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        },
+                    ) { measurables, constraints ->
+                        val hGap = 6.dp.roundToPx()
+                        val vGap = 6.dp.roundToPx()
+                        val left = measurables[1].measure(constraints.copy(minWidth = 0, minHeight = 0))
+                        val right = measurables[2].measure(constraints.copy(minWidth = 0, minHeight = 0))
+                        if (!hasExpandedContent) {
+                            val fieldMaxW = (constraints.maxWidth - left.width - right.width - hGap * 2).coerceAtLeast(0)
+                            val field = measurables[0].measure(
+                                constraints.copy(minWidth = 0, maxWidth = fieldMaxW, minHeight = 0),
+                            )
+                            val totalH = maxOf(left.height, field.height, right.height)
+                            layout(constraints.maxWidth, totalH) {
+                                left.placeRelative(0, (totalH - left.height) / 2)
+                                field.placeRelative(left.width + hGap, (totalH - field.height) / 2)
+                                right.placeRelative(constraints.maxWidth - right.width, (totalH - right.height) / 2)
+                            }
+                        } else {
+                            val field = measurables[0].measure(
+                                constraints.copy(minWidth = constraints.maxWidth, maxWidth = constraints.maxWidth, minHeight = 0),
+                            )
+                            val rowH = maxOf(left.height, right.height)
+                            val totalH = field.height + vGap + rowH
+                            layout(constraints.maxWidth, totalH) {
+                                field.placeRelative(0, 0)
+                                left.placeRelative(0, field.height + vGap + (rowH - left.height) / 2)
+                                right.placeRelative(constraints.maxWidth - right.width, field.height + vGap + (rowH - right.height) / 2)
                             }
                         }
                     }
