@@ -27,27 +27,39 @@ import com.lvyoubao.app.data.speaker.VoiceprintProfile
  * 三个模式共用同一份数据与同一套选项（机主 + 已录入声纹的成员）。
  */
 @Composable
-private fun rememberRoles(profiles: List<VoiceprintProfile>): List<SpeakerRole> =
-    remember(profiles) { listOf(SpeakerRoles.OWNER) + profiles.map { SpeakerRole(it.id, it.name) } }
+private fun rememberRoles(profiles: List<VoiceprintProfile>, activeRole: SpeakerRole): List<SpeakerRole> =
+    remember(profiles, activeRole) {
+        val owner = profiles.firstOrNull { it.isOwner }
+            ?.let { SpeakerRole(SpeakerRoles.OWNER_ID, it.name) }
+            ?: if (activeRole.isOwner) activeRole else SpeakerRoles.OWNER
+        listOf(owner) + profiles.filter { !it.isOwner }.map { SpeakerRole(it.id, it.name) }
+    }
 
 @Composable
 private fun RoleMenu(
     expanded: Boolean,
-    activeRoleId: String,
+    activeRole: SpeakerRole,
     profiles: List<VoiceprintProfile>,
     onDismiss: () -> Unit,
     onSelect: (String) -> Unit,
 ) {
-    val roles = rememberRoles(profiles)
+    val roles = rememberRoles(profiles, activeRole)
     DropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
         roles.forEach { role ->
             DropdownMenuItem(
-                text = { Text(if (role.isOwner) "机主（我）" else role.name) },
+                text = {
+                    val label = if (role.isOwner) {
+                        if (role.name == SpeakerRoles.OWNER_NAME) "机主（我）" else "${role.name}（机主）"
+                    } else {
+                        role.name
+                    }
+                    Text(label)
+                },
                 onClick = {
                     onDismiss()
                     onSelect(role.id)
                 },
-                leadingIcon = { Text(if (role.id == activeRoleId) "✓" else "○") },
+                leadingIcon = { Text(if (role.id == activeRole.id) "✓" else "○") },
             )
         }
         DropdownMenuItem(
@@ -78,12 +90,12 @@ fun RoleChipSelector(
             onClick = { expanded = true },
             label = {
                 Text(
-                    "对话对象 · ${if (activeRole.isOwner) "机主（我）" else activeRole.name} ▾",
+                    "对话对象 · ${SpeakerRoles.displayLabel(activeRole)} ▾",
                     fontWeight = FontWeight.Medium,
                 )
             },
         )
-        RoleMenu(expanded, activeRole.id, profiles, { expanded = false }, onSelect)
+        RoleMenu(expanded, activeRole, profiles, { expanded = false }, onSelect)
     }
 }
 
@@ -101,7 +113,7 @@ fun RoleInlineSelector(
     Box(modifier) {
         Text(
             // 小屏顶栏空间有限：最长显示 4 个字，避免把左侧状态标题（weight）挤没
-            text = "${(if (activeRole.isOwner) "机主" else activeRole.name).take(4)} ▾",
+            text = "${activeRole.name.ifBlank { SpeakerRoles.OWNER_NAME }.take(4)} ▾",
             color = color,
             fontSize = fontSize.sp,
             fontWeight = FontWeight.Medium,
@@ -110,6 +122,6 @@ fun RoleInlineSelector(
                 .clickable { expanded = true }
                 .padding(horizontal = 5.dp, vertical = 5.dp),
         )
-        RoleMenu(expanded, activeRole.id, profiles, { expanded = false }, onSelect)
+        RoleMenu(expanded, activeRole, profiles, { expanded = false }, onSelect)
     }
 }

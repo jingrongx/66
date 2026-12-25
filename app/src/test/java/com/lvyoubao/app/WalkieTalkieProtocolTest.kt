@@ -189,4 +189,36 @@ class WalkieTalkieProtocolTest {
         assertEquals("http://1.2.3.4:49830", com.lvyoubao.app.data.walkie.WalkieInternetRelay.normalizeUrl("1.2.3.4:49830/"))
         assertEquals("https://relay.example.com", com.lvyoubao.app.data.walkie.WalkieInternetRelay.normalizeUrl("https://relay.example.com/"))
     }
+
+    @Test
+    fun `对讲Socket底层英文异常全部转译为中文提示`() {
+        val abortMsg = WalkieTalkieEngine.friendlySocketError(
+            java.net.SocketException("recvfrom failed: ECONNABORTED (Software caused connection abort)"),
+            "语音监听",
+        )
+        assertFalse(abortMsg.contains("ECONNABORTED"))
+        assertFalse(abortMsg.contains("recvfrom"))
+        assertTrue(abortMsg.contains("中断") || abortMsg.contains("切后台"))
+
+        val closedMsg = WalkieTalkieEngine.friendlySocketError(
+            java.net.SocketException("Socket closed"),
+            "语音监听",
+        )
+        assertFalse(closedMsg.contains("Socket"))
+        assertTrue(closedMsg.contains("失效"))
+
+        val unreachMsg = WalkieTalkieEngine.friendlySocketError(
+            java.net.SocketException("sendto failed: ENETUNREACH (Network is unreachable)"),
+            "语音监听",
+        )
+        assertFalse(unreachMsg.contains("ENETUNREACH"))
+        assertTrue(unreachMsg.contains("Wi-Fi") || unreachMsg.contains("局域网"))
+
+        val unknownMsg = WalkieTalkieEngine.friendlySocketError(
+            RuntimeException("weird native errno 999"),
+            "语音监听",
+        )
+        assertFalse(unknownMsg.contains("weird"))
+        assertTrue(unknownMsg.contains("中断"))
+    }
 }

@@ -78,10 +78,17 @@ internal fun VoicePrintSection(
     val engineState by recognizer.engineState.collectAsState()
     val profiles by store.profiles.collectAsState()
     val liveSpeaker by store.liveSpeaker.collectAsState()
+    val ownerCustomName by store.ownerCustomName.collectAsState()
+    val boundOwner = profiles.firstOrNull { it.isOwner }
 
     var showEnrollDialog by remember { mutableStateOf(false) }
     var presetNameForEnroll by remember { mutableStateOf("") }
     var presetNoteForEnroll by remember { mutableStateOf("") }
+    var enrollAsOwner by remember { mutableStateOf(false) }
+    var ownerNameInput by remember(boundOwner?.name, ownerCustomName) {
+        mutableStateOf(boundOwner?.name ?: ownerCustomName)
+    }
+    var ownerSavedHint by remember { mutableStateOf<String?>(null) }
     var editTarget by remember { mutableStateOf<VoiceprintProfile?>(null) }
     var mergeTarget by remember { mutableStateOf<VoiceprintProfile?>(null) }
     var mergeSource by remember { mutableStateOf("") }
@@ -115,6 +122,102 @@ internal fun VoicePrintSection(
                 }
             },
         )
+
+        // 机主是谁：随时可配置称呼，声纹引擎就绪后也可直接录制/绑定为机主声纹
+        Spacer(Modifier.height(12.dp))
+        CardDivider()
+        Spacer(Modifier.height(10.dp))
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            CsLabel("机主身份配置（当前机主：${store.ownerRole().name}）", Modifier.weight(1f))
+            if (boundOwner != null) {
+                SettingsBadge(
+                    "已绑声纹 · ${boundOwner.embeddings.size}条",
+                    fg = p.accent,
+                    bg = p.accentSoft,
+                    border = p.accentSoftBorder,
+                )
+            }
+        }
+        Spacer(Modifier.height(4.dp))
+        CsHint("设置机主是谁后，消息卡片会显示机主身份；绑定机主声纹后，无论之前切到了哪位家人，机主一开口就会自动切回机主会话与记忆。")
+        Spacer(Modifier.height(8.dp))
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(Modifier.weight(1f)) {
+                SettingsField(
+                    value = ownerNameInput,
+                    onValueChange = { ownerNameInput = it; ownerSavedHint = null },
+                    placeholder = "输入机主称呼，如 爸爸 / 李明（留空=机主）",
+                )
+            }
+            Text(
+                "保存",
+                color = p.accentOn,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(p.accentStrong)
+                    .clickable {
+                        scope.launch {
+                            store.setCustomOwnerName(ownerNameInput)
+                            ownerSavedHint = "已将机主设为「${store.ownerRole().name}」"
+                        }
+                    }
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+            )
+        }
+        if (state.draft.speakerIdEnabled && engineState is SpeakerRecognizer.EngineState.Ready) {
+            Spacer(Modifier.height(8.dp))
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    if (boundOwner != null) "🎙️ 为机主补录声纹" else "🎙️ 录入机主本人声纹",
+                    color = p.accent,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(p.accentSoft)
+                        .border(1.dp, p.accentSoftBorder, RoundedCornerShape(8.dp))
+                        .clickable {
+                            presetNameForEnroll = ownerNameInput.trim().ifBlank { "机主" }
+                            presetNoteForEnroll = boundOwner?.personaNote.orEmpty()
+                            enrollAsOwner = true
+                            showEnrollDialog = true
+                        }
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                )
+                if (boundOwner != null) {
+                    Text(
+                        "取消机主绑定",
+                        color = p.muted,
+                        fontSize = 11.sp,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(p.inset)
+                            .border(1.dp, p.insetBorder, RoundedCornerShape(8.dp))
+                            .clickable {
+                                scope.launch {
+                                    store.setOwnerProfile(null)
+                                    ownerSavedHint = "已取消机主声纹绑定，保留原档案"
+                                }
+                            }
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                    )
+                }
+            }
+        }
+        ownerSavedHint?.let { hint ->
+            Spacer(Modifier.height(4.dp))
+            Text(hint, color = p.accent, fontSize = 11.sp)
+        }
 
         if (state.draft.speakerIdEnabled) {
             Spacer(Modifier.height(12.dp))
@@ -207,7 +310,29 @@ internal fun VoicePrintSection(
                                     onAddSample = {
                                         presetNameForEnroll = profile.name
                                         presetNoteForEnroll = profile.personaNote
+                                        enrollAsOwner = profile.isOwner
                                         showEnrollDialog = true
+                                    },
+                                    onToggleOwner = {
+                                        scope.launch {
+                                            if (profile.isOwner) {
+                                                store.setOwnerProfile(null)
+                                                ownerSavedHint = "已取消「${profile.name}」的机主绑定"
+                                            } else {
+                                                val bound = store.setOwnerProfile(profile.id)
+                                                if (bound != null) {
+                                                    com.lvyoubao.app.data.speaker.RoleConversations.reassignRoleData(
+                                                        app.sessionStore,
+                                                        app.memoryStore,
+                                                        app.noteStore,
+                                                        bound.id,
+                                                        com.lvyoubao.app.data.speaker.SpeakerRoles.OWNER_ID,
+                                                        bound.name,
+                                                    )
+                                                    ownerSavedHint = "已将「${bound.name}」设为机主（原会话与记忆已合并）"
+                                                }
+                                            }
+                                        }
                                     },
                                     onEditProfile = { editTarget = profile },
                                     onMerge = {
@@ -228,6 +353,7 @@ internal fun VoicePrintSection(
                         onClick = {
                             presetNameForEnroll = ""
                             presetNoteForEnroll = ""
+                            enrollAsOwner = false
                             showEnrollDialog = true
                         },
                     )
@@ -263,6 +389,7 @@ internal fun VoicePrintSection(
             recognizer = recognizer,
             initialName = presetNameForEnroll,
             initialNote = presetNoteForEnroll,
+            markAsOwner = enrollAsOwner,
             onDismiss = { showEnrollDialog = false },
             onEnrolled = { showEnrollDialog = false },
         )
@@ -352,6 +479,7 @@ internal fun VoicePrintSection(
 private fun MemberVoiceprintRow(
     profile: VoiceprintProfile,
     onAddSample: () -> Unit,
+    onToggleOwner: () -> Unit,
     onEditProfile: () -> Unit,
     onMerge: () -> Unit,
     onDelete: () -> Unit,
@@ -362,7 +490,7 @@ private fun MemberVoiceprintRow(
             .fillMaxWidth()
             .clip(RoundedCornerShape(10.dp))
             .background(p.inset)
-            .border(1.dp, p.insetBorder, RoundedCornerShape(10.dp))
+            .border(1.dp, if (profile.isOwner) p.accentSoftBorder else p.insetBorder, RoundedCornerShape(10.dp))
             .padding(10.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -383,7 +511,21 @@ private fun MemberVoiceprintRow(
             }
             Spacer(Modifier.width(8.dp))
             Column(Modifier.weight(1f)) {
-                Text(profile.identityLabel(), color = p.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(profile.identityLabel(), color = p.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    if (profile.isOwner) {
+                        Text(
+                            "机主",
+                            color = p.accent,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(p.accentSoft)
+                                .padding(horizontal = 4.dp, vertical = 1.dp),
+                        )
+                    }
+                }
                 Text(
                     "声纹样本 ${profile.embeddings.size}/${VoiceprintStore.MAX_SAMPLES_PER_SPEAKER} 条" +
                         if (profile.relations.isEmpty()) "" else " · 关系 ${profile.relations.size} 人",
@@ -391,6 +533,16 @@ private fun MemberVoiceprintRow(
                     fontSize = 10.sp,
                 )
             }
+            Text(
+                if (profile.isOwner) "取消机主" else "设为机主",
+                color = if (profile.isOwner) p.muted else p.accent,
+                fontSize = 10.sp,
+                fontWeight = if (profile.isOwner) FontWeight.Normal else FontWeight.Medium,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable(onClick = onToggleOwner)
+                    .padding(horizontal = 5.dp, vertical = 4.dp),
+            )
             Text(
                 "+ 补录",
                 color = p.accent,
@@ -611,6 +763,7 @@ private fun VoiceprintEnrollDialog(
     recognizer: SpeakerRecognizer,
     initialName: String,
     initialNote: String,
+    markAsOwner: Boolean = false,
     onDismiss: () -> Unit,
     onEnrolled: () -> Unit,
 ) {
@@ -768,6 +921,7 @@ private fun VoiceprintEnrollDialog(
                                             name = name.trim(),
                                             pcm16 = pcm,
                                             personaNote = note.trim(),
+                                            markAsOwner = if (markAsOwner) true else null,
                                         )
                                         processing = false
                                         WakeHub.resumeStandby()

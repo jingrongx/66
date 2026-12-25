@@ -101,25 +101,54 @@ class WalkieMessageHub(private val context: Context) {
         this.localIpProvider = localIpProvider
         this.peerIpsProvider = peerIpsProvider
         this.peerMapProvider = peerMapProvider
-        if (running && serverSocket != null && !serverSocket!!.isClosed) return
+        if (running && serverSocket != null && !serverSocket!!.isClosed && acceptJob?.isActive == true) return
         stop()
         running = true
+        startAcceptLoop()
+        startAutoRetryLoop()
+    }
+
+    /** 前台恢复时检查并自愈文字/文件消息监听端口 */
+    fun onAppResumed() {
+        if (!running) return
+        if (serverSocket == null || serverSocket!!.isClosed || acceptJob?.isActive != true) {
+            startAcceptLoop()
+        }
+        if (retryJob?.isActive != true) {
+            startAutoRetryLoop()
+        }
+    }
+
+    private fun startAcceptLoop() {
+        acceptJob?.cancel()
+        runCatching { serverSocket?.close() }
+        serverSocket = null
         acceptJob = scope.launch {
-            runCatching {
-                val srv = ServerSocket().apply {
-                    reuseAddress = true
-                    bind(InetSocketAddress(MSG_PORT))
+            var failCount = 0
+            while (isActive && running) {
+                var srv: ServerSocket? = null
+                val result = runCatching {
+                    srv = ServerSocket().apply {
+                        reuseAddress = true
+                        bind(InetSocketAddress(MSG_PORT))
+                    }
+                    serverSocket = srv
+                    failCount = 0
+                    while (isActive && running && !srv!!.isClosed) {
+                        val client = srv!!.accept()
+                        scope.launch { handleIncoming(client) }
+                    }
                 }
-                serverSocket = srv
-                while (isActive && running && !srv.isClosed) {
-                    val client = srv.accept()
-                    scope.launch { handleIncoming(client) }
-                }
-            }.onFailure { e ->
-                if (running) LogStore.log("walkie_msg", "消息端口监听失败：${e.message}")
+                runCatching { srv?.close() }
+                if (serverSocket === srv) serverSocket = null
+                val err = result.exceptionOrNull()
+                if (!isActive || !running) break
+                if (err is kotlinx.coroutines.CancellationException) throw err
+                failCount++
+                LogStore.log("walkie_msg", "消息端口中断（第 $failCount 次），自动恢复中：${err?.message}")
+                delay((failCount * 600L).coerceAtMost(5_000L))
             }
         }
-        startAutoRetryLoop()
     }
 
     /** 未送达消息自动重发循环：每 8 秒检查一次，最多自动重发 3 次 */

@@ -122,6 +122,37 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
         val enabled = settings.value.speakerIdEnabled
         speakerRecognizer.processAudioFileForIdentity(file, enabled)
     }
+
+    suspend fun identifyVoicePcm16k(pcm16kLe: ByteArray) {
+        val enabled = settings.value.speakerIdEnabled
+        speakerRecognizer.processPcm16kBytes(pcm16kLe, enabled)
+    }
+
+    private fun resolveSpeakerBadge(
+        isVoiceInput: Boolean,
+        curSettings: AiSettings,
+        roleOverride: SpeakerRole? = null,
+    ): String? {
+        val role = roleOverride ?: voiceprintStore.activeRole.value
+        val hasConfiguredOwner = voiceprintStore.hasConfiguredOwner()
+        val live = voiceprintStore.liveSpeaker.value
+        val freshLive = live != null && (System.currentTimeMillis() - live.updatedAt <= 15_000L)
+        val liveMatched = isVoiceInput && curSettings.speakerIdEnabled && freshLive && !live?.speakerName.isNullOrBlank()
+        val unmatchedHint = if (isVoiceInput && curSettings.speakerIdEnabled && freshLive &&
+            live?.speakerName.isNullOrBlank() && voiceprintStore.profiles.value.isNotEmpty()
+        ) {
+            if (live?.isAmbiguous == true) "声音相近待分清" else "未匹配声纹"
+        } else {
+            null
+        }
+        return SpeakerRoles.messageSpeakerLabel(
+            role = role,
+            speakerIdEnabled = curSettings.speakerIdEnabled,
+            hasConfiguredOwner = hasConfiguredOwner,
+            liveMatchedByVoice = liveMatched,
+            voiceUnmatchedHint = unmatchedHint,
+        )
+    }
     private val appContext = app.applicationContext
 
     val settings: StateFlow<AiSettings> = repo.settings
@@ -198,7 +229,20 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
         onCommitTurn = { asr, answer, _ ->
             // 只接受开工时锁定会话的落库；若中途被别的入口换了绑定，不能把这通电话写进别人的历史
             if (duplexSessionId == null || SparkChatStore.boundSessionId() == duplexSessionId) {
-                SparkChatStore.appendDuplexTurn(asr, answer)
+                val curSettings = settings.value
+                val live = voiceprintStore.liveSpeaker.value
+                val freshLive = live != null && (System.currentTimeMillis() - live.updatedAt <= 20_000L)
+                val turnRole = if (curSettings.speakerIdEnabled && freshLive && !live?.speakerId.isNullOrBlank()) {
+                    voiceprintStore.resolveRole(live!!.speakerId, live.speakerName)
+                } else {
+                    duplexRole
+                }
+                val badge = resolveSpeakerBadge(
+                    isVoiceInput = true,
+                    curSettings = curSettings,
+                    roleOverride = turnRole,
+                )
+                SparkChatStore.appendDuplexTurn(asr, answer, speakerName = badge)
                 summarizeCallTurns()
             }
         },
@@ -371,6 +415,7 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
                     autoCollapse = true,
                     ownerSpeakerId = duplexRole.id,
                     ownerSpeakerName = duplexRole.name,
+                    onIdentifyAudioPcm16k = { pcm -> identifyVoicePcm16k(pcm) },
                 )
             }
         }
@@ -923,8 +968,12 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
         ScreenAwake.keepOn()
         val curSettings = settings.value
         val role = voiceprintStore.activeRole.value
-        // 气泡里的身份徽章：家庭成员显示称呼；机主本人不显示（保持简洁）
-        val activeSpeaker = if (role.isOwner) null else role.name
+        // 气泡里的身份徽章：开启声纹或配置机主时同样清晰显示机主身份
+        val activeSpeaker = resolveSpeakerBadge(
+            isVoiceInput = true,
+            curSettings = curSettings,
+            roleOverride = role,
+        )
         appendMessage(
             SparkMessage(
                 role = "user",
@@ -1370,6 +1419,7 @@ class SparkViewModel(private val app: TravelApp) : ViewModel() {
                 },
                 // 出题卡等待作答时：待机语音不喊唤醒词也能直接送达答题拦截（说「第一个」有反应）
                 acceptUngatedSpeech = { kidQuizEngine?.awaiting == true },
+                onIdentifyAudio = { file -> identifyVoiceFile(file) },
             ),
             listener = object : WakeHub.Listener {
                 override fun onStandbySpeechStart() {

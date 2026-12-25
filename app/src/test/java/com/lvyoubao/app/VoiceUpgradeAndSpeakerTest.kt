@@ -3,8 +3,11 @@ package com.lvyoubao.app
 import com.lvyoubao.app.data.LocalCommandRouter
 import com.lvyoubao.app.data.speaker.SpeakerIntent
 import com.lvyoubao.app.data.speaker.SpeakerRecognizer
+import com.lvyoubao.app.data.speaker.SpeakerRole
+import com.lvyoubao.app.data.speaker.SpeakerRoles
 import com.lvyoubao.app.data.speaker.VoiceprintMatcher
 import com.lvyoubao.app.data.speaker.VoiceprintProfile
+import kotlinx.serialization.json.Json
 import com.lvyoubao.app.ui.common.AudioSegmentFilter
 import com.lvyoubao.app.ui.common.SileroVadGate
 import com.lvyoubao.app.ui.common.SpeechInput
@@ -179,5 +182,70 @@ class VoiceUpgradeAndSpeakerTest {
         assertTrue(LocalCommandRouter.isInstantLocalCommand("5分钟后提醒我关火"))
         assertTrue(LocalCommandRouter.isInstantLocalCommand("挂断电话"))
         assertFalse(LocalCommandRouter.isInstantLocalCommand("猫除了吃肉还有哪些蔬菜能接受"))
+    }
+
+    @Test
+    fun `机主身份标签与消息卡片显示规则正确`() {
+        val defaultOwner = SpeakerRoles.OWNER
+        val namedOwner = SpeakerRole(SpeakerRoles.OWNER_ID, "爸爸")
+        val member = SpeakerRole("mom-uuid", "妈妈")
+
+        // 未开声纹、未配机主且选默认机主 → 保持简洁不显示
+        assertNull(
+            SpeakerRoles.messageSpeakerLabel(
+                role = defaultOwner,
+                speakerIdEnabled = false,
+                hasConfiguredOwner = false,
+            ),
+        )
+        // 开启声纹后，即使当前是默认机主也会显示身份标签
+        assertEquals(
+            "机主",
+            SpeakerRoles.messageSpeakerLabel(
+                role = defaultOwner,
+                speakerIdEnabled = true,
+                hasConfiguredOwner = false,
+            ),
+        )
+        // 配置了自定义机主称呼或绑定声纹后，卡片明确展示「爸爸（机主）」
+        assertEquals(
+            "爸爸（机主）",
+            SpeakerRoles.messageSpeakerLabel(
+                role = namedOwner,
+                speakerIdEnabled = false,
+                hasConfiguredOwner = true,
+            ),
+        )
+        // 家庭成员始终显示称呼
+        assertEquals(
+            "妈妈",
+            SpeakerRoles.messageSpeakerLabel(
+                role = member,
+                speakerIdEnabled = true,
+                hasConfiguredOwner = true,
+            ),
+        )
+        // 若当轮语音触发了声纹识别但未匹配已知成员，带出明确中文提示
+        assertEquals(
+            "爸爸（机主） · 未匹配声纹",
+            SpeakerRoles.messageSpeakerLabel(
+                role = namedOwner,
+                speakerIdEnabled = true,
+                hasConfiguredOwner = true,
+                voiceUnmatchedHint = "未匹配声纹",
+            ),
+        )
+    }
+
+    @Test
+    fun `声纹档案isOwner兼容旧数据反序列化且口头设为机主可解析`() {
+        val json = Json { ignoreUnknownKeys = true }
+        val legacy = json.decodeFromString<VoiceprintProfile>("""{"id":"p1","name":"爸爸"}""")
+        assertFalse(legacy.isOwner)
+        val ownerProf = json.decodeFromString<VoiceprintProfile>("""{"id":"p2","name":"爸爸","isOwner":true}""")
+        assertTrue(ownerProf.isOwner)
+
+        assertEquals(SpeakerIntent.Action.Enroll("机主"), SpeakerIntent.parse("把我的声音设为机主"))
+        assertEquals(SpeakerIntent.Action.Enroll("机主"), SpeakerIntent.parse("记住我的声音，我是机主"))
     }
 }

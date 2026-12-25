@@ -88,6 +88,8 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
     val liveSpeaker = voiceprintStore.liveSpeaker
     /** 当前对话对象（机主 / 某位声纹成员）：历史、记忆、提示词归属都以它为准 */
     val activeRole = voiceprintStore.activeRole
+    /** 端侧声纹引擎下载与就绪状态 */
+    val voiceEngineState = speakerRecognizer.engineState
     /** 角色 → 会话切换串行化：声纹自动切、手动切、发送时 ensure 可能同时发生，不能各建一份会话 */
     private val roleSessionMutex = Mutex()
 
@@ -95,6 +97,44 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
     suspend fun identifyVoiceFile(file: File) {
         val enabled = repo.settings.firstOrNull()?.speakerIdEnabled ?: false
         speakerRecognizer.processAudioFileForIdentity(file, enabled)
+    }
+
+    /** 全双工实时音频帧（16kHz PCM16LE）端侧声纹识别 */
+    suspend fun identifyVoicePcm16k(pcm16kLe: ByteArray) {
+        val enabled = repo.settings.firstOrNull()?.speakerIdEnabled ?: false
+        speakerRecognizer.processPcm16kBytes(pcm16kLe, enabled)
+    }
+
+    /**
+     * 计算消息卡片上显示的说话人身份标签：
+     * - 家庭成员始终显示称呼；
+     * - 开启声纹或配置过机主称呼/绑定时，机主消息也显示清晰身份（不再隐藏为 null）；
+     * - 若本次语音经过声纹识别但未匹配已知成员（且已录有档案），显示明确状态提示方便排查。
+     */
+    private fun resolveSpeakerBadge(
+        isVoiceInput: Boolean,
+        settingsValue: AiSettings,
+        roleOverride: SpeakerRole? = null,
+    ): String? {
+        val role = roleOverride ?: voiceprintStore.activeRole.value
+        val hasConfiguredOwner = voiceprintStore.hasConfiguredOwner()
+        val live = voiceprintStore.liveSpeaker.value
+        val freshLive = live != null && (System.currentTimeMillis() - live.updatedAt <= 15_000L)
+        val liveMatched = isVoiceInput && settingsValue.speakerIdEnabled && freshLive && !live?.speakerName.isNullOrBlank()
+        val unmatchedHint = if (isVoiceInput && settingsValue.speakerIdEnabled && freshLive &&
+            live?.speakerName.isNullOrBlank() && voiceprintStore.profiles.value.isNotEmpty()
+        ) {
+            if (live?.isAmbiguous == true) "声音相近待分清" else "未匹配声纹"
+        } else {
+            null
+        }
+        return SpeakerRoles.messageSpeakerLabel(
+            role = role,
+            speakerIdEnabled = settingsValue.speakerIdEnabled,
+            hasConfiguredOwner = hasConfiguredOwner,
+            liveMatchedByVoice = liveMatched,
+            voiceUnmatchedHint = unmatchedHint,
+        )
     }
     // 语音自动发送用应用级 Context 调 send（定位/工具/存储都用得着，不需要 Activity）
     private val appContext: Context = app.applicationContext
@@ -148,6 +188,7 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                 shouldSuppressHit = { holdTalk.state.value.isBusy || shouldSuppressHit() },
                 // 出题卡等待作答时：待机语音不喊唤醒词也能直接送达答题拦截（说「第一个」有反应）
                 acceptUngatedSpeech = { kidQuizEngine?.awaiting == true },
+                onIdentifyAudio = { file -> identifyVoiceFile(file) },
             ),
             listener = object : WakeHub.Listener {
                 override fun onWakeCallRequested() {
@@ -187,6 +228,7 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                     autoCollapse = false,
                     ownerSpeakerId = role.id,
                     ownerSpeakerName = role.name,
+                    onIdentifyAudioPcm16k = { pcm -> identifyVoicePcm16k(pcm) },
                 )
             }
         }
@@ -806,6 +848,19 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                     return@withLock
                 }
                 val hadImage = imagePaths.isNotEmpty()
+                val curSettings = repo.settings.firstOrNull() ?: AiSettings()
+                val live = voiceprintStore.liveSpeaker.value
+                val freshLive = live != null && (System.currentTimeMillis() - live.updatedAt <= 20_000L)
+                val turnRole = if (curSettings.speakerIdEnabled && freshLive && !live?.speakerId.isNullOrBlank()) {
+                    voiceprintStore.resolveRole(live!!.speakerId, live.speakerName)
+                } else {
+                    duplexRole
+                }
+                val speakerLabel = resolveSpeakerBadge(
+                    isVoiceInput = true,
+                    settingsValue = curSettings,
+                    roleOverride = turnRole,
+                )
                 sessions.appendMessage(
                     sid,
                     SessionMessage(
@@ -814,7 +869,9 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                         hadImage = hadImage,
                         imagePaths = imagePaths,
                         ts = System.currentTimeMillis(),
-                        speakerName = if (duplexRole.isOwner) null else duplexRole.name,
+                        speakerName = speakerLabel,
+                        ownerId = turnRole.id,
+                        ownerName = turnRole.name,
                     ),
                 )
                 if (answer.isNotBlank()) {
@@ -1188,8 +1245,12 @@ class ChatViewModel(app: TravelApp) : ViewModel() {
                 if (hadImage) "（看看这个）" else "（附件）"
             }
             val sentImagePaths = imageAttachments.mapNotNull { it.localPath }
-            // 会话归属就是当前角色；家庭成员在气泡上显示身份徽章，机主本人保持简洁
-            val currentSpeaker = if (role.isOwner) null else role.name
+            // 会话归属就是当前角色；开启声纹或配置机主后在卡片上清晰展示说话人身份
+            val currentSpeaker = resolveSpeakerBadge(
+                isVoiceInput = voiceTurn || isCallTurn,
+                settingsValue = rawSettings,
+                roleOverride = role,
+            )
             sessions.appendMessage(
                 sessionId,
                 SessionMessage(

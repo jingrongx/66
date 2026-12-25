@@ -15,6 +15,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -77,6 +79,8 @@ object WakeHub {
          * 否则朗读完题目后只剩「待机听唤醒词」一条路，孩子说「第一个」会被当无唤醒词的闲聊丢掉。
          */
         val acceptUngatedSpeech: () -> Boolean = { false },
+        /** 可选：与云端 ASR 并发执行的端侧声纹识别钩子（音频文件删除前完成） */
+        val onIdentifyAudio: (suspend (File) -> Unit)? = null,
     )
 
     interface Listener {
@@ -438,8 +442,16 @@ object WakeHub {
             wav.delete()
             return false
         }
-        val spoken = withContext(Dispatchers.IO) {
-            SpeechInput.transcribeFile(wav, cfg.asrKey.trim(), cfg.dialect, cfg.asrModel, cfg.deepSeekKey).getOrNull()
+        val spoken = coroutineScope {
+            val idJob = cfg.onIdentifyAudio?.let { cb ->
+                async(Dispatchers.Default) { runCatching { cb(wav) } }
+            }
+            val asrJob = async(Dispatchers.IO) {
+                SpeechInput.transcribeFile(wav, cfg.asrKey.trim(), cfg.dialect, cfg.asrModel, cfg.deepSeekKey).getOrNull()
+            }
+            val textOut = asrJob.await()
+            idJob?.await()
+            textOut
         }
         val asrDoneAt = SystemClock.elapsedRealtime()
         wav.delete()
@@ -621,8 +633,15 @@ object WakeHub {
                         scope.launch {
                             clearOneShotIfSame(session, stillListening = true)
                             val t0 = SystemClock.elapsedRealtime()
-                            val res = withContext(Dispatchers.IO) {
-                                SpeechInput.transcribeFile(wav, key, cfg.dialect, cfg.asrModel, cfg.deepSeekKey)
+                            val res = coroutineScope {
+                                val idJob = cfg.onIdentifyAudio?.let { cb ->
+                                    async(Dispatchers.Default) { runCatching { cb(wav) } }
+                                }
+                                val asrJob = async(Dispatchers.IO) {
+                                    SpeechInput.transcribeFile(wav, key, cfg.dialect, cfg.asrModel, cfg.deepSeekKey)
+                                }
+                                idJob?.await()
+                                asrJob.await()
                             }
                             val recMs = ((wav.length() - 44).coerceAtLeast(0)) / 32
                             wav.delete()

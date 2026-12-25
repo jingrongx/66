@@ -29,4 +29,35 @@ object SpeakerRoles {
 
     fun normalizeName(ownerName: String?): String =
         ownerName?.takeIf { it.isNotBlank() } ?: OWNER_NAME
+
+    /**
+     * 展示给用户的角色全称（如已配置机主叫「爸爸」，返回「爸爸（机主）」；未配置则返回「机主」）。
+     */
+    fun displayLabel(role: SpeakerRole): String = when {
+        !role.isOwner -> role.name
+        role.name == OWNER_NAME -> OWNER_NAME
+        else -> "${role.name}（$OWNER_NAME）"
+    }
+
+    /**
+     * 计算消息卡片上显示的说话人身份标签：
+     * - 家庭成员（非机主）：始终显示成员称呼；
+     * - 机主：当开启了声纹识别、配置了自定义机主身份，或本轮通过声纹命中时，显示机主身份（不再隐藏为 null）；
+     * - 若最近一次声纹识别未匹配或存疑（[voiceUnmatchedHint] 非空），明确标出以便用户排查。
+     */
+    fun messageSpeakerLabel(
+        role: SpeakerRole,
+        speakerIdEnabled: Boolean,
+        hasConfiguredOwner: Boolean,
+        liveMatchedByVoice: Boolean = false,
+        voiceUnmatchedHint: String? = null,
+    ): String? {
+        if (!voiceUnmatchedHint.isNullOrBlank()) {
+            val base = displayLabel(role)
+            return "$base · $voiceUnmatchedHint"
+        }
+        if (!role.isOwner) return role.name
+        if (!speakerIdEnabled && !hasConfiguredOwner && !liveMatchedByVoice) return null
+        return displayLabel(role)
+    }
 }

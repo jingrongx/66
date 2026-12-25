@@ -169,6 +169,7 @@ class DuplexCallController(
         autoCollapse: Boolean = false,
         ownerSpeakerId: String = com.lvyoubao.app.data.speaker.SpeakerRoles.OWNER_ID,
         ownerSpeakerName: String = com.lvyoubao.app.data.speaker.SpeakerRoles.OWNER_NAME,
+        onIdentifyAudioPcm16k: (suspend (ByteArray) -> Unit)? = null,
     ) {
         currentSettings = settings
         this.ownerSpeakerId = ownerSpeakerId
@@ -230,6 +231,7 @@ class DuplexCallController(
             dialect = setup.dialect,
             music = setup.music,
             speakerphone = settings.callSpeakerphone,
+            onIdentifyAudioPcm16k = onIdentifyAudioPcm16k,
         )
         startClockAndAutoCollapse()
     }

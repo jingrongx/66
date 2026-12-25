@@ -124,6 +124,9 @@ class DoubaoDuplexClient(private val context: Context) {
     private var defaultSpeakerphone: Boolean = true
     @Volatile private var muted = false
     @Volatile private var userSpeaking = false
+    private val speakerPcmLock = Any()
+    private val speakerPcmBuffer = java.io.ByteArrayOutputStream(64_000)
+    private var onIdentifyAudioPcm16k: (suspend (ByteArray) -> Unit)? = null
 
     val isUserSpeaking: Boolean get() = userSpeaking
     val isHardwareAecActive: Boolean get() = audio?.isHardwareAecActive == true
@@ -171,6 +174,17 @@ class DoubaoDuplexClient(private val context: Context) {
                 }
                 is DuplexProtocol.Downstream.AsrStarted -> {
                     userSpeaking = true
+                    synchronized(speakerPcmLock) {
+                        // 保留触发前最多 ~0.4s（12800B @16k PCM16）头音，防起句截断
+                        val cur = speakerPcmBuffer.toByteArray()
+                        speakerPcmBuffer.reset()
+                        val keep = 12_800
+                        if (cur.size > keep) {
+                            speakerPcmBuffer.write(cur, cur.size - keep, keep)
+                        } else if (cur.isNotEmpty()) {
+                            speakerPcmBuffer.write(cur)
+                        }
+                    }
                     pendingAsr = ""
                     stopArmed = true
                     endArmed = true
@@ -206,6 +220,19 @@ class DoubaoDuplexClient(private val context: Context) {
                     pendingAsr = ev.transcript
                     _events.tryEmit(Event.Asr(ev.transcript, isFinal = true))
                     userSpeaking = false
+                    val identifyCb = onIdentifyAudioPcm16k
+                    if (identifyCb != null && ev.transcript.isNotBlank()) {
+                        val pcmBytes = synchronized(speakerPcmLock) {
+                            speakerPcmBuffer.toByteArray().also { speakerPcmBuffer.reset() }
+                        }
+                        if (pcmBytes.size >= 3200) {
+                            scope.launch(Dispatchers.Default) {
+                                runCatching { identifyCb(pcmBytes) }
+                            }
+                        }
+                    } else {
+                        synchronized(speakerPcmLock) { speakerPcmBuffer.reset() }
+                    }
                     // 结束词：用 final 文本判定（不是 delta），避免用户说「再见怎么写」
                     // 时中途出现「再见」被误挂断。命中即停播+取消服务端回答，再让 UI 挂断。
                     if (endArmed && DuplexProtocol.instantEndHit(ev.transcript)) {
@@ -384,6 +411,7 @@ class DoubaoDuplexClient(private val context: Context) {
         dialect: String = "",
         music: Boolean = false,
         speakerphone: Boolean = true,
+        onIdentifyAudioPcm16k: (suspend (ByteArray) -> Unit)? = null,
     ): Boolean {
         if (key.isBlank()) {
             _events.tryEmit(Event.Error("CONFIG", "未配置实时语音 API Key"))
@@ -401,6 +429,8 @@ class DoubaoDuplexClient(private val context: Context) {
         this.dialect = dialect
         this.music = music
         this.defaultSpeakerphone = speakerphone
+        this.onIdentifyAudioPcm16k = onIdentifyAudioPcm16k
+        synchronized(speakerPcmLock) { speakerPcmBuffer.reset() }
         retries = 0
         idleReconnects = 0
         userClosed = false
@@ -442,6 +472,16 @@ class DoubaoDuplexClient(private val context: Context) {
             context = context,
             scope = scope,
             onPcmFrame = { pcm ->
+                synchronized(speakerPcmLock) {
+                    val maxCap = if (userSpeaking) 256_000 else 16_000 // 说话中最多攒 8 秒；空闲滚动留 0.5 秒头音
+                    if (speakerPcmBuffer.size() > maxCap) {
+                        val prev = speakerPcmBuffer.toByteArray()
+                        speakerPcmBuffer.reset()
+                        val keep = (maxCap / 2).coerceAtMost(prev.size)
+                        speakerPcmBuffer.write(prev, prev.size - keep, keep)
+                    }
+                    speakerPcmBuffer.write(pcm)
+                }
                 if (ws.send(DuplexProtocol.audioAppend(Base64.encodeToString(pcm, Base64.NO_WRAP)))) {
                     // 分片正常上行
                 } else {

@@ -336,6 +336,7 @@ fun LargeTextScreen(
     val liveSpeaker by vm.liveSpeaker.collectAsState()
     val activeRole by vm.activeRole.collectAsState()
     val voiceProfiles by app.voiceprintStore.profiles.collectAsState()
+    val voiceEngineState by vm.voiceEngineState.collectAsState()
 
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
@@ -559,11 +560,25 @@ fun LargeTextScreen(
 
         Column(modifier = Modifier.fillMaxSize()) {
             // ---------- 顶部工作台（精简 2 行：品牌+对话对象+设置退出 / 新对话·历史·通话·对讲） ----------
+            val speakerHintText = if (settings.speakerIdEnabled) {
+                when (voiceEngineState) {
+                    is com.lvyoubao.app.data.speaker.SpeakerRecognizer.EngineState.Ready -> when {
+                        voiceProfiles.isEmpty() -> "未录声纹"
+                        liveSpeaker != null -> liveSpeaker!!.hint
+                        else -> "声纹就绪"
+                    }
+                    is com.lvyoubao.app.data.speaker.SpeakerRecognizer.EngineState.Downloading -> "声纹下载中"
+                    is com.lvyoubao.app.data.speaker.SpeakerRecognizer.EngineState.Error -> "声纹异常"
+                    else -> "声纹未下载"
+                }
+            } else null
+
             LargeTextTopBar(
                 palette = palette,
                 compact = compactScreen,
                 wakeReady = wakeReady,
                 wakeWordEnabled = settings.wakeWordEnabled,
+                speakerHint = speakerHintText,
                 sessionCount = sessionList.size,
                 callLabel = if (settings.callEngine == "doubao") "实时通话" else "语音通话",
                 activeRole = activeRole,
@@ -838,6 +853,7 @@ private fun LargeTextTopBar(
     compact: Boolean,
     wakeReady: Boolean,
     wakeWordEnabled: Boolean,
+    speakerHint: String?,
     sessionCount: Int,
     callLabel: String,
     activeRole: SpeakerRole,
@@ -937,7 +953,7 @@ private fun LargeTextTopBar(
                                     wakeReady -> "小源待命中"
                                     wakeWordEnabled -> "长按输入框说话"
                                     else -> "语音唤醒已关闭"
-                                },
+                                } + (speakerHint?.let { " · 🎙️ $it" } ?: ""),
                                 fontSize = 12.sp,
                                 color = palette.mutedText,
                                 maxLines = 1,

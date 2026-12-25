@@ -177,6 +177,7 @@ fun AskScreen(
     val liveSpeaker by vm.liveSpeaker.collectAsState()
     val activeRole by vm.activeRole.collectAsState()
     val voiceProfiles by app.voiceprintStore.profiles.collectAsState()
+    val voiceEngineState by vm.voiceEngineState.collectAsState()
     var showClassicCall by remember { mutableStateOf(false) }
     val standbyAllowed by WakeHub.standbyAllowed.collectAsState()
     val wakeOneShot by WakeHub.listeningOneShot.collectAsState()
@@ -537,6 +538,30 @@ fun AskScreen(
                     profiles = voiceProfiles,
                     onSelect = { vm.selectRole(it) },
                 )
+                if (settings.speakerIdEnabled) {
+                    Spacer(Modifier.width(6.dp))
+                    val vpText = when (voiceEngineState) {
+                        is com.lvyoubao.app.data.speaker.SpeakerRecognizer.EngineState.Ready -> when {
+                            voiceProfiles.isEmpty() -> "未录声纹"
+                            liveSpeaker != null -> liveSpeaker!!.hint
+                            else -> "声纹就绪"
+                        }
+                        is com.lvyoubao.app.data.speaker.SpeakerRecognizer.EngineState.Downloading -> "声纹下载中"
+                        is com.lvyoubao.app.data.speaker.SpeakerRecognizer.EngineState.Error -> "声纹异常"
+                        else -> "声纹未下载"
+                    }
+                    Text(
+                        text = "🎙️ $vpText",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (liveSpeaker?.speakerName != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .weight(1f, fill = false)
+                            .clickable { onOpenSettings() }
+                            .padding(horizontal = 4.dp, vertical = 4.dp),
+                    )
+                }
                 Spacer(Modifier.weight(1f))
                 Surface(
                     shape = RoundedCornerShape(14.dp),

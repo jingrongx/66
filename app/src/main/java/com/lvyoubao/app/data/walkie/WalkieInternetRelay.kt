@@ -143,6 +143,15 @@ class WalkieInternetRelay(
         }
     }
 
+    /** 前台恢复时检查公网中转通道是否已失活，必要时立即重连 */
+    fun reconnectIfNeeded() {
+        val url = baseUrl
+        if (url.isBlank() || groupId.isBlank() || groupToken.isBlank()) return
+        if (pollJob?.isActive != true || audioSenderJob?.isActive != true || videoSenderJob?.isActive != true) {
+            start(url, groupId, groupToken, nodeId, displayName)
+        }
+    }
+
     fun stop() {
         pollJob?.cancel(); pollJob = null
         audioSenderJob?.cancel(); audioSenderJob = null

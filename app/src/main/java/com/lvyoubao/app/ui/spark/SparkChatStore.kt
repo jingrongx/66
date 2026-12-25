@@ -367,7 +367,12 @@ object SparkChatStore {
      * [nowMs] 仅供单元测试注入时间；默认取当前时刻。
      */
     @Synchronized
-    fun appendDuplexTurn(asr: String, answer: String, nowMs: Long = System.currentTimeMillis()) {
+    fun appendDuplexTurn(
+        asr: String,
+        answer: String,
+        nowMs: Long = System.currentTimeMillis(),
+        speakerName: String? = null,
+    ) {
         if (asr.isBlank() && answer.isBlank()) return
         val now = nowMs
         val sig = norm(asr) + "\u0001" + norm(answer)
@@ -388,7 +393,7 @@ object SparkChatStore {
         // assistant——之后每次文本问答都被服务商整条拒掉
         // （422 an assistant message should follow a user message），且这段坏历史一直留在会话里。
         if (asr.isNotBlank() && !sameUtterance) {
-            append(SparkMessage(role = "user", text = asr))
+            append(SparkMessage(role = "user", text = asr, speakerName = speakerName))
             appendHistory(OutMessage(role = "user", text = asr))
         }
         if (answer.isNotBlank()) {

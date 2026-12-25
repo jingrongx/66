@@ -63,9 +63,9 @@ class SpeakerRecognizer(
         private const val MODEL_DIR = "speaker_id"
         private const val MODEL_FILE = "3dspeaker_campplus_zh.onnx"
         private const val MIN_MODEL_BYTES = 25_000_000L
-        private const val MIN_IDENTIFY_SPEECH_MS = 650
+        private const val MIN_IDENTIFY_SPEECH_MS = 450
         private const val MIN_ENROLL_SPEECH_MS = 1_100
-        private const val ACTIVE_VOICE_DB = -42f
+        private const val ACTIVE_VOICE_DB = -45f
 
         private const val MODEL_ORIGIN_URL =
             "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
@@ -264,6 +264,23 @@ class SpeakerRecognizer(
     }
 
     /**
+     * 对内存 16kHz 小端 PCM16 字节数组提取声纹并识别（供全双工通话实时帧流直接复用，无需写盘）。
+     */
+    suspend fun processPcm16kBytes(
+        pcm16kLe: ByteArray,
+        enabled: Boolean,
+    ): VoiceprintMatcher.MatchOutcome? = withContext(Dispatchers.Default) {
+        if (!enabled || pcm16kLe.size < 320) return@withContext null
+        val sampleCount = pcm16kLe.size / 2
+        val floats = FloatArray(sampleCount) { i ->
+            val lo = pcm16kLe[i * 2].toInt() and 0xFF
+            val hi = pcm16kLe[i * 2 + 1].toInt()
+            ((hi shl 8) or lo).toShort() / 32768f
+        }
+        processFloatSamples(floats)
+    }
+
+    /**
      * 对磁盘音频文件（.wav 或 .m4a）提取声纹向量并匹配当前说话人，同时缓存本轮向量供口头快速建档。
      */
     suspend fun processAudioFileForIdentity(
@@ -271,6 +288,10 @@ class SpeakerRecognizer(
         enabled: Boolean,
     ): VoiceprintMatcher.MatchOutcome? = withContext(Dispatchers.Default) {
         if (!enabled) return@withContext null
+        if (!isModelFileValid()) {
+            LogStore.log("speaker", "已开启声纹识别，但离线声纹模型尚未下载，跳过识别")
+            return@withContext null
+        }
         val samples = decodeFileTo16kFloats(file) ?: return@withContext null
         processFloatSamples(samples)
     }
@@ -280,13 +301,16 @@ class SpeakerRecognizer(
         val ext = ensureExtractor() ?: return null
         val (active, activeMs) = extractActiveSpeechFloats(samples16k, SAMPLE_RATE)
         if (activeMs < MIN_IDENTIFY_SPEECH_MS) {
-            LogStore.log("speaker", "有效发声 ${activeMs}ms 过短，跳过本轮切人判定")
+            LogStore.log("speaker", "有效发声 ${activeMs}ms 过短（<${MIN_IDENTIFY_SPEECH_MS}ms），跳过本轮切人判定")
             return null
         }
         val emb = computeEmbeddingLocked(ext, active) ?: return null
         recentCapture = RecentVoiceCapture(emb, activeMs, System.currentTimeMillis())
 
-        if (store.profiles.value.isEmpty()) return null
+        if (store.profiles.value.isEmpty()) {
+            LogStore.log("speaker", "已缓存最近语音声纹（active=${activeMs}ms），但尚未录入任何成员声纹档案")
+            return null
+        }
         val t0 = SystemClock.elapsedRealtime()
         val outcome = store.identifyAndApply(emb)
         val cost = SystemClock.elapsedRealtime() - t0
@@ -305,7 +329,10 @@ class SpeakerRecognizer(
      * 用刚缓存的上一句语音直接给某位成员口头建档（如「记住我的声音，我是爸爸」）。
      * 仅使用真实音频抽取到的 L2 声纹向量，声音太短或模型未就绪会直白返回失败提示。
      */
-    suspend fun enrollFromRecentUtterance(name: String): Result<VoiceprintProfile> {
+    suspend fun enrollFromRecentUtterance(
+        name: String,
+        markAsOwner: Boolean = false,
+    ): Result<VoiceprintProfile> {
         if (!isModelFileValid()) {
             return Result.failure(IllegalStateException("还没有下载离线声纹模型，请先去设置页面的「用户身份识别」点击下载后再对小源说一遍"))
         }
@@ -316,7 +343,7 @@ class SpeakerRecognizer(
         if (cap.activeSpeechMs < MIN_ENROLL_SPEECH_MS) {
             return Result.failure(IllegalStateException("刚才说话有效时长只有 ${cap.activeSpeechMs / 1000f} 秒，再多说几个字让我记牢你的声音吧"))
         }
-        return store.enroll(name, cap.embedding)
+        return store.enroll(name, cap.embedding, markAsOwner = markAsOwner)
     }
 
     /** 从一组实时录入的 16kHz PCM16 样本注册或补充成员声纹（设置页录音框使用） */
@@ -324,6 +351,7 @@ class SpeakerRecognizer(
         name: String,
         pcm16: ShortArray,
         personaNote: String? = null,
+        markAsOwner: Boolean? = null,
     ): Result<VoiceprintProfile> = withContext(Dispatchers.Default) {
         val ext = ensureExtractor()
             ?: return@withContext Result.failure(IllegalStateException("离线声纹模型尚未下载或加载失败"))
@@ -345,7 +373,7 @@ class SpeakerRecognizer(
         }
         val emb = computeEmbeddingLocked(ext, active)
             ?: return@withContext Result.failure(IllegalStateException("未能提取出有效声纹特征，请靠近麦克风重录"))
-        store.enroll(name, emb, personaNote)
+        store.enroll(name, emb, personaNote, markAsOwner = markAsOwner)
     }
 
     /**
@@ -361,9 +389,16 @@ class SpeakerRecognizer(
                 if (!speakerIdEnabled) {
                     "用户身份识别还没打开，请先去设置页面开启「用户身份识别」并下载声纹模型。"
                 } else {
-                    enrollFromRecentUtterance(action.name).fold(
+                    val isOwnerEnroll = action.name == "机主"
+                    val targetName = if (isOwnerEnroll) {
+                        store.ownerRole().name
+                    } else {
+                        action.name
+                    }
+                    enrollFromRecentUtterance(targetName, markAsOwner = isOwnerEnroll).fold(
                         onSuccess = { profile ->
-                            "好嘞，${profile.name}，我已经记住你的声音啦！以后你跟我说话我就能认出你（已存 ${profile.embeddings.size} 条声样）。"
+                            val ownerDesc = if (profile.isOwner) "（已设为机主）" else ""
+                            "好嘞，${profile.name}$ownerDesc，我已经记住你的声音啦！以后你跟我说话我就能认出你（已存 ${profile.embeddings.size} 条声样）。"
                         },
                         onFailure = { e -> e.message ?: "这次没有录到清晰声音，请靠近再说一遍" },
                     )
@@ -381,8 +416,10 @@ class SpeakerRecognizer(
                         val live = store.liveSpeaker.value
                         val fresh = live != null && (System.currentTimeMillis() - live.updatedAt <= 60_000L)
                         when {
-                            fresh && !live?.speakerName.isNullOrBlank() ->
-                                "你是${live!!.speakerName}呀，声音匹配度 ${(live.score * 100).toInt()}%。"
+                            fresh && !live?.speakerName.isNullOrBlank() -> {
+                                val ownerTag = if (live!!.isOwner && live.speakerName != "机主") "（机主）" else ""
+                                "你是${live.speakerName}$ownerTag 呀，声音匹配度 ${(live.score * 100).toInt()}%。"
+                            }
                             fresh && live?.isAmbiguous == true ->
                                 "刚才这句话声音和两位成员很接近（${live.hint}），多聊两句我就能分清了。"
                             else ->

@@ -620,67 +620,113 @@ class WalkieVideoEngine(
 
     // ==================== 网络监听与信令 ====================
 
+    /** 前台恢复时检查并自愈视频 UDP 与信令监听端口 */
+    fun onAppResumed() {
+        if (!running) return
+        if (udpSocket == null || udpSocket!!.isClosed || udpRxJob?.isActive != true) {
+            restartUdpSocket()
+        }
+        if (sigServer == null || sigServer!!.isClosed || sigAcceptJob?.isActive != true) {
+            restartSigServer()
+        }
+    }
+
     private fun startSockets() {
+        restartUdpSocket()
+        restartSigServer()
+    }
+
+    private fun restartUdpSocket() {
+        udpRxJob?.cancel()
+        runCatching { udpSocket?.close() }
+        udpSocket = null
         udpRxJob = scope.launch {
-            runCatching {
-                val sock = DatagramSocket(null).apply {
-                    reuseAddress = true
-                    broadcast = true
-                    bind(InetSocketAddress(VIDEO_UDP_PORT))
-                }
-                udpSocket = sock
-                val buf = ByteArray(2048)
-                while (isActive && running && !sock.isClosed) {
-                    val dp = DatagramPacket(buf, buf.size)
-                    sock.receive(dp)
-                    val chunk = WalkieVideoProtocol.decodeChunk(dp.data, dp.length, groupId) ?: continue
-                    val srcLanIp = dp.address?.hostAddress.orEmpty()
-                    val cur = _state.value
-                    if (!cur.inCall) continue
-                    val myRoomHash = WalkieTalkieProtocol.shortHash4("vr:${cur.roomId}")
-                    val mySenderHash = WalkieTalkieProtocol.shortHash4(nodeId)
-                    if (chunk.roomHash != myRoomHash || chunk.senderHash == mySenderHash) continue
-                    val pair = senderHashMap[chunk.senderHash]
-                    if (pair != null && srcLanIp.isNotBlank() && !srcLanIp.startsWith("127.")) {
-                        peerLanIps[pair.first] = srcLanIp
+            var failCount = 0
+            while (isActive && running) {
+                var sock: DatagramSocket? = null
+                val result = runCatching {
+                    sock = DatagramSocket(null).apply {
+                        reuseAddress = true
+                        broadcast = true
+                        bind(InetSocketAddress(VIDEO_UDP_PORT))
                     }
-                    val jpeg = assembler.addChunk(chunk) ?: continue
-                    val sId = pair?.first ?: "u_${chunk.senderHash.toUInt().toString(16)}"
-                    val sName = pair?.second ?: "队友-${sId.takeLast(4).uppercase()}"
-                    onRemoteJpegFrame(sId, sName, jpeg, channel = "Wi-Fi")
+                    udpSocket = sock
+                    failCount = 0
+                    val buf = ByteArray(2048)
+                    while (isActive && running && !sock!!.isClosed) {
+                        val dp = DatagramPacket(buf, buf.size)
+                        sock!!.receive(dp)
+                        val chunk = WalkieVideoProtocol.decodeChunk(dp.data, dp.length, groupId) ?: continue
+                        val srcLanIp = dp.address?.hostAddress.orEmpty()
+                        val cur = _state.value
+                        if (!cur.inCall) continue
+                        val myRoomHash = WalkieTalkieProtocol.shortHash4("vr:${cur.roomId}")
+                        val mySenderHash = WalkieTalkieProtocol.shortHash4(nodeId)
+                        if (chunk.roomHash != myRoomHash || chunk.senderHash == mySenderHash) continue
+                        val pair = senderHashMap[chunk.senderHash]
+                        if (pair != null && srcLanIp.isNotBlank() && !srcLanIp.startsWith("127.")) {
+                            peerLanIps[pair.first] = srcLanIp
+                        }
+                        val jpeg = assembler.addChunk(chunk) ?: continue
+                        val sId = pair?.first ?: "u_${chunk.senderHash.toUInt().toString(16)}"
+                        val sName = pair?.second ?: "队友-${sId.takeLast(4).uppercase()}"
+                        onRemoteJpegFrame(sId, sName, jpeg, channel = "Wi-Fi")
+                    }
                 }
-            }.onFailure { e ->
-                if (running) LogStore.log("walkie_video", "UDP 视频接收异常：${e.message}")
+                runCatching { sock?.close() }
+                if (udpSocket === sock) udpSocket = null
+                val err = result.exceptionOrNull()
+                if (!isActive || !running) break
+                if (err is kotlinx.coroutines.CancellationException) throw err
+                failCount++
+                LogStore.log("walkie_video", "UDP 视频通道中断（第 $failCount 次），自动恢复中：${err?.message}")
+                delay((failCount * 600L).coerceAtMost(5_000L))
             }
         }
+    }
 
+    private fun restartSigServer() {
+        sigAcceptJob?.cancel()
+        runCatching { sigServer?.close() }
+        sigServer = null
         sigAcceptJob = scope.launch {
-            runCatching {
-                val srv = ServerSocket().apply {
-                    reuseAddress = true
-                    bind(InetSocketAddress(VIDEO_SIG_PORT))
-                }
-                sigServer = srv
-                while (isActive && running && !srv.isClosed) {
-                    val client = srv.accept()
-                    scope.launch {
-                        runCatching {
-                            client.soTimeout = 4000
-                            val dis = DataInputStream(client.getInputStream())
-                            val len = dis.readInt()
-                            if (len in 2..16384) {
-                                val raw = ByteArray(len)
-                                dis.readFully(raw)
-                                val srcIp = client.inetAddress?.hostAddress.orEmpty()
-                                val obj = json.parseToJsonElement(String(raw, Charsets.UTF_8)).jsonObject
-                                handleSignalObject(obj, srcLanIp = srcIp)
+            var failCount = 0
+            while (isActive && running) {
+                var srv: ServerSocket? = null
+                val result = runCatching {
+                    srv = ServerSocket().apply {
+                        reuseAddress = true
+                        bind(InetSocketAddress(VIDEO_SIG_PORT))
+                    }
+                    sigServer = srv
+                    failCount = 0
+                    while (isActive && running && !srv!!.isClosed) {
+                        val client = srv!!.accept()
+                        scope.launch {
+                            runCatching {
+                                client.soTimeout = 4000
+                                val dis = DataInputStream(client.getInputStream())
+                                val len = dis.readInt()
+                                if (len in 2..16384) {
+                                    val raw = ByteArray(len)
+                                    dis.readFully(raw)
+                                    val srcIp = client.inetAddress?.hostAddress.orEmpty()
+                                    val obj = json.parseToJsonElement(String(raw, Charsets.UTF_8)).jsonObject
+                                    handleSignalObject(obj, srcLanIp = srcIp)
+                                }
                             }
+                            runCatching { client.close() }
                         }
-                        runCatching { client.close() }
                     }
                 }
-            }.onFailure { e ->
-                if (running) LogStore.log("walkie_video", "视频信令端口异常：${e.message}")
+                runCatching { srv?.close() }
+                if (sigServer === srv) sigServer = null
+                val err = result.exceptionOrNull()
+                if (!isActive || !running) break
+                if (err is kotlinx.coroutines.CancellationException) throw err
+                failCount++
+                LogStore.log("walkie_video", "视频信令端口中断（第 $failCount 次），自动恢复中：${err?.message}")
+                delay((failCount * 600L).coerceAtMost(5_000L))
             }
         }
     }

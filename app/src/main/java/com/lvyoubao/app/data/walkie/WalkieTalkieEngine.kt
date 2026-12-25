@@ -444,6 +444,13 @@ class WalkieTalkieEngine(private val context: Context) {
         }
     }
 
+    /** 手动触发立即重连（也可在界面提示恢复失败时点击，无需停监听或重启应用） */
+    fun reconnectNow() {
+        if (!_state.value.running) return
+        _state.update { it.copy(error = null) }
+        onAppResumed()
+    }
+
     /**
      * 应用从后台回到前台时调用：自愈鸿蒙/安卓后台可能被系统静默冻结的 AudioTrack 与 Socket。
      */
@@ -464,15 +471,23 @@ class WalkieTalkieEngine(private val context: Context) {
             }
             // 2. 确保播放线程存活
             if (rxPlayJob?.isActive != true) startRxPlayLoop()
-            // 3. 若 UDP socket 被系统回收或超过 12 秒无收包，自动重绑并补发心跳
+            // 3. 若 UDP / TCP socket 被系统回收、挂起报错或超过 10 秒无收包，自动重建并清除瞬断报错
             val now = System.currentTimeMillis()
-            val socketDead = udpSocket == null || udpSocket!!.isClosed || (udpRxJob?.isActive != true)
-            if (socketDead || (lastRxPacketAt > 0L && now - lastRxPacketAt > 12_000L)) {
-                runCatching { udpSocket?.close() }
-                udpRxJob?.cancel()
-                startSockets()
+            val udpDead = udpSocket == null || udpSocket!!.isClosed || (udpRxJob?.isActive != true)
+            val udpStale = lastRxPacketAt > 0L && now - lastRxPacketAt > 10_000L
+            if (udpDead || udpStale || st.error != null) {
+                restartUdpSocket()
             }
-            // 4. 补发一条 HELLO 刷新路由表
+            val tcpDead = tcpServer == null || tcpServer!!.isClosed || (tcpAcceptJob?.isActive != true)
+            if (tcpDead) {
+                restartTcpServer()
+            }
+            // 4. 联动自愈文字消息、视频通道与公网中转
+            messageHub.onAppResumed()
+            videoEngine.onAppResumed()
+            internetRelay.reconnectIfNeeded()
+            // 5. 等待 socket 绑定后补发一条 HELLO 刷新路由表
+            delay(150)
             val cur = _state.value
             if (cur.running && cur.groupId.isNotBlank() && cur.groupToken.isNotBlank()) {
                 val locPayload = if (cur.shareLocation && cur.myLat != null && cur.myLon != null) {
@@ -612,42 +627,92 @@ class WalkieTalkieEngine(private val context: Context) {
     }
 
     private fun startSockets() {
+        restartUdpSocket()
+        restartTcpServer()
+    }
+
+    private fun restartUdpSocket() {
+        udpRxJob?.cancel()
+        runCatching { udpSocket?.close() }
+        udpSocket = null
         udpRxJob = scope.launch {
-            runCatching {
-                val sock = DatagramSocket(null).apply {
-                    reuseAddress = true
-                    broadcast = true
-                    bind(InetSocketAddress(UDP_PORT))
+            var failCount = 0
+            while (isActive && _state.value.running) {
+                var sock: DatagramSocket? = null
+                val result = runCatching {
+                    sock = DatagramSocket(null).apply {
+                        reuseAddress = true
+                        broadcast = true
+                        bind(InetSocketAddress(UDP_PORT))
+                    }
+                    udpSocket = sock
+                    failCount = 0
+                    // 绑定监听成功，清除此前因后台挂起/网络闪断留下的提示
+                    _state.update { cur ->
+                        if (cur.error != null) cur.copy(error = null) else cur
+                    }
+                    val buf = ByteArray(4096)
+                    while (isActive && _state.value.running && !sock!!.isClosed) {
+                        val dp = DatagramPacket(buf, buf.size)
+                        sock!!.receive(dp)
+                        val srcIp = dp.address?.hostAddress.orEmpty()
+                        handleIncomingBytes(dp.data, dp.length, srcIp, null)
+                    }
                 }
-                udpSocket = sock
-                val buf = ByteArray(4096)
-                while (isActive && !sock.isClosed) {
-                    val dp = DatagramPacket(buf, buf.size)
-                    sock.receive(dp)
-                    val srcIp = dp.address?.hostAddress.orEmpty()
-                    handleIncomingBytes(dp.data, dp.length, srcIp, null)
+                runCatching { sock?.close() }
+                if (udpSocket === sock) udpSocket = null
+                val err = result.exceptionOrNull()
+                if (!isActive || !_state.value.running) break
+                if (err is kotlinx.coroutines.CancellationException) throw err
+                failCount++
+                LogStore.log("walkie", "UDP 通道中断（第 $failCount 次），自动恢复中：${err?.message}")
+                if (failCount >= 2) {
+                    val friendly = friendlySocketError(err, "语音监听")
+                    _state.update { it.copy(error = "$friendly，正在自动重连…") }
                 }
-            }.onFailure { e ->
-                if (_state.value.running) {
-                    _state.update { it.copy(error = "UDP 监听异常：${e.message}") }
+                val backoffMs = when (failCount) {
+                    1 -> 350L
+                    2 -> 800L
+                    3 -> 1_500L
+                    4 -> 3_000L
+                    else -> 5_000L
                 }
+                delay(backoffMs)
             }
         }
+    }
 
+    private fun restartTcpServer() {
+        tcpAcceptJob?.cancel()
+        runCatching { tcpServer?.close() }
+        tcpServer = null
         tcpAcceptJob = scope.launch {
-            runCatching {
-                val srv = ServerSocket().apply {
-                    reuseAddress = true
-                    bind(InetSocketAddress(TCP_PORT))
+            var failCount = 0
+            while (isActive && _state.value.running) {
+                var srv: ServerSocket? = null
+                val result = runCatching {
+                    srv = ServerSocket().apply {
+                        reuseAddress = true
+                        bind(InetSocketAddress(TCP_PORT))
+                    }
+                    tcpServer = srv
+                    failCount = 0
+                    while (isActive && _state.value.running && !srv!!.isClosed) {
+                        val client = srv!!.accept()
+                        val ip = client.inetAddress?.hostAddress.orEmpty()
+                        client.tcpNoDelay = true
+                        tcpNeighbors[ip] = client
+                        scope.launch { readTcpLoop(ip, client) }
+                    }
                 }
-                tcpServer = srv
-                while (isActive && !srv.isClosed) {
-                    val client = srv.accept()
-                    val ip = client.inetAddress?.hostAddress.orEmpty()
-                    client.tcpNoDelay = true
-                    tcpNeighbors[ip] = client
-                    scope.launch { readTcpLoop(ip, client) }
-                }
+                runCatching { srv?.close() }
+                if (tcpServer === srv) tcpServer = null
+                val err = result.exceptionOrNull()
+                if (!isActive || !_state.value.running) break
+                if (err is kotlinx.coroutines.CancellationException) throw err
+                failCount++
+                LogStore.log("walkie", "TCP 中继端口中断（第 $failCount 次），自动重连中：${err?.message}")
+                delay((failCount * 600L).coerceAtMost(5_000L))
             }
         }
     }
@@ -1308,6 +1373,40 @@ class WalkieTalkieEngine(private val context: Context) {
         const val VOX_HANGOVER_MS = 720L
         /** Wi-Fi 音频通道锁定保持时间（ms）：在此期间忽略滞后的公网中转重复语音帧 */
         const val WIFI_AUDIO_HOLD_MS = 2_500L
+
+        /**
+         * 将系统底层英文 Socket 异常转译为用户可读的简体中文说明（绝不直接把 recvfrom/ECONNABORTED 暴露到界面）。
+         */
+        internal fun friendlySocketError(err: Throwable?, channel: String = "网络通道"): String {
+            val raw = err?.message.orEmpty()
+            return when {
+                raw.contains("ECONNABORTED", ignoreCase = true) ||
+                    raw.contains("connection abort", ignoreCase = true) ->
+                    "${channel}被系统暂停（切后台或网络切换）"
+                raw.contains("EBADF", ignoreCase = true) ||
+                    raw.contains("Bad file descriptor", ignoreCase = true) ||
+                    raw.contains("Socket closed", ignoreCase = true) ||
+                    raw.contains("Socket is closed", ignoreCase = true) ->
+                    "${channel}连接已失效"
+                raw.contains("ENETUNREACH", ignoreCase = true) ||
+                    raw.contains("EHOSTUNREACH", ignoreCase = true) ||
+                    raw.contains("Network is unreachable", ignoreCase = true) ->
+                    "当前暂无可用 Wi-Fi 或局域网"
+                raw.contains("EADDRINUSE", ignoreCase = true) ||
+                    raw.contains("Address already in use", ignoreCase = true) ->
+                    "${channel}端口被临时占用"
+                raw.contains("EACCES", ignoreCase = true) ||
+                    raw.contains("Permission denied", ignoreCase = true) ->
+                    "缺少局域网访问权限，请检查系统网络设置"
+                raw.contains("ETIMEDOUT", ignoreCase = true) ||
+                    raw.contains("timed out", ignoreCase = true) ->
+                    "${channel}连接超时"
+                raw.contains("ECONNRESET", ignoreCase = true) ||
+                    raw.contains("Connection reset", ignoreCase = true) ->
+                    "${channel}连接被重置"
+                else -> "${channel}连接暂时中断"
+            }
+        }
     }
 
     private fun computeRmsLevel(pcm: ByteArray): Float {

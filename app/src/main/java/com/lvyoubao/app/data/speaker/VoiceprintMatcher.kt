@@ -24,6 +24,7 @@ data class PersonRelation(
  * @property gender 性别（可选：男/女/其他）
  * @property relations 与其他人的关系，可登记多人；未登记的按陌生人处理
  * @property embeddings L2 归一化后的历史声纹向量列表（同名声样自动合并，覆盖音量与音色波动）
+ * @property isOwner 是否绑定为「机主（设备默认主用户）」，识别到此人时自动切回机主会话与记忆
  */
 @Serializable
 data class VoiceprintProfile(
@@ -37,6 +38,7 @@ data class VoiceprintProfile(
     val birthDate: String = "",
     val gender: String = "",
     val relations: List<PersonRelation> = emptyList(),
+    val isOwner: Boolean = false,
 ) {
     /** 档案身份摘要：真实姓名与称呼不同时才并列展示 */
     fun identityLabel(): String =
@@ -48,8 +50,8 @@ data class VoiceprintProfile(
  */
 object VoiceprintMatcher {
 
-    /** 单成员有效识别最低余弦相似度（3D-Speaker CAM++ 中文场景经验安全线） */
-    const val DEFAULT_MIN_SCORE = 0.56f
+    /** 单成员有效识别最低余弦相似度（兼顾手机麦克风 AAC 压缩与远近场波动的中文经验安全线） */
+    const val DEFAULT_MIN_SCORE = 0.48f
 
     /** 多成员竞争时的最低优势分差，防止双成员分数接近时胡乱切人 */
     const val DEFAULT_MIN_MARGIN = 0.05f

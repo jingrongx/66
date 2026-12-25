@@ -747,6 +747,16 @@
 
       <div id="voiceprintMsg" class="msg-ok" style="margin-bottom:10px;"></div>
 
+      <div class="diag-box" style="margin-bottom:12px;">
+        <div style="font-weight:700;margin-bottom:6px;">机主身份配置（当前机主：<b id="vpOwnerCurrent" style="color:var(--accent)">机主</b>）</div>
+        <div class="input-row">
+          <input id="vpOwnerNameInput" type="text" maxlength="12" placeholder="机主称呼，如 爸爸 / 李明（留空=机主）" style="flex:1;">
+          <button class="btn btn-sm btn-primary" onclick="vpSaveOwnerName()">保存机主称呼</button>
+          <button class="btn btn-sm" id="vpUnbindOwnerBtn" onclick="vpSetOwner('')" style="display:none;">取消绑定</button>
+        </div>
+        <div style="font-size:11px;color:var(--muted);margin-top:4px;">也可在下方成员列表中直接点击「设为机主」，识别到此人声音时将自动切回机主。</div>
+      </div>
+
       <div class="card-sub" style="margin:12px 0 6px;">录入新声纹（浏览器录音 2~5 秒后上传，同名自动合并）</div>
       <div class="grid2">
         <div class="field"><label>称呼（必填，如 爸爸 / 小明）</label><input id="vpName" type="text" maxlength="12" placeholder="爸爸"></div>
@@ -1790,6 +1800,9 @@ async function loadVoiceprints() {
     if (msg) { msg.textContent = `${d.engineState || "-"}：${d.detail || ""}`; }
     if (el("vpEngineState")) el("vpEngineState").textContent = d.engineState || "-";
     if (el("vpEngineDetail")) el("vpEngineDetail").textContent = d.detail || "";
+    if (el("vpOwnerCurrent")) el("vpOwnerCurrent").textContent = d.ownerName || "机主";
+    if (el("vpOwnerNameInput")) el("vpOwnerNameInput").value = (d.ownerName && d.ownerName !== "机主") ? d.ownerName : "";
+    if (el("vpUnbindOwnerBtn")) el("vpUnbindOwnerBtn").style.display = d.ownerProfileId ? "inline-block" : "none";
     const box = el("vpProfiles");
     if (!box) return;
     const list = d.profiles || [];
@@ -1812,7 +1825,7 @@ async function loadVoiceprints() {
           <b style="cursor:pointer;color:var(--danger);" onclick="vpRemoveRel('${p.id}',${i})">×</b></span>`).join("");
       return `<div class="diag-box">
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-          <b>${esc(p.name)}</b><span class="pill">${p.sampleCount} 条声样</span>
+          <b>${esc(p.name)}</b>${p.isOwner ? `<span class="pill" style="background:var(--accent-soft);color:var(--accent);">机主</span>` : ""}<span class="pill">${p.sampleCount} 条声样</span>
           <span style="font-size:11px;color:var(--muted);flex:1;">${p.liveSpeaker ? esc(p.liveSpeaker) : ""}</span>
         </div>
         ${grid}
@@ -1826,6 +1839,7 @@ async function loadVoiceprints() {
         <div style="font-size:10px;color:var(--muted);margin:-4px 0 8px;">上方可直接选择已录入成员，也可输入自定义称呼；点「+ 加关系」后需再点「保存档案」生效。</div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;">
           <button class="btn btn-sm btn-primary" onclick="vpSaveProfile('${p.id}')">保存档案</button>
+          <button class="btn btn-sm" onclick="vpSetOwner('${p.isOwner ? "" : p.id}')">${p.isOwner ? "取消机主" : "设为机主"}</button>
           <button class="btn btn-sm" onclick="vpOpenMerge('${p.id}')">合并到…</button>
           <button class="btn btn-sm btn-danger" onclick="vpDelete('${p.id}')">删除成员</button>
         </div>
@@ -1869,6 +1883,23 @@ function vpRemoveRel(id, idx) {
   const draft = vpRelList(id);
   draft.splice(idx, 1);
   vpRenderRelChips(id, draft);
+}
+async function vpSaveOwnerName() {
+  const ownerName = (el("vpOwnerNameInput")?.value || "").trim();
+  try {
+    const res = await apiFetch("/api/voiceprints/set-owner", { method: "POST", body: JSON.stringify({ ownerName }) });
+    const r = await res.json();
+    alert(r.message || "已保存");
+    await loadVoiceprints();
+  } catch (e) { alert("保存失败：" + e.message); }
+}
+async function vpSetOwner(id) {
+  try {
+    const res = await apiFetch("/api/voiceprints/set-owner", { method: "POST", body: JSON.stringify({ id: id || "" }) });
+    const r = await res.json();
+    alert(r.message || "已更新");
+    await loadVoiceprints();
+  } catch (e) { alert("设置失败：" + e.message); }
 }
 async function vpSaveProfile(id) {
   const patch = {

@@ -20,6 +20,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.floatOrNull
 import kotlinx.serialization.json.intOrNull
@@ -325,6 +326,7 @@ data class WebVoiceprintInfo(
     val personaNote: String = "",
     val sampleCount: Int = 0,
     val relations: List<WebRelationInfo> = emptyList(),
+    val isOwner: Boolean = false,
 )
 
 @Serializable
@@ -333,6 +335,8 @@ data class WebVoiceprintStatus(
     val detail: String = "",
     val profiles: List<WebVoiceprintInfo> = emptyList(),
     val liveSpeaker: String = "",
+    val ownerName: String = "机主",
+    val ownerProfileId: String = "",
 )
 
 /**
@@ -550,6 +554,7 @@ class WebConfigServer(
     private val voiceprintEnrollWav: (name: String, wavBase64: String, note: String) -> String = { _, _, _ -> "未实现" },
     private val voiceprintMerge: (sourceId: String, targetId: String) -> String = { _, _ -> "未实现" },
     private val voiceprintDelete: (id: String) -> String = { "未实现" },
+    private val voiceprintSetOwner: (id: String?, ownerName: String?) -> String = { _, _ -> "未实现" },
     // ---- 固定访问口令：读取已保存口令 / 持久化新口令 / 通知状态刷新（默认空实现，兼容旧调用与单测） ----
     private val loadStoredPassword: () -> String = { "" },
     private val savePassword: (String) -> Unit = {},
@@ -932,6 +937,17 @@ class WebConfigServer(
                         writeJson(s, "200 OK", WebConfigCodec.json.encodeToString(WebApiResult(true, msg)))
                     }
 
+                    method == "POST" && path == "/api/voiceprints/set-owner" -> {
+                        val obj = runCatching { WebConfigCodec.json.parseToJsonElement(body).jsonObject }.getOrNull()
+                        val hasId = obj != null && "id" in obj
+                        val id = if (hasId) obj!!["id"]?.jsonPrimitive?.contentOrNull else null
+                        val hasOwnerName = obj != null && "ownerName" in obj
+                        val ownerName = if (hasOwnerName) obj!!["ownerName"]?.jsonPrimitive?.contentOrNull else null
+                        val msg = runCatching { voiceprintSetOwner(id, ownerName) }
+                            .getOrElse { "设置失败：${it.message ?: "未知错误"}" }
+                        writeJson(s, "200 OK", WebConfigCodec.json.encodeToString(WebApiResult(true, msg)))
+                    }
+
                     else -> {
                         writeJson(s, "404 Not Found", """{"ok":false,"error":"Not Found"}""")
                     }
@@ -1139,6 +1155,32 @@ object WebConfigManager {
                     )
                 },
                 voiceprintDelete = { id -> runBlocking { app.voiceprintStore.remove(id); "已删除" } },
+                voiceprintSetOwner = { id, ownerName ->
+                    runBlocking {
+                        if (ownerName != null) {
+                            app.voiceprintStore.setCustomOwnerName(ownerName)
+                            "已将机主称呼设为「${app.voiceprintStore.ownerRole().name}」"
+                        } else if (id.isNullOrBlank()) {
+                            app.voiceprintStore.setOwnerProfile(null)
+                            "已取消机主声纹绑定"
+                        } else {
+                            val bound = app.voiceprintStore.setOwnerProfile(id)
+                            if (bound != null) {
+                                com.lvyoubao.app.data.speaker.RoleConversations.reassignRoleData(
+                                    app.sessionStore,
+                                    app.memoryStore,
+                                    app.noteStore,
+                                    bound.id,
+                                    com.lvyoubao.app.data.speaker.SpeakerRoles.OWNER_ID,
+                                    bound.name,
+                                )
+                                "已将「${bound.name}」设为机主"
+                            } else {
+                                "未找到该成员档案"
+                            }
+                        }
+                    }
+                },
                 loadStoredPassword = {
                     runBlocking { app.settingsRepository.settings.first().webConfigPassword }
                 },
@@ -1373,9 +1415,12 @@ object WebConfigManager {
                     personaNote = p.personaNote,
                     sampleCount = p.embeddings.size,
                     relations = p.relations.map { WebRelationInfo(it.name, it.relation, it.note) },
+                    isOwner = p.isOwner,
                 )
             },
             liveSpeaker = app.voiceprintStore.liveSpeaker.value?.hint.orEmpty(),
+            ownerName = app.voiceprintStore.ownerRole().name,
+            ownerProfileId = app.voiceprintStore.ownerProfile()?.id.orEmpty(),
         )
     }
 

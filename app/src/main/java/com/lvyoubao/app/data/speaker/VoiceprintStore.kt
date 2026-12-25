@@ -24,8 +24,10 @@ class VoiceprintStore(context: Context) {
         val isAmbiguous: Boolean = false,
         val hint: String = "",
         val updatedAt: Long = System.currentTimeMillis(),
-        /** 稳定声纹档案 id（识别命中时非空；名字仅用于展示） */
+        /** 稳定声纹档案 id（识别命中时非空；机主固定为 [SpeakerRoles.OWNER_ID]） */
         val speakerId: String? = null,
+        /** 命中的是否是机主本人 */
+        val isOwner: Boolean = false,
     )
 
     companion object {
@@ -37,6 +39,7 @@ class VoiceprintStore(context: Context) {
         private const val ACTIVE_SPEAKER_HOLD_MS = 10 * 60_000L
         private const val ROLE_PREFS = "speaker_roles"
         private const val KEY_ACTIVE_ROLE = "active_role_id"
+        private const val KEY_OWNER_NAME = "owner_custom_name"
     }
 
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
@@ -50,6 +53,12 @@ class VoiceprintStore(context: Context) {
     private val _liveSpeaker = MutableStateFlow<LiveSpeakerStatus?>(null)
     val liveSpeaker: StateFlow<LiveSpeakerStatus?> = _liveSpeaker.asStateFlow()
 
+    private val _ownerCustomName = MutableStateFlow(
+        rolePrefs.getString(KEY_OWNER_NAME, null)?.trim().orEmpty(),
+    )
+    /** 用户配置的自定义机主称呼（未绑定声纹成员时使用，空字符串代表默认「机主」） */
+    val ownerCustomName: StateFlow<String> = _ownerCustomName.asStateFlow()
+
     /**
      * 当前「对话对象」：历史会话、记忆读写、提示词身份都按它隔离。
      * 默认机主；声纹识别命中会切到对应成员，用户也可以手动切换（如手打时或声纹没录全）。
@@ -62,11 +71,27 @@ class VoiceprintStore(context: Context) {
         _activeRole.value = resolveRole(rolePrefs.getString(KEY_ACTIVE_ROLE, null))
     }
 
+    /** 当前绑定为机主的声纹档案（如果有） */
+    fun ownerProfile(): VoiceprintProfile? = _profiles.value.firstOrNull { it.isOwner }
+
+    /** 是否已配置过明确机主身份（绑定了机主声纹或设置了自定义机主称呼） */
+    fun hasConfiguredOwner(): Boolean = ownerProfile() != null || _ownerCustomName.value.isNotBlank()
+
+    /** 当前机主角色（若已绑定声纹成员或自定义了机主称呼，返回对应名称，主键固定为 [SpeakerRoles.OWNER_ID]） */
+    fun ownerRole(): SpeakerRole {
+        val bound = ownerProfile()
+        if (bound != null) return SpeakerRole(SpeakerRoles.OWNER_ID, bound.name)
+        val custom = _ownerCustomName.value.trim()
+        return if (custom.isNotEmpty()) SpeakerRole(SpeakerRoles.OWNER_ID, custom) else SpeakerRoles.OWNER
+    }
+
     /** 按 id 找角色；只有存在且有效的 id 才会命中，未知/已删除的 id 返回 null。 */
     private fun roleById(id: String?): SpeakerRole? = when {
         id.isNullOrBlank() -> null
-        id == SpeakerRoles.OWNER_ID -> SpeakerRoles.OWNER
-        else -> _profiles.value.firstOrNull { it.id == id }?.let { SpeakerRole(it.id, it.name) }
+        id == SpeakerRoles.OWNER_ID -> ownerRole()
+        else -> _profiles.value.firstOrNull { it.id == id }?.let { p ->
+            if (p.isOwner) ownerRole() else SpeakerRole(p.id, p.name)
+        }
     }
 
     /**
@@ -76,12 +101,12 @@ class VoiceprintStore(context: Context) {
     fun resolveRole(roleId: String?, fallbackName: String? = null): SpeakerRole {
         roleById(roleId)?.let { return it }
         val clean = fallbackName?.trim().orEmpty()
-        return if (!roleId.isNullOrBlank() && clean.isNotEmpty()) SpeakerRole(roleId, clean) else SpeakerRoles.OWNER
+        return if (!roleId.isNullOrBlank() && clean.isNotEmpty()) SpeakerRole(roleId, clean) else ownerRole()
     }
 
-    /** 有效角色列表：机主 + 已录入声纹的成员（供角色选择器使用）。 */
+    /** 有效角色列表：机主 + 非机主的已录入声纹成员（机主若已绑定成员，不再重复列两遍）。 */
     fun selectableRoles(): List<SpeakerRole> =
-        listOf(SpeakerRoles.OWNER) + _profiles.value.map { SpeakerRole(it.id, it.name) }
+        listOf(ownerRole()) + _profiles.value.filter { !it.isOwner }.map { SpeakerRole(it.id, it.name) }
 
     /**
      * 手动切换当前对话对象（持久化）。未知 id 默认回落到机主；
@@ -93,12 +118,81 @@ class VoiceprintStore(context: Context) {
             if (!roleId.isNullOrBlank() && roleId != SpeakerRoles.OWNER_ID && clean.isNotEmpty()) {
                 SpeakerRole(roleId, clean)
             } else {
-                SpeakerRoles.OWNER
+                ownerRole()
             }
         }
         rolePrefs.edit().putString(KEY_ACTIVE_ROLE, role.id).apply()
         _activeRole.value = role
         return role
+    }
+
+    /** 配置自定义机主称呼（传空字符串恢复为默认「机主」）；若已绑定声纹档案则同步改名 */
+    suspend fun setCustomOwnerName(name: String) = mutex.withLock {
+        val clean = name.trim().take(12)
+        val bound = ownerProfile()
+        if (bound != null && clean.isNotEmpty() && bound.name != clean) {
+            val now = System.currentTimeMillis()
+            val oldName = bound.name
+            _profiles.value = _profiles.value.map { p ->
+                when {
+                    p.id == bound.id -> p.copy(name = clean, updatedAt = now)
+                    else -> p.copy(
+                        relations = p.relations.map { r ->
+                            if (r.name.equals(oldName, ignoreCase = true)) r.copy(name = clean) else r
+                        },
+                    )
+                }
+            }
+            persistLocked()
+        }
+        _ownerCustomName.value = clean
+        rolePrefs.edit().putString(KEY_OWNER_NAME, clean).apply()
+        if (_activeRole.value.isOwner) {
+            _activeRole.value = ownerRole()
+        }
+        val curLive = _liveSpeaker.value
+        if (curLive != null && curLive.isOwner) {
+            _liveSpeaker.value = curLive.copy(speakerName = ownerRole().name)
+        }
+    }
+
+    /**
+     * 将某位声纹成员设为机主（传 null 取消声纹成员的机主绑定）。
+     * 仅调整绑定标志，不删除任何声纹样本与人物关系；返回刚绑定的档案（调用方可据此合并历史会话/记忆到 owner）。
+     */
+    suspend fun setOwnerProfile(profileId: String?): VoiceprintProfile? = mutex.withLock {
+        val target = if (profileId.isNullOrBlank()) null else _profiles.value.firstOrNull { it.id == profileId }
+        val now = System.currentTimeMillis()
+        _profiles.value = _profiles.value.map { p ->
+            val wantOwner = target != null && p.id == target.id
+            if (p.isOwner == wantOwner) p else p.copy(isOwner = wantOwner, updatedAt = now)
+        }
+        persistLocked()
+        if (target != null) {
+            _ownerCustomName.value = target.name
+            rolePrefs.edit().putString(KEY_OWNER_NAME, target.name).apply()
+        }
+        val curActive = _activeRole.value
+        if (curActive.isOwner || (target != null && curActive.id == target.id)) {
+            applyActiveRole(SpeakerRoles.OWNER_ID)
+        }
+        val curLive = _liveSpeaker.value
+        if (curLive != null) {
+            if (target != null && (curLive.speakerId == target.id || curLive.speakerName == target.name)) {
+                _liveSpeaker.value = curLive.copy(
+                    speakerId = SpeakerRoles.OWNER_ID,
+                    speakerName = target.name,
+                    isOwner = true,
+                )
+            } else if (curLive.isOwner && target == null) {
+                _liveSpeaker.value = curLive.copy(
+                    speakerId = SpeakerRoles.OWNER_ID,
+                    speakerName = ownerRole().name,
+                    isOwner = true,
+                )
+            }
+        }
+        target
     }
 
     private fun applyActiveRole(roleId: String) {
@@ -130,6 +224,7 @@ class VoiceprintStore(context: Context) {
         realName: String? = null,
         birthDate: String? = null,
         gender: String? = null,
+        markAsOwner: Boolean? = null,
     ): Result<VoiceprintProfile> = mutex.withLock {
         val cleanName = name.trim().take(12)
         if (cleanName.isBlank()) return Result.failure(IllegalArgumentException("成员称呼不能为空"))
@@ -144,6 +239,13 @@ class VoiceprintStore(context: Context) {
             it.name.equals(cleanName, ignoreCase = true) ||
                 (!realName.isNullOrBlank() && it.realName.equals(realName.trim(), ignoreCase = true))
         }
+        if (markAsOwner == true) {
+            for (i in cur.indices) {
+                if (i != existingIdx && cur[i].isOwner) {
+                    cur[i] = cur[i].copy(isOwner = false, updatedAt = now)
+                }
+            }
+        }
         val updated = if (existingIdx >= 0) {
             val old = cur[existingIdx]
             val mergedEmbs = (old.embeddings + listOf(vec)).takeLast(MAX_SAMPLES_PER_SPEAKER)
@@ -153,6 +255,7 @@ class VoiceprintStore(context: Context) {
                 birthDate = birthDate?.trim()?.take(20)?.ifBlank { old.birthDate } ?: old.birthDate,
                 gender = gender?.trim()?.take(6)?.ifBlank { old.gender } ?: old.gender,
                 embeddings = mergedEmbs,
+                isOwner = markAsOwner ?: old.isOwner,
                 updatedAt = now,
             ).also { cur[existingIdx] = it }
         } else {
@@ -167,19 +270,27 @@ class VoiceprintStore(context: Context) {
                 birthDate = birthDate?.trim()?.take(20).orEmpty(),
                 gender = gender?.trim()?.take(6).orEmpty(),
                 embeddings = listOf(vec),
+                isOwner = markAsOwner == true,
                 createdAt = now,
                 updatedAt = now,
             ).also { cur.add(0, it) }
         }
         _profiles.value = cur
         persistLocked()
+        if (updated.isOwner) {
+            _ownerCustomName.value = updated.name
+            rolePrefs.edit().putString(KEY_OWNER_NAME, updated.name).apply()
+            applyActiveRole(SpeakerRoles.OWNER_ID)
+        }
+        val targetRoleId = if (updated.isOwner) SpeakerRoles.OWNER_ID else updated.id
         _liveSpeaker.value = LiveSpeakerStatus(
             speakerName = updated.name,
-            speakerId = updated.id,
+            speakerId = targetRoleId,
             personaNote = updated.personaNote,
             score = 1f,
-            hint = "已记住声纹：${updated.name}",
+            hint = "已记住声纹：${updated.name}${if (updated.isOwner) "（机主）" else ""}",
             updatedAt = now,
+            isOwner = updated.isOwner,
         )
         Result.success(updated)
     }
@@ -232,16 +343,23 @@ class VoiceprintStore(context: Context) {
         }
         val curLive = _liveSpeaker.value
         val edited = _profiles.value.firstOrNull { it.id == id }
+        if (edited != null && edited.isOwner) {
+            _ownerCustomName.value = edited.name
+            rolePrefs.edit().putString(KEY_OWNER_NAME, edited.name).apply()
+            _activeRole.value = ownerRole()
+        }
         if (curLive != null && edited != null &&
-            (curLive.speakerId == id || (curLive.speakerId == null && curLive.speakerName == previousName))
+            (curLive.speakerId == id || (edited.isOwner && curLive.isOwner) ||
+                (curLive.speakerId == null && curLive.speakerName == previousName))
         ) {
             _liveSpeaker.value = curLive.copy(
-                speakerId = id,
+                speakerId = if (edited.isOwner) SpeakerRoles.OWNER_ID else id,
                 speakerName = edited.name,
                 personaNote = edited.personaNote,
+                isOwner = edited.isOwner,
             )
         }
-        if (edited != null && _activeRole.value.id == id) {
+        if (edited != null && !edited.isOwner && _activeRole.value.id == id) {
             _activeRole.value = SpeakerRole(edited.id, edited.name)
         }
     }
@@ -273,17 +391,22 @@ class VoiceprintStore(context: Context) {
             realName = target.realName.ifBlank { source.realName },
             birthDate = target.birthDate.ifBlank { source.birthDate },
             gender = target.gender.ifBlank { source.gender },
+            isOwner = target.isOwner || source.isOwner,
             updatedAt = now,
         )
         _profiles.value = cur.filter { it.id != sourceId }.map { if (it.id == targetId) merged else it }
         persistLocked()
-        if (_activeRole.value.id == sourceId) applyActiveRole(targetId)
+        val destRoleId = if (merged.isOwner) SpeakerRoles.OWNER_ID else targetId
+        if (_activeRole.value.id == sourceId || merged.isOwner && _activeRole.value.isOwner) {
+            applyActiveRole(destRoleId)
+        }
         val live = _liveSpeaker.value
         if (live != null && (live.speakerId == sourceId || (live.speakerId == null && live.speakerName == source.name))) {
             _liveSpeaker.value = live.copy(
-                speakerId = targetId,
+                speakerId = destRoleId,
                 speakerName = merged.name,
                 personaNote = merged.personaNote,
+                isOwner = merged.isOwner,
             )
         }
         Result.success(merged)
@@ -295,10 +418,14 @@ class VoiceprintStore(context: Context) {
         persistLocked()
         if (target != null) {
             val live = _liveSpeaker.value
-            if (live != null && (live.speakerId == id || (live.speakerId == null && live.speakerName == target.name))) {
+            if (live != null && (live.speakerId == id || (target.isOwner && live.isOwner) ||
+                    (live.speakerId == null && live.speakerName == target.name))
+            ) {
                 _liveSpeaker.value = null
             }
-            if (_activeRole.value.id == id) applyActiveRole(SpeakerRoles.OWNER_ID)
+            if (_activeRole.value.id == id || (target.isOwner && _activeRole.value.isOwner)) {
+                applyActiveRole(SpeakerRoles.OWNER_ID)
+            }
         }
     }
 
@@ -316,19 +443,23 @@ class VoiceprintStore(context: Context) {
         val now = System.currentTimeMillis()
         when (outcome) {
             is VoiceprintMatcher.MatchOutcome.Identified -> {
+                val targetRoleId = if (outcome.profile.isOwner) SpeakerRoles.OWNER_ID else outcome.profile.id
+                val ownerTag = if (outcome.profile.isOwner && outcome.profile.name != SpeakerRoles.OWNER_NAME) "·机主" else ""
                 _liveSpeaker.value = LiveSpeakerStatus(
                     speakerName = outcome.profile.name,
-                    speakerId = outcome.profile.id,
+                    speakerId = targetRoleId,
                     personaNote = outcome.profile.personaNote,
                     score = outcome.score,
                     isAmbiguous = false,
-                    hint = "${outcome.profile.name} (${(outcome.score * 100).toInt()}%)",
+                    hint = "${outcome.profile.name}$ownerTag (${(outcome.score * 100).toInt()}%)",
                     updatedAt = now,
+                    isOwner = outcome.profile.isOwner,
                 )
                 // 声纹命中即切换当前对话对象：历史会话、记忆、提示词随之切到这个人。
+                // 若命中的是绑定的机主档案，切回 OWNER_ID（机主会话与记忆）。
                 // Unknown/Ambiguous 不切（保持用户当前选择），避免把没认出的人错记到别人名下。
-                if (_activeRole.value.id != outcome.profile.id) {
-                    applyActiveRole(outcome.profile.id)
+                if (_activeRole.value.id != targetRoleId || _activeRole.value.name != outcome.profile.name) {
+                    applyActiveRole(targetRoleId)
                 }
             }
             is VoiceprintMatcher.MatchOutcome.Ambiguous -> {
@@ -347,7 +478,7 @@ class VoiceprintStore(context: Context) {
                     speakerId = null,
                     score = outcome.bestScore,
                     isAmbiguous = false,
-                    hint = if (list.isEmpty()) "尚未录入声纹" else "访客/未匹配 (${(outcome.bestScore * 100).toInt()}%)",
+                    hint = if (list.isEmpty()) "尚未录入声纹" else "未匹配 (${(outcome.bestScore * 100).toInt()}%)",
                     updatedAt = now,
                 )
             }
@@ -384,8 +515,37 @@ class VoiceprintStore(context: Context) {
     fun roleContextBlock(roleId: String, fallbackName: String? = null): String {
         val role = resolveRole(roleId, fallbackName)
         if (role.isOwner) {
-            return "【当前对话对象】机主（设备默认主用户）\n" +
-                "你现在正在和机主本人说话。下面标注属于机主的长期记忆、收藏与偏好只属于机主；" +
+            val bound = ownerProfile()
+            if (bound != null) {
+                return buildString {
+                    appendLine("【当前对话对象】${bound.name}（机主，设备默认主用户）")
+                    append("你现在正在和机主本人「${bound.name}」说话。")
+                    if (bound.realName.isNotBlank() || bound.birthDate.isNotBlank() || bound.gender.isNotBlank()) {
+                        append("（")
+                        append(listOfNotNull(
+                            bound.realName.takeIf { it.isNotBlank() }?.let { "姓名 $it" },
+                            bound.birthDate.takeIf { it.isNotBlank() }?.let { "出生 $it" },
+                            bound.gender.takeIf { it.isNotBlank() }?.let { "性别 $it" },
+                        ).joinToString("、"))
+                        append("）")
+                    }
+                    appendLine()
+                    if (bound.personaNote.isNotBlank()) appendLine("身份备注：${bound.personaNote}")
+                    val rels = PersonGraph.relationsFor(bound.name, _profiles.value)
+                    if (rels.isNotEmpty()) {
+                        appendLine("此人的关系：" + rels.joinToString("；") { "${it.relation}=${it.target}" })
+                    }
+                    append(
+                        "下面标注属于机主（${bound.name}）的长期记忆、收藏与偏好只属于机主本人；" +
+                            "不要把其他家庭成员的信息安到机主头上，也不要臆造关系。",
+                    )
+                }.trim()
+            }
+            val ownerLabel = role.name.takeIf { it.isNotBlank() && it != SpeakerRoles.OWNER_NAME }
+                ?.let { "$it（机主，设备默认主用户）" }
+                ?: "机主（设备默认主用户）"
+            return "【当前对话对象】$ownerLabel\n" +
+                "你现在正在和${role.name}本人说话。下面标注属于机主的长期记忆、收藏与偏好只属于机主；" +
                 "不要把其他家庭成员的信息安到机主头上，也不要臆造关系。"
         }
         val profile = _profiles.value.firstOrNull { it.id == role.id }
