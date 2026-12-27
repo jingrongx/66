@@ -207,8 +207,11 @@ object AecManager {
                         useCommunicationRoute = false,
                         enableHardwareAec = false,
                         enableSoftwareAec = true,
-                        allowSpeakerBargeIn = true,
-                        reason = "智能模式：$why，已切媒体外放+软件 SpeexDSP AEC",
+                        // 横屏机器人（如 Visbot）单麦外放大、算力有限，默认走半双工防回声，
+                        // 避免播报期持续录音把自身回复收录进去；手机/卓易通仍保持软件 AEC 双工打断
+                        allowSpeakerBargeIn = !isLandscapeRobot,
+                        reason = "智能模式：$why，已切媒体外放+软件 SpeexDSP AEC" +
+                            if (isLandscapeRobot) "（半双工防回声）" else "",
                     )
                 }
             }

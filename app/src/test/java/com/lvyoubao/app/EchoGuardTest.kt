@@ -24,6 +24,8 @@ class EchoGuardTest {
         // ASR 把喇叭音转错几个字，最长公共子串仍占大头
         assertTrue(EchoGuard.looksLikeEcho("泰山海拔约1545米，是五岳之首", spoken))
         assertTrue(EchoGuard.looksLikeEcho("海拔约一千五百四十五米", spoken))
+        // 散落错字/跳字：双字 bigram 覆盖率仍高，兜底判为回声
+        assertTrue(EchoGuard.looksLikeEcho("今天晴浪转朵云，适合外出散步", "今天晴朗转多云，非常适合外出散步。"))
     }
 
     @Test

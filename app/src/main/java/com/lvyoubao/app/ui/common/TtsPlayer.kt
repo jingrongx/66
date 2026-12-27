@@ -104,7 +104,7 @@ object TtsPlayer {
     }
 
     /** 最近 [windowMs] 内播出过的文本（已清洗拼接）；回声比对用，与播报代次无关 */
-    fun recentSpokenForEcho(windowMs: Long = 15_000L): String {
+    fun recentSpokenForEcho(windowMs: Long = 45_000L): String {
         val cutoff = SystemClock.elapsedRealtime() - windowMs
         val sb = StringBuilder()
         synchronized(recentSpoken) {
@@ -667,10 +667,10 @@ object TtsPlayer {
     /** 该代次是否仍是当前播报：被用户打断/新播报接管后变 false，流水线据此决定是否继续 */
     fun isActive(gen: Int): Boolean = gen == generation
 
-    /** 流水线收尾：只有代次仍然是自己的时候才把状态置回空闲 */
+    /** 流水线收尾：只有代次仍然是自己的时候才把状态置回空闲（自然播完保留短时 AEC 参考防尾音漏回声） */
     fun endStreamSession(gen: Int) {
         if (gen == generation) {
-            sink?.abort()
+            sink?.abort(keepAecRef = true)
             sink = null
             if (_state.value is State.Speaking || _state.value is State.Loading) {
                 _state.value = State.Idle
@@ -1413,7 +1413,7 @@ object TtsPlayer {
             if (alive && isCurrent()) delay(120)
         }
 
-        fun abort() {
+        fun abort(keepAecRef: Boolean = false) {
             val t: AudioTrack?
             synchronized(trackLock) {
                 if (!alive) return
@@ -1424,7 +1424,7 @@ object TtsPlayer {
             runCatching { t?.pause() }
             runCatching { t?.flush() }
             runCatching { t?.release() }
-            AecManager.resetTtsReference()
+            if (!keepAecRef) AecManager.resetTtsReference()
         }
 
         companion object {

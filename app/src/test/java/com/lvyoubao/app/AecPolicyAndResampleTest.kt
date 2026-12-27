@@ -61,6 +61,20 @@ class AecPolicyAndResampleTest {
         assertFalse(leaked.enableHardwareAec)
         assertTrue(leaked.enableSoftwareAec)
         assertTrue(leaked.allowSpeakerBargeIn)
+
+        val robot = AecManager.resolvePlan(
+            mode = AecManager.MODE_AUTO,
+            isZhuoyi = false,
+            isLandscapeRobot = true,
+            hasExternalOutput = false,
+            speakerphone = true,
+            hwDeclared = true,
+            hwUnreliable = false,
+        )
+        assertFalse(robot.useCommunicationRoute)
+        assertFalse(robot.enableHardwareAec)
+        assertTrue(robot.enableSoftwareAec)
+        assertFalse(robot.allowSpeakerBargeIn)
     }
 
     @Test

@@ -176,7 +176,9 @@ object WakeHub {
             val sameAudioParams = prevCfg != null &&
                 prevCfg.sensitivity == config.sensitivity &&
                 prevCfg.asrKey == config.asrKey &&
-                prevCfg.dialect == config.dialect
+                prevCfg.dialect == config.dialect &&
+                prevCfg.asrModel == config.asrModel &&
+                prevCfg.deepSeekKey == config.deepSeekKey
             if (standby != null && sameAudioParams && _standbyAllowed.value && !_listeningOneShot.value) {
                 // 采集参数没变（仅上层回调/配置副本更新）：就地刷新引用，避免拆建 AudioRecord 闪断
                 return
@@ -210,15 +212,17 @@ object WakeHub {
                         idleTimeoutMs = Long.MAX_VALUE / 2,
                         maxUtteranceMs = 6_000L,
                         peakDropDb = 16f,
-                        onsetMarginDb = if (sens >= 2) 8f else 12f,
-                        minOnsetDb = if (sens >= 2) -46f else -42f,
+                        onsetMarginDb = if (sens >= 2) 8f else 10f,
+                        minOnsetDb = if (sens >= 2) -48f else -44f,
+                        onsetRunFrames = 2,
+                        standbyVadMin = 0.25f,
                         segmentFilter = AudioSegmentFilter.Config(
                             minActiveSpeechMs = 120,
-                            minPeakDb = if (sens >= 2) -38f else -34f,
-                            minP90Db = if (sens >= 2) -45f else -42f,
-                            minMeanSnrDb = 7f,
-                            frameActiveFloorDb = -42f,
-                            minVadSpeechMs = 90,
+                            minPeakDb = if (sens >= 2) -42f else -38f,
+                            minP90Db = if (sens >= 2) -48f else -45f,
+                            minMeanSnrDb = 6f,
+                            frameActiveFloorDb = -45f,
+                            minVadSpeechMs = 60,
                         ),
                         enableSoftwareAec = com.lvyoubao.app.data.duplex.AecManager.configuredMode !=
                             com.lvyoubao.app.data.duplex.AecManager.MODE_OFF,
@@ -562,7 +566,13 @@ object WakeHub {
         }
     }
 
-    private fun startOneShotInternal(ctx: Context, cfg: StandbyConfig, listener: Listener) {
+    private fun startOneShotInternal(
+        ctx: Context,
+        cfg: StandbyConfig,
+        listener: Listener,
+        pendingPrefix: String = "",
+        hasContinuedIncomplete: Boolean = false,
+    ) {
         val key = cfg.asrKey.trim()
         val useDeepSeekAsr = cfg.asrModel == "deepseek_asr" && cfg.deepSeekKey.isNotBlank()
         stopStandby()
@@ -614,17 +624,28 @@ object WakeHub {
             session = ContinuousConversation(
                 ctx,
                 config = ContinuousConversation.Config(
-                    silenceEndMs = 1_300L,
+                    silenceEndMs = 1_800L,
                     adaptiveSilence = true,
                     minSpeechMs = 300L,
                     bargeInSensitivity = 0,
-                    idleTimeoutMs = 15_000L,
-                    maxUtteranceMs = 15_000L,
-                    peakDropDb = 22f,
+                    idleTimeoutMs = if (pendingPrefix.isNotBlank()) 4_500L else 15_000L,
+                    maxUtteranceMs = 20_000L,
+                    // 单次聆听关闭激进峰值回落截断，并放宽维持门限，彻底解决“还没说完就被识别”
+                    peakDropDb = 0f,
+                    onsetRunFrames = 2,
+                    standbyVadMin = 0.25f,
+                    sustainMarginDb = 6f,
+                    sustainVadMin = 0.35f,
+                    postTtsBlackoutMs = 500L,
+                    postTtsSoftListen = false,
                 ),
                 listener = object : ContinuousConversation.Listener {
                     override fun onUtterance(wav: File, snrDb: Float) {
-                        if (snrDb < 15f) {
+                        onUtteranceWithMeta(wav, snrDb, duringTts = false)
+                    }
+
+                    override fun onUtteranceWithMeta(wav: File, snrDb: Float, duringTts: Boolean) {
+                        if (snrDb < 12f) {
                             LogStore.log("wake", "单次聆听太弱（${"%.0f".format(snrDb)}dB），继续等")
                             wav.delete()
                             return
@@ -652,22 +673,45 @@ object WakeHub {
                             res.fold(
                                 onSuccess = { raw ->
                                     val clean = raw.trim()
+                                    if (duringTts && EchoGuard.looksLikeEcho(clean, TtsPlayer.recentSpokenForEcho(), minLen = 3, ratio = 0.45, bigramRatio = 0.42)) {
+                                        LogStore.log("wake", "单次聆听：疑似播报回声「$clean」，继续听")
+                                        startOneShotInternal(ctx, cfg, listener, pendingPrefix, hasContinuedIncomplete)
+                                        return@fold
+                                    }
                                     if (isFragmentUtterance(clean)) {
-                                        LogStore.log("wake", "单次聆听：碎片词「$clean」，继续听")
-                                        startOneShotInternal(ctx, cfg, listener)
-                                    } else {
-                                        _listeningOneShot.value = false
-                                        if (RobotIntent.matchEndFast(clean)) {
-                                            TtsPlayer.stop()
+                                        if (pendingPrefix.isNotBlank()) {
+                                            _listeningOneShot.value = false
+                                            listener.onTranscript(pendingPrefix, fromDirectWake = false)
+                                            resumeStandby()
                                         } else {
-                                            listener.onTranscript(clean, fromDirectWake = false)
+                                            LogStore.log("wake", "单次聆听：碎片词「$clean」，继续听")
+                                            startOneShotInternal(ctx, cfg, listener)
                                         }
-                                        resumeStandby()
+                                    } else {
+                                        val combined = if (pendingPrefix.isBlank()) clean else "$pendingPrefix$clean"
+                                        val quizWindow = cfg.acceptUngatedSpeech()
+                                        if (!hasContinuedIncomplete && !quizWindow && HandsFreeCallSession.looksIncomplete(combined)) {
+                                            LogStore.log("wake", "单次聆听：句尾悬空「$combined」，自动续听补完")
+                                            startOneShotInternal(ctx, cfg, listener, pendingPrefix = combined, hasContinuedIncomplete = true)
+                                        } else {
+                                            _listeningOneShot.value = false
+                                            if (RobotIntent.matchEndFast(combined)) {
+                                                TtsPlayer.stop()
+                                            } else {
+                                                listener.onTranscript(combined, fromDirectWake = false)
+                                            }
+                                            resumeStandby()
+                                        }
                                     }
                                 },
                                 onFailure = { err ->
-                                    _listeningOneShot.value = false
-                                    listener.onOneShotFailed(SpeechInput.spokenHint(err))
+                                    if (pendingPrefix.isNotBlank()) {
+                                        _listeningOneShot.value = false
+                                        listener.onTranscript(pendingPrefix, fromDirectWake = false)
+                                    } else {
+                                        _listeningOneShot.value = false
+                                        listener.onOneShotFailed(SpeechInput.spokenHint(err))
+                                    }
                                     resumeStandby()
                                 },
                             )
@@ -680,7 +724,11 @@ object WakeHub {
                         session.stop()
                         scope.launch {
                             clearOneShotIfSame(session, stillListening = false)
-                            listener.onOneShotFailed(null)
+                            if (pendingPrefix.isNotBlank()) {
+                                listener.onTranscript(pendingPrefix, fromDirectWake = false)
+                            } else {
+                                listener.onOneShotFailed(null)
+                            }
                             resumeStandby()
                         }
                     }
@@ -690,7 +738,11 @@ object WakeHub {
                         scope.launch {
                             val matched = clearOneShotIfSame(session, stillListening = false)
                             if (matched) {
-                                listener.onOneShotFailed("没听清：$message")
+                                if (pendingPrefix.isNotBlank()) {
+                                    listener.onTranscript(pendingPrefix, fromDirectWake = false)
+                                } else {
+                                    listener.onOneShotFailed("没听清：$message")
+                                }
                                 resumeStandby()
                             }
                         }

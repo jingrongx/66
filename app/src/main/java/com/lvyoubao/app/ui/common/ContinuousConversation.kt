@@ -588,9 +588,17 @@ class ContinuousConversation(
             blackoutFrames.clear()
             lastBlackoutDb = -120f
             blackoutRun = 0
+            // 进入播报时立刻清空前滚，防止播报结束时把之前的片段带入
+            preroll.clear()
+            voiceRun = 0
         } else {
             ttsEndedAt = SystemClock.elapsedRealtime()
+            blackoutFrames.clear()
+            lastBlackoutDb = -120f
             blackoutRun = 0
+            // 播报结束时清空前滚缓冲，彻底杜绝把喇叭外放尾巴拼进用户下一句话开头
+            preroll.clear()
+            voiceRun = 0
         }
         if (ttsActive != active) {
             ttsActive = active
@@ -665,17 +673,19 @@ class ContinuousConversation(
                         break
                     }
                 }
-                val nowElapsed = SystemClock.elapsedRealtime()
-                if (config.enableSoftwareAec && AecManager.hasActiveTtsReference(nowElapsed)) {
-                    val buf16 = if (factor == 1) raw.copyOf() else downsampleTo16k(raw, factor)
-                    highPass(buf16, FRAME_SAMPLES)
-                    val aecOut = AecManager.processTtsUpstream(buf16, nowElapsed)
-                    denoiseVad = denoiseSession?.processInPlace(aecOut, SAMPLE_RATE) ?: -1f
-                    processFrame(aecOut, FRAME_SAMPLES, skipHighPass = true)
-                } else {
-                    denoiseVad = denoiseSession?.processInPlace(raw, activeRate) ?: -1f
-                    processFrame(if (factor == 1) raw else downsampleTo16k(raw, factor), FRAME_SAMPLES, skipHighPass = false)
-                }
+        val nowElapsed = SystemClock.elapsedRealtime()
+        // 端侧唤醒词喂未经 RNNoise 强压的干净 16k 波形（保留清辅音与轻声起音），大幅提升响应速度与命中率
+        val preDenoise16k = if (factor == 1) raw.copyOf() else downsampleTo16k(raw, factor)
+        if (!ttsActive || !ttsEchoRisk) LocalKws.feed(preDenoise16k)
+        if (config.enableSoftwareAec && AecManager.hasActiveTtsReference(nowElapsed)) {
+            highPass(preDenoise16k, FRAME_SAMPLES)
+            val aecOut = AecManager.processTtsUpstream(preDenoise16k, nowElapsed)
+            denoiseVad = denoiseSession?.processInPlace(aecOut, SAMPLE_RATE) ?: -1f
+            processFrame(aecOut, FRAME_SAMPLES, skipHighPass = true, kwsAlreadyFed = true)
+        } else {
+            denoiseVad = denoiseSession?.processInPlace(raw, activeRate) ?: -1f
+            processFrame(if (factor == 1) raw else downsampleTo16k(raw, factor), FRAME_SAMPLES, skipHighPass = false, kwsAlreadyFed = true)
+        }
             }
         } finally {
             // 若采集循环因错误或换源自行退出而外部未先调用 stop()，确保自身把 AudioRecord 释掉
@@ -765,15 +775,12 @@ class ContinuousConversation(
         }
     }
 
-    private fun processFrame(buf: ShortArray, n: Int, skipHighPass: Boolean = false) {
+    private fun processFrame(buf: ShortArray, n: Int, skipHighPass: Boolean = false, kwsAlreadyFed: Boolean = false) {
         val now = SystemClock.elapsedRealtime()
         if (!skipHighPass) highPass(buf, n)
         val frame = buf.copyOf(n)
-        // 端侧唤醒词：待机时把这一帧喂给 KWS。播报中**只有念到「小源」的句子**（回声风险）停喂，
-        // 其余句子照喂——半双工收音虽丢弃，但 KWS 一直活着，答非所问的回答播到一半，
-        // 喊「小源小源」就能打断重听（打断后收音在唤醒流程里重新开）。feed() 只是入队，
-        // 模型前向在 kws-decoder 线程。
-        if (!ttsActive || !ttsEchoRisk) LocalKws.feed(frame)
+        // 端侧唤醒词：未在 captureLoop 喂过时才在此补喂
+        if (!kwsAlreadyFed && (!ttsActive || !ttsEchoRisk)) LocalKws.feed(frame)
         val db = (20.0 * log10(rmsOf(frame) / 32768.0 + 1e-6)).toFloat()
 
         // 空闲帧缓慢跟踪噪声底：仅真正安静时（非语音段、非起振积累、非播报及余音期）更新，
@@ -785,8 +792,13 @@ class ContinuousConversation(
 
         // ---------- 播报期间：攒「打断候选段」，绝不因电平瞬时停播 ----------
         if (ttsActive) {
+            if (config.bargeInSensitivity == 0) {
+                // 半双工模式：播报期绝不往 preroll 塞喇叭声音，防播报结束后带进用户句首
+                preroll.clear()
+                voiceRun = 0
+                return
+            }
             pushPreroll(frame)
-            if (config.bargeInSensitivity == 0) return
             val onsetDb = if (config.bargeInSensitivity >= 2) {
                 maxOf(noiseFloorDb + 12f, BARGE_ABS_DB_HOT)
             } else {
@@ -819,6 +831,15 @@ class ContinuousConversation(
         // 黑窗结束时若末尾已在起音中，无缝延续前滚与 voiceRun 到正常状态机。
         val sinceTtsEnd = now - ttsEndedAt
         if (!inSpeech && sinceTtsEnd < config.postTtsBlackoutMs) {
+            if (!config.postTtsSoftListen) {
+                // 硬黑窗（半双工/防回声）：彻底丢帧并清空缓冲，严禁把混响尾音放进用户提问
+                blackoutFrames.clear()
+                preroll.clear()
+                lastBlackoutDb = -120f
+                blackoutRun = 0
+                voiceRun = 0
+                return
+            }
             blackoutFrames.addLast(frame)
             val keep = (config.postTtsBlackoutMs / FRAME_MS).toInt() + 2
             while (blackoutFrames.size > keep) blackoutFrames.removeFirst()
@@ -910,7 +931,7 @@ class ContinuousConversation(
                 appendSegment(frame) // 静音帧也录，保留自然尾音
                 // 收段门槛跟着说话人自己的节奏走
                 val needSilence = if (config.adaptiveSilence) {
-                    maxOf(config.silenceEndMs, minOf(longestPauseMs * 17 / 10, 1_600L))
+                    maxOf(config.silenceEndMs, minOf(longestPauseMs * 18 / 10, 2_200L))
                 } else {
                     config.silenceEndMs
                 }
@@ -1023,12 +1044,14 @@ class ContinuousConversation(
             }
         }
 
+        val nearTtsEnd = ttsEndedAt > 0L && (speechStartAt - ttsEndedAt) in 0L..2_500L
+        val effectiveFromTts = fromTts || nearTtsEnd
         runCatching { listener.onSpeechEnd() }
         val wav = finalWav ?: pcmToWav(data)
         val file = File(context.cacheDir, "conv_${System.currentTimeMillis()}.wav")
         runCatching {
             FileOutputStream(file).use { it.write(wav) }
-            listener.onUtteranceWithMeta(file, finalSnrDb, fromTts)
+            listener.onUtteranceWithMeta(file, finalSnrDb, effectiveFromTts)
         }.onFailure {
             listener.onError("录音保存失败，请重试")
         }

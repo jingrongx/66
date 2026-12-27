@@ -86,18 +86,20 @@ class HandsFreeCallSession(
         val session = ContinuousConversation(
             context,
             config = ContinuousConversation.Config(
-                silenceEndMs = 750L,       // 说完约 0.75 秒收段（加快响应；思考停顿仍由自适应静默 + 完整裁决保底）
-                adaptiveSilence = true,    // 收段门槛跟语速自动放宽；更长的思考停顿交给完整性裁决
+                silenceEndMs = 1_350L,      // 说完约 1.35 秒收段（防止换气/思考停顿被抢先截断）
+                adaptiveSilence = true,     // 收段门槛跟语速自动放宽（上限 2.2s）；悬空半句再交完整性裁决
                 minSpeechMs = 240L,
-                peakDropDb = 18f,          // 启用峰值回落收段：防止主声讲完后微小背景底音持续续命拖到十几秒
-                onsetMarginDb = 10f,       // 相对底噪抬升 10dB 起振
-                minOnsetDb = -40f,         // 抬高绝对起振底线，压制远场电视呢喃与机器自噪误触发
-                standbyVadMin = 0.28f,     // 过滤明显非人声脉冲
-                onsetRunFrames = 2,        // 160ms 起振，兼顾首字与抗瞬态碰响
-                sustainMarginDb = 5f,      // 维持说话门限比起振放宽 5dB，防止句中轻音节截断
-                sustainVadMin = 0.42f,
+                peakDropDb = 24f,           // 温和峰值回落兜底：防风扇拖死，不误杀句中轻重音起伏
+                onsetMarginDb = 10f,        // 相对底噪抬升 10dB 起振
+                minOnsetDb = -40f,          // 抬高绝对起振底线，压制远场电视呢喃与机器自噪误触发
+                standbyVadMin = 0.25f,      // 过滤明显非人声脉冲
+                onsetRunFrames = 2,         // 160ms 起振，兼顾首字与抗瞬态碰响
+                sustainMarginDb = 6f,       // 维持说话门限比起振放宽 6dB，防止句中轻音节截断
+                sustainVadMin = 0.35f,
                 bargeInSensitivity = bargeInSensitivity,
-                postTtsBlackoutMs = if (bargeInSensitivity > 0) 600L else 900L,
+                postTtsBlackoutMs = if (bargeInSensitivity > 0) 800L else 1_200L,
+                // 半双工模式（含单麦机器人外放）彻底关闭软静默，杜绝播报尾音/混响被误收录
+                postTtsSoftListen = bargeInSensitivity > 0,
                 // 通话里没有「待机」概念，退出只认挂断，空闲不收麦
                 idleTimeoutMs = 0L,
                 denoise = true,
@@ -308,12 +310,12 @@ class HandsFreeCallSession(
             LogStore.log("call", "免按：过滤无实义语气碎片「$text」")
             return null
         }
-        // 回声内容比对：转写和最近 15 秒播出过的文本重合，就是喇叭余音被听成了话
+        // 回声内容比对：转写和最近 45 秒播出过的文本重合，就是喇叭余音被听成了话
         val spokenRecent = TtsPlayer.recentSpokenForEcho()
         val echoHit = if (duringTts) {
-            EchoGuard.looksLikeEcho(text, spokenRecent, minLen = 3, ratio = 0.50)
+            EchoGuard.looksLikeEcho(text, spokenRecent, minLen = 3, ratio = 0.45, bigramRatio = 0.42)
         } else {
-            EchoGuard.looksLikeEcho(text, spokenRecent)
+            EchoGuard.looksLikeEcho(text, spokenRecent, minLen = 4, ratio = 0.55, bigramRatio = 0.50)
         }
         if (echoHit) {
             LogStore.log("call", "免按：转写与播报内容重合，判回声丢弃「$text」")
@@ -342,7 +344,7 @@ class HandsFreeCallSession(
         /**
          * 「等他说完」的静默预算：距最后一次人声这么多毫秒还没下文，就把已拼到的内容强制派发。
          */
-        const val TURN_SILENCE_BUDGET_MS = 2_500L
+        const val TURN_SILENCE_BUDGET_MS = 3_000L
 
         /** 句尾出现这些字符 = 话被停顿截断（顿号/逗号/冒号/分号收尾，后面必然还有） */
         private val DANGLING_PUNCT = setOf('，', '、', '：', '；', ',', ';', ':')

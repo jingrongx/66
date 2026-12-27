@@ -27,16 +27,33 @@ object EchoGuard {
     /**
      * 转写 [transcript] 是否像 [spokenRecent]（最近播出文本）的回声：
      * - 转写整段包含在播出文本里 → 回声（最常见的形态：设备念什么就「听到」什么）；
-     * - 否则看最长公共子串占转写的比例（ASR 对喇叭音常有错字，整段包含会失手）。
+     * - 最长公共子串占转写的比例 ≥ [ratio]（ASR 对喇叭音常有错字，整段包含会失手）；
+     * - 转写长度 ≥ 5 时，相邻双字（bigram）命中播出文本的比例 ≥ [bigramRatio]（兜住跳字/散落错字）。
      * 太短的转写不判（「嗯」「好的」这类碎片由碎片词过滤负责，误杀率要压低）。
      */
-    fun looksLikeEcho(transcript: String, spokenRecent: String, minLen: Int = 4, ratio: Double = 0.6): Boolean {
+    fun looksLikeEcho(
+        transcript: String,
+        spokenRecent: String,
+        minLen: Int = 4,
+        ratio: Double = 0.55,
+        bigramRatio: Double = 0.50,
+    ): Boolean {
         val t = normalize(transcript)
         if (t.length < minLen) return false
         val s = normalize(spokenRecent)
         if (s.isEmpty()) return false
         if (s.contains(t)) return true
-        return longestCommonSubstring(t, s).toDouble() / t.length >= ratio
+        if (longestCommonSubstring(t, s).toDouble() / t.length >= ratio) return true
+        if (t.length >= 5) {
+            val totalBigrams = t.length - 1
+            var hit = 0
+            for (i in 0 until totalBigrams) {
+                val bg = t.substring(i, i + 2)
+                if (s.contains(bg)) hit++
+            }
+            if (hit.toDouble() / totalBigrams >= bigramRatio) return true
+        }
+        return false
     }
 
     /** 最长公共子串长度（两串都很短，O(n·m) 滚动数组足够） */

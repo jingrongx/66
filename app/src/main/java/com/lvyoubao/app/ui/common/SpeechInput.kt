@@ -498,26 +498,47 @@ object SpeechInput {
                     .build()
                 // 复用进程级连接池：以前每次转写都新建 OkHttpClient，
                 // 等于每次重走 DNS+TCP+TLS，唤醒那 1.5 秒里有 200~400ms 是这么白扔的。
-                httpClient.newCall(request).execute().use { response ->
-                    val text = response.body?.string().orEmpty()
-                    if (!response.isSuccessful) {
-                        // 分类：Key/账号类给 CONFIG（说具体原因）；服务端故障一律 NETWORK（播报说「网络服务问题」，气泡留 HTTP 码）
-                        val (failure, hint) = when (response.code) {
-                            401 -> SpeechFailure.CONFIG to "语音识别 Key 无效，请到设置里检查"
-                            402 -> SpeechFailure.CONFIG to "硅基流动账号余额不足：语音识别用的是免费模型，一般不扣余额，请到 siliconflow.cn 检查账号状态（是否实名/可用）"
-                            403 -> SpeechFailure.CONFIG to "语音识别请求被拒：请到 siliconflow.cn 确认账号可用（是否需要实名认证）"
-                            429 -> SpeechFailure.OTHER to "语音识别太频繁，稍后再试"
-                            else -> SpeechFailure.NETWORK to "语音识别服务异常（HTTP ${response.code}）"
+                // 对 5xx 服务端抖动或瞬时网络异常自动退避重试 1 次（401/402/403/429 不重试）。
+                var lastErr: Throwable? = null
+                for (attempt in 0..1) {
+                    if (attempt > 0) kotlinx.coroutines.delay(350L)
+                    try {
+                        httpClient.newCall(request).execute().use { response ->
+                            val text = response.body?.string().orEmpty()
+                            if (!response.isSuccessful) {
+                                // 分类：Key/账号类给 CONFIG（说具体原因）；服务端故障一律 NETWORK（播报说「网络服务问题」，气泡留 HTTP 码）
+                                val (failure, hint) = when (response.code) {
+                                    401 -> SpeechFailure.CONFIG to "语音识别 Key 无效，请到设置里检查"
+                                    402 -> SpeechFailure.CONFIG to "硅基流动账号余额不足：语音识别用的是免费模型，一般不扣余额，请到 siliconflow.cn 检查账号状态（是否实名/可用）"
+                                    403 -> SpeechFailure.CONFIG to "语音识别请求被拒：请到 siliconflow.cn 确认账号可用（是否需要实名认证）"
+                                    429 -> SpeechFailure.OTHER to "语音识别太频繁，稍后再试"
+                                    else -> SpeechFailure.NETWORK to "语音识别服务异常（HTTP ${response.code}）"
+                                }
+                                val ex = SpeechException(failure, response.code, hint)
+                                if (response.code in 500..599 && attempt == 0) {
+                                    lastErr = ex
+                                    LogStore.log("asr", "硅基流动 HTTP ${response.code}，350ms 后重试一次")
+                                    return@use
+                                }
+                                throw ex
+                            }
+                            val parsed = runCatching {
+                                json.decodeFromString<TranscribeResponse>(text).text
+                            }.getOrDefault("")
+                            return@runCatching cleanAsrTranscript(parsed).ifBlank {
+                                throw SpeechException(SpeechFailure.NOT_HEARD, message = "没听清楚，请再试一次")
+                            }
                         }
-                        throw SpeechException(failure, response.code, hint)
-                    }
-                    val parsed = runCatching {
-                        json.decodeFromString<TranscribeResponse>(text).text
-                    }.getOrDefault("")
-                    cleanAsrTranscript(parsed).ifBlank {
-                        throw SpeechException(SpeechFailure.NOT_HEARD, message = "没听清楚，请再试一次")
+                    } catch (e: SpeechException) {
+                        throw e
+                    } catch (e: java.io.IOException) {
+                        lastErr = e
+                        if (attempt == 0) {
+                            LogStore.log("asr", "硅基流动网络异常(${e.javaClass.simpleName})，350ms 后重试一次")
+                        }
                     }
                 }
+                throw (lastErr ?: SpeechException(SpeechFailure.NETWORK, message = "网络服务有问题，请稍后再试"))
             }.recoverCatching { e ->
                 if (e is IllegalStateException) throw e // 含 SpeechException：分类已带好，原样上抛
                 // 走到这的都是网络层异常（连接失败/超时/DNS）：按用户要求统一说「网络服务问题」
